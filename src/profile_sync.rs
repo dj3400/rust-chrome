@@ -43,6 +43,10 @@ pub struct ProfileInfo {
     pub theme_color: Option<String>,
     pub dark_theme: bool,
     pub bookmark_bar_shown: bool,
+    /// "always" | "ntp" | "never" (Chrome's bookmarks-bar dropdown).
+    pub bookmark_bar_mode: String,
+    /// "device" | "dark" | "light" (Chrome's Mode dropdown).
+    pub color_mode: String,
     pub profile_dir: String,
     pub profile_source: String,
     pub search_url_template: String,
@@ -151,6 +155,10 @@ pub struct LocalState {
     /// Overrides for profile appearance/search, if set in the Rust UI.
     #[serde(default)]
     pub bookmark_bar_shown: Option<bool>,
+    #[serde(default)]
+    pub bookmark_bar_mode: Option<String>,
+    #[serde(default)]
+    pub color_mode: Option<String>,
     #[serde(default)]
     pub theme_color: Option<String>,
     #[serde(default)]
@@ -1015,6 +1023,8 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
         theme_color,
         dark_theme: dark,
         bookmark_bar_shown,
+        bookmark_bar_mode: if bookmark_bar_shown { "always" } else { "ntp" }.to_string(),
+        color_mode: "device".to_string(),
         profile_dir: profile_dir.display().to_string(),
         profile_source: "Google Chrome profile (synced read-only)".to_string(),
         search_url_template: search_template,
@@ -1039,6 +1049,8 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
                 theme_color: None,
                 dark_theme: true,
                 bookmark_bar_shown: true,
+                bookmark_bar_mode: "always".to_string(),
+                color_mode: "device".to_string(),
                 profile_dir: String::new(),
                 profile_source: "No Google Chrome profile found".to_string(),
                 search_url_template:
@@ -1063,6 +1075,21 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
     let mut profile = read_profile_info(profile_dir);
     if let Some(v) = local.bookmark_bar_shown {
         profile.bookmark_bar_shown = v;
+    }
+    match &local.bookmark_bar_mode {
+        Some(m) if matches!(m.as_str(), "always" | "ntp" | "never") => {
+            profile.bookmark_bar_mode = m.clone();
+        }
+        _ => {
+            profile.bookmark_bar_mode =
+                if profile.bookmark_bar_shown { "always" } else { "ntp" }.to_string();
+        }
+    }
+    profile.bookmark_bar_shown = profile.bookmark_bar_mode == "always";
+    if let Some(m) = &local.color_mode {
+        if matches!(m.as_str(), "device" | "dark" | "light") {
+            profile.color_mode = m.clone();
+        }
     }
     if let Some(c) = &local.theme_color {
         profile.dark_theme = luminance_is_dark(c);

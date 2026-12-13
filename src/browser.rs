@@ -511,12 +511,14 @@ mod imp {
         }
 
         fn recompute_bookmark_bar(&mut self) {
-            self.bookmark_bar_visible = match self.active_tab() {
-                Some(t) => match &t.internal {
-                    Some(kind) => kind == "newtab",
-                    None => self.snapshot.profile.bookmark_bar_shown,
-                },
-                None => self.snapshot.profile.bookmark_bar_shown,
+            // Chrome's bookmarks-bar dropdown: always / only on NTP / never.
+            self.bookmark_bar_visible = match self.snapshot.profile.bookmark_bar_mode.as_str() {
+                "always" => true,
+                "never" => false,
+                _ => matches!(
+                    self.active_tab().and_then(|t| t.internal.as_deref()),
+                    Some("newtab")
+                ),
             };
         }
 
@@ -1488,7 +1490,26 @@ mod imp {
                 "set-bookmark-bar" => {
                     if let Some(shown) = value["shown"].as_bool() {
                         self.local.bookmark_bar_shown = Some(shown);
+                        self.local.bookmark_bar_mode =
+                            Some(if shown { "always" } else { "ntp" }.to_string());
                         self.save_and_refresh();
+                    }
+                }
+                "set-bookmark-bar-mode" => {
+                    if let Some(mode) = value["mode"].as_str() {
+                        if matches!(mode, "always" | "ntp" | "never") {
+                            self.local.bookmark_bar_mode = Some(mode.to_string());
+                            self.local.bookmark_bar_shown = Some(mode == "always");
+                            self.save_and_refresh();
+                        }
+                    }
+                }
+                "set-color-mode" => {
+                    if let Some(mode) = value["mode"].as_str() {
+                        if matches!(mode, "device" | "dark" | "light") {
+                            self.local.color_mode = Some(mode.to_string());
+                            self.save_and_refresh();
+                        }
                     }
                 }
                 "set-theme" => {
@@ -1622,6 +1643,8 @@ mod imp {
                     self.local.theme_color = None;
                     self.local.search_url_template = None;
                     self.local.bookmark_bar_shown = None;
+                    self.local.bookmark_bar_mode = None;
+                    self.local.color_mode = None;
                     self.local.font_size = None;
                     self.local.startup_mode = None;
                     self.local.startup_urls.clear();
