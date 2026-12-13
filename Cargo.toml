@@ -1,13 +1,19 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
-description = "Rust rewrite of the 'Google Chrome' Start Menu shortcut: a launcher that installs itself as the .lnk and forwards to the real chrome.exe"
+description = "Google Chrome, rewritten in Rust: Chrome-identical UI syncing your real Chrome profile, launched from the Start Menu shortcut this binary replaces"
 license = "MIT"
 
 [[bin]]
 name = "google-chrome"
 path = "src/main.rs"
+
+# Installer: embeds the workspace-root google-chrome.exe (copy the built
+# main binary there first) and installs it to %LOCALAPPDATA%\RustChrome.
+[[bin]]
+name = "setup"
+path = "src/bin/setup.rs"
 
 [dependencies]
 wry = "0.53"

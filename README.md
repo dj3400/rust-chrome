@@ -169,8 +169,14 @@ copy target\release\google-chrome.exe .\google-chrome.exe
 # Inspect the current Start Menu shortcut
 .\google-chrome.exe --verify
 
-# Install the Rust rewrite into the Start Menu (backs up the old .lnk to
-# "Google Chrome.lnk.bak" next to it first):
+# Easiest: RustChrome-Setup.exe (on the release page) — one self-elevating
+# installer that puts google-chrome.exe in %LOCALAPPDATA%\RustChrome\,
+# points the Start Menu shortcut at it, and launches the browser.
+# RustChrome-Setup.exe --uninstall removes it again (original shortcut
+# restored, your Rust profile data kept).
+
+# Or by hand — install the Rust rewrite into the Start Menu (backs up the
+# old .lnk next to it first):
 .\google-chrome.exe --install --backup
 
 # Back out, restoring the original shortcut:
@@ -182,8 +188,10 @@ copy target\release\google-chrome.exe .\google-chrome.exe
 > admin-owned, so `--install`/`--restore` against the real shortcut need
 > an elevated shell — an unprivileged attempt fails with
 > `HRESULT 0x80070005` (Access Denied) from `IPersistFile::Save`.
-> `install-elevated.ps1` in this directory does the elevation for you
-> (one UAC prompt): it restores the original from
+> `RustChrome-Setup.exe` (releases) does the elevation for you (one UAC
+> prompt) and installs the payload to a stable per-user location;
+> `install-elevated.ps1` in this directory does the same for a checkout:
+> it restores the original from
 > `Google Chrome.lnk.original.bak` if the shortcut is missing, installs,
 > verifies the result through `WScript.Shell`, and moves the backup out
 > of the Start Menu folder:
@@ -217,6 +225,11 @@ $s.TargetPath; $s.Arguments; $s.WorkingDirectory; $s.IconLocation; $s.Descriptio
 
 ## Layout
 
+- `src/bin/setup.rs` — `RustChrome-Setup.exe` installer: embeds the
+  workspace-root `google-chrome.exe`, installs it to
+  `%LOCALAPPDATA%\RustChrome\`, self-elevates to rewrite the Start Menu
+  shortcut. Build order: build the main binary, copy it to the
+  workspace root, then build `setup`.
 - `src/main.rs` — CLI modes, Chrome discovery, launch/install/restore/verify;
   default launch opens the Rust UI (Phase 2) with launcher fallback.
 - `src/browser.rs` — frameless tao window: `app://` UI surface + one
