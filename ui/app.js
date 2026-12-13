@@ -1868,6 +1868,7 @@ document.addEventListener("keydown", (e) => {
   else if (mod && e.shiftKey && key === "t") { e.preventDefault(); send({ cmd: "reopen-closed" }); }
   else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); send({ cmd: "back" }); }
   else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); send({ cmd: "forward" }); }
+  else if (e.key === "F11") { e.preventDefault(); send({ cmd: "toggle-fullscreen" }); }
   else if (e.key === "F5") { e.preventDefault(); send({ cmd: "reload" }); }
 });
 

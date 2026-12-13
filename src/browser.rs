@@ -65,6 +65,18 @@ mod imp {
         };
       }
       document.addEventListener('keydown', (e) => {
+        if (e.key === 'F11') {
+          e.preventDefault();
+          if (document.fullscreenElement) {
+            document.exitFullscreen();
+          } else {
+            const v = document.querySelector('video');
+            const t = v ? (v.closest('.watch-video') || v.parentElement || document.documentElement) : document.documentElement;
+            const p = t.requestFullscreen ? t.requestFullscreen() : null;
+            if (p && p.catch) p.catch(() => { document.documentElement.requestFullscreen().catch(() => {}); });
+          }
+          return;
+        }
         if (e.key === 'F5') {
           e.preventDefault();
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'reload' }));
@@ -125,6 +137,29 @@ mod imp {
       document.addEventListener('fullscreenchange', () => {
         window.ipc.postMessage(JSON.stringify({ cmd: 'fullscreen', active: !!document.fullscreenElement }));
       });
+      // Fullscreen diagnostics (host log only): report requests,
+      // changes, and rejections so failures (e.g. Netflix) are
+      // diagnosable from CHROME_RUST_LOG.
+      document.addEventListener('fullscreenerror', () => {
+        window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'fullscreenerror enabled=' + document.fullscreenEnabled + ' el=' + !!document.fullscreenElement }));
+      });
+      document.addEventListener('fullscreenchange', () => {
+        const el = document.fullscreenElement;
+        window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'change active=' + !!el + (el ? ' tag=' + el.tagName + ' cls=' + String(el.className).slice(0, 80) : '') }));
+      });
+      (() => {
+        const origRF = Element.prototype.requestFullscreen;
+        if (origRF) {
+          Element.prototype.requestFullscreen = function (...a) {
+            window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'requestFullscreen tag=' + this.tagName + ' cls=' + String(this.className).slice(0, 80) }));
+            const p = origRF.apply(this, a);
+            if (p && p.catch) p.catch((e) => {
+              window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'requestFullscreen rejected: ' + (e && e.name) + ': ' + (e && e.message) }));
+            });
+            return p;
+          };
+        }
+      })();
       // Same-document history tracking: SPA navigations (YouTube, X)
       // use history.pushState and never fire host navigation events, so
       // without this the host's back/forward stack stays empty and the
@@ -200,6 +235,12 @@ mod imp {
         pending_scroll: Option<i64>,
         /// Last activation time (unix seconds) for Memory Saver.
         last_active_unix: u64,
+        /// Last JS fullscreenchange report (state + unix time); the
+        /// COM handler defers to it for a couple of seconds after a
+        /// page report so a stale re-query can't undo the page's
+        /// enter/exit (the race behind Netflix fullscreen flakiness).
+        fs_js_state: Option<bool>,
+        fs_js_unix: u64,
     }
 
     #[derive(Clone)]
@@ -1040,8 +1081,11 @@ mod imp {
             let builder = if self.local.hw_accel.unwrap_or(true) {
                 builder
             } else {
+                // Software rendering via SwiftShader: --disable-gpu
+                // leaves WebView2 video (Netflix) black and breaks
+                // its fullscreen, SwiftShader keeps GL compositing.
                 builder.with_additional_browser_args(
-                    "--disable-gpu --autoplay-policy=no-user-gesture-required",
+                    "--use-angle=swiftshader --autoplay-policy=no-user-gesture-required",
                 )
             };
             builder
@@ -1177,7 +1221,7 @@ mod imp {
                 builder
             } else {
                 builder.with_additional_browser_args(
-                    "--disable-gpu --autoplay-policy=no-user-gesture-required",
+                    "--use-angle=swiftshader --autoplay-policy=no-user-gesture-required",
                 )
             };
             let webview = builder
@@ -1249,6 +1293,8 @@ mod imp {
                 fs_token: None,
                 pending_scroll: None,
                 last_active_unix: unix_now(),
+                fs_js_state: None,
+                fs_js_unix: 0,
             };
             if let TabInit::Web(u) = &init {
                 if let Some(jobs) = self.ext_recreate_pending.as_mut() {
@@ -1644,6 +1690,21 @@ mod imp {
                 "back" => self.history_go(-1),
                 "forward" => self.history_go(1),
                 "reload" => self.reload_active(),
+                "toggle-fullscreen" => {
+                    let id = self.active_id;
+                    if self.fullscreen_tab == Some(id) {
+                        self.set_tab_fullscreen(id, false);
+                        if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                            let _ = wv.evaluate_script("if (document.fullscreenElement) document.exitFullscreen()");
+                        }
+                    } else if self.active_tab().map(|t| t.internal.is_none()).unwrap_or(false) {
+                        // Host borderless fullscreen (page element
+                        // fullscreen from an evaluate_script lacks
+                        // user activation; the player's own button
+                        // still drives the real element state).
+                        self.set_tab_fullscreen(id, true);
+                    }
+                }
                 "stop" => {
                     if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.evaluate_script("window.stop()");
@@ -2130,8 +2191,20 @@ mod imp {
                 }
                 return;
             }
+            if value["cmd"].as_str() == Some("fs-debug") {
+                debug_log(&format!(
+                    "fs-debug tab={tab_id} {}",
+                    value["msg"].as_str().unwrap_or("")
+                ));
+                return;
+            }
             if value["cmd"].as_str() == Some("fullscreen") {
-                self.set_tab_fullscreen(tab_id, value["active"].as_bool().unwrap_or(false));
+                let active = value["active"].as_bool().unwrap_or(false);
+                if let Some(t) = self.tab_mut(tab_id) {
+                    t.fs_js_state = Some(active);
+                    t.fs_js_unix = unix_now();
+                }
+                self.set_tab_fullscreen(tab_id, active);
                 return;
             }
             // Link clicks from pages (Ctrl+click / middle-click) arrive as
@@ -2675,10 +2748,27 @@ mod imp {
                             contains.as_bool()
                         })
                         .unwrap_or(reported);
-                    debug_log(&format!(
-                        "fs changed id={id} reported={reported} live={live}"
-                    ));
-                    app.set_tab_fullscreen(id, live);
+                    let recent_js = app.tab_mut(id).and_then(|t| {
+                        if t.fs_js_state.is_some() && unix_now().saturating_sub(t.fs_js_unix) <= 2 {
+                            t.fs_js_state
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(js) = recent_js {
+                        if js != live {
+                            debug_log(&format!(
+                                "fs changed id={id} reported={reported} live={live} ignored (page js={js})"
+                            ));
+                        } else {
+                            app.set_tab_fullscreen(id, live);
+                        }
+                    } else {
+                        debug_log(&format!(
+                            "fs changed id={id} reported={reported} live={live}"
+                        ));
+                        app.set_tab_fullscreen(id, live);
+                    }
                 }
                 Event::UserEvent(UserEvent::TabTitle(id, title)) => {
                     let tab_url = app.tab_mut(id).map(|tab| {
