@@ -34,7 +34,7 @@ mod imp {
     use serde::Serialize;
     use serde_json::{json, Value};
     use tao::dpi::{LogicalPosition, LogicalSize};
-    use tao::event::{Event, StartCause, WindowEvent};
+    use tao::event::{Event, MouseScrollDelta, StartCause, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
     use tao::window::{
         CursorIcon, ResizeDirection, Window, WindowBuilder,
@@ -92,6 +92,12 @@ mod imp {
           e.preventDefault();
           window.ipc.postMessage(JSON.stringify({ cmd: 'open-tab-bg', url: href }));
         }
+      }, true);
+      // Track last cursor position in page coords so the host can
+      // forward wheel events to the scroll container under the cursor.
+      window.__rustChromeMouse = { x: innerWidth / 2, y: innerHeight / 2 };
+      document.addEventListener('mousemove', (e) => {
+        window.__rustChromeMouse = { x: e.clientX, y: e.clientY };
       }, true);
     "#;
 
@@ -1424,6 +1430,45 @@ mod imp {
                     ));
                     app.layout();
                     app.push_state();
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::MouseWheel { delta, .. },
+                    ..
+                } => {
+                    // Wheel messages go to the focus window. With several
+                    // WebView2 surfaces in one frameless window the page
+                    // surface often is not the focus window (wry's focus
+                    // forwarding only tracks one controller), so the wheel
+                    // dies on the UI surface and pages won't scroll.
+                    // Forward it to the active page webview, scrolling the
+                    // container under the last known page cursor position
+                    // (Chrome hit-tests the wheel the same way). When the
+                    // page surface does have focus it receives the wheel
+                    // natively and tao never sees this event — no double
+                    // scrolling.
+                    let (dx, dy): (f32, f32) = match delta {
+                        MouseScrollDelta::PixelDelta(p) => (-p.x as f32, -p.y as f32),
+                        MouseScrollDelta::LineDelta(x, y) => (-x * 56.0, -y * 56.0),
+                        _ => (0.0, 0.0),
+                    };
+                    if dy != 0.0 || dx != 0.0 {
+                        if let Some(wv) = app.active_tab().and_then(|t| t.webview.as_ref()) {
+                            let script = format!(
+                                "(() => {{ const dy={dy:.2}, dx={dx:.2}; \
+                                 const pt = window.__rustChromeMouse || {{x: innerWidth/2, y: innerHeight/2}}; \
+                                 let n = document.elementFromPoint(pt.x, pt.y); \
+                                 while (n && n !== document.body) {{ \
+                                   if (n.scrollHeight > n.clientHeight + 1) {{ \
+                                     const before = n.scrollTop; n.scrollTop = before + dy; \
+                                     if (n.scrollTop !== before) return; \
+                                   }} \
+                                   n = n.parentElement; \
+                                 }} \
+                                 window.scrollBy(dx, dy); }})()"
+                            );
+                            let _ = wv.evaluate_script(&script);
+                        }
+                    }
                 }
                 Event::UserEvent(UserEvent::UiLoaded) => {
                     app.push_state();
