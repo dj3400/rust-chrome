@@ -168,6 +168,9 @@ mod imp {
             success: bool,
         },
         ProfileSync(SyncSnapshot, String),
+        ExtRestaged(Option<PathBuf>),
+        PageScroll(u64, i64),
+        ExtRecreateNow,
     }
 
     #[derive(Debug, Clone, Serialize)]
@@ -191,6 +194,8 @@ mod imp {
         zoom: f64,
         fs_core: Option<ICoreWebView2>,
         fs_token: Option<i64>,
+        /// Scroll offset to restore after an extension-toggle reload.
+        pending_scroll: Option<i64>,
     }
 
     #[derive(Clone)]
@@ -206,9 +211,22 @@ mod imp {
         active_id: u64,
         next_id: u64,
         snapshot: SyncSnapshot,
+        /// Chrome-only base snapshot; `snapshot` is the local overlay
+        /// merged over it (cheap, rebuilt on every preference edit).
+        base_snapshot: SyncSnapshot,
+        snapshot_version: u64,
+        last_push_sig: std::cell::RefCell<String>,
         local: LocalState,
         profile_dir: Option<PathBuf>,
         extensions_path: Option<PathBuf>,
+        ext_restaging: bool,
+        ext_restage_pending: bool,
+        ext_scroll_pending: std::collections::HashSet<u64>,
+        ext_scroll_y: std::collections::HashMap<u64, i64>,
+        /// Some(jobs) while an extension-toggle reload is in flight:
+        /// webviews are dropped and the old WebView2 environment is
+        /// closing; new page webviews must wait for ExtRecreateNow.
+        ext_recreate_pending: Option<Vec<(u64, String, i64)>>,
         downloads: Vec<DownloadEntry>,
         closed_tabs: Vec<ClosedTab>,
         /// Last known cursor position in logical coords (for gating
@@ -591,8 +609,6 @@ mod imp {
 
         fn push_state(&self) {
             let Some(ui) = &self.ui else { return };
-            let mut value = serde_json::to_value(&self.snapshot).unwrap_or_else(|_| json!({}));
-            let Some(obj) = value.as_object_mut() else { return };
             let tabs: Vec<Value> = self
                 .tabs
                 .iter()
@@ -609,7 +625,34 @@ mod imp {
                     })
                 })
                 .collect();
-            obj.insert("tabs".into(), json!(tabs));
+            let tabs_json = json!(tabs).to_string();
+            let downloads_json =
+                serde_json::to_string(&self.downloads).unwrap_or_default();
+            // Skip redundant pushes entirely: during page loads the
+            // same state is pushed many times a second, and every
+            // push used to rebuild the whole UI DOM (visible flicker).
+            let sig = format!(
+                "{}|{}|{}|{}|{}|{}",
+                self.snapshot_version,
+                tabs_json,
+                self.active_id,
+                self.bookmark_bar_visible,
+                self.window.is_maximized(),
+                downloads_json
+            );
+            {
+                let mut last = self.last_push_sig.borrow_mut();
+                if *last == sig {
+                    return;
+                }
+                *last = sig;
+            }
+            let mut value = serde_json::to_value(&self.snapshot).unwrap_or_else(|_| json!({}));
+            let Some(obj) = value.as_object_mut() else { return };
+            obj.insert(
+                "tabs".into(),
+                serde_json::from_str(&tabs_json).unwrap_or_else(|_| json!([])),
+            );
             obj.insert("activeTabId".into(), json!(self.active_id));
             obj.insert("maximized".into(), json!(self.window.is_maximized()));
             obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
@@ -623,10 +666,13 @@ mod imp {
         }
 
         fn refresh_snapshot(&mut self) {
-            self.snapshot = profile_sync::build_snapshot(
-                self.profile_dir.as_deref(),
-                &self.local,
-            );
+            // Merge-only: the expensive Chrome-side build (History DB
+            // copy/parse) lives in the cached base snapshot, refreshed
+            // by the sync thread. This runs on the UI thread for every
+            // preference edit, so it must stay cheap (no file I/O).
+            self.snapshot =
+                profile_sync::merge_local_snapshot(&self.base_snapshot, &self.local);
+            self.snapshot_version += 1;
             self.recompute_bookmark_bar();
         }
 
@@ -726,6 +772,7 @@ mod imp {
                     }
                     last.unix = now;
                     let _ = profile_sync::save_local_state(&self.local);
+                    self.refresh_snapshot();
                     return;
                 }
             }
@@ -742,11 +789,10 @@ mod imp {
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("visit record failed: {e}"));
             }
-            // No synchronous snapshot rebuild here: build_snapshot copies
-            // and queries the profile History DB (~150ms) and used to run
-            // on the main thread for every navigation, visibly freezing
-            // the UI. The sync thread pushes a fresh snapshot within one
-            // poll interval (its signature includes recorded_history).
+            // Cheap merge-only refresh (no History DB copy — that
+            // lives in the cached base snapshot): keeps the History
+            // page current without freezing the UI on navigation.
+            self.refresh_snapshot();
         }
 
         /// Update the title of the most recently recorded visit (page
@@ -759,15 +805,17 @@ mod imp {
                 if last.url == url && last.title != title {
                     last.title = title.to_string();
                     let _ = profile_sync::save_local_state(&self.local);
-                    // Snapshot refresh happens on the sync thread (see
-                    // record_visit) to keep the main thread responsive.
+                    self.refresh_snapshot();
                 }
             }
         }
 
-        /// Re-stage runtime extensions after an enable/remove toggle
-        /// so newly created tabs pick up the change without a restart.
-        fn restage_extensions(&mut self) {
+        /// Re-stage runtime extensions after an enable/remove toggle,
+        /// on a background thread (staging copies files and used to
+        /// freeze the UI for seconds), then reload every open page
+        /// into a fresh WebView2 environment so the toggle takes
+        /// effect immediately instead of only for newly opened tabs.
+        fn begin_ext_restage(&mut self) {
             if std::env::var("CHROME_RUST_EXT_PATH").is_ok() {
                 return;
             }
@@ -780,15 +828,124 @@ mod imp {
             let Some(dir) = self.profile_dir.clone() else {
                 return;
             };
+            if self.ext_restaging {
+                self.ext_restage_pending = true;
+                return;
+            }
             let mut exts = profile_sync::read_extensions(&dir, &self.local);
             if let Ok(only) = std::env::var("CHROME_RUST_EXT_TEST_ID") {
                 exts.retain(|e| e.id == only);
             }
-            self.extensions_path = profile_sync::stage_extensions(&dir, &exts);
-            debug_log(&format!(
-                "extensions re-staged: {:?}",
-                self.extensions_path.as_ref().map(|p| p.display().to_string())
-            ));
+            self.ext_restaging = true;
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let path = profile_sync::stage_extensions(&dir, &exts);
+                debug_log(&format!(
+                    "extensions re-staged (bg): {:?}",
+                    path.as_ref().map(|p| p.display().to_string())
+                ));
+                let _ = proxy.send_event(UserEvent::ExtRestaged(path));
+            });
+        }
+
+        /// After re-staging, ask every open page for its scroll
+        /// position so the reload below can restore it. Replies come
+        /// back as UserEvent::PageScroll; when all have answered (or
+        /// there are no page webviews) the webviews are recreated.
+        fn begin_ext_recreate(&mut self) {
+            if self.ext_recreate_pending.is_some() {
+                return;
+            }
+            let ids: Vec<u64> = self
+                .tabs
+                .iter()
+                .filter(|t| t.webview.is_some())
+                .map(|t| t.id)
+                .collect();
+            if ids.is_empty() {
+                self.start_ext_recreate_phase1();
+                return;
+            }
+            self.ext_scroll_pending = ids.iter().copied().collect();
+            self.ext_scroll_y.clear();
+            for id in &ids {
+                if let Some(tab) = self.tab_mut(*id) {
+                    if let Some(wv) = tab.webview.as_ref() {
+                        let _ = wv.evaluate_script(
+                            "window.ipc && window.ipc.postMessage(JSON.stringify({cmd:'scrollpos',y:Math.round(window.scrollY||0)}));",
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Phase 1 of an extension-toggle reload: drop every page
+        /// webview and the old WebView2 environment, then wait for
+        /// the old environment's browser process to release the
+        /// user-data folder before building against it again.
+        /// Creating a second environment against the same folder
+        /// while the first is still closing hangs forever inside
+        /// wry's creation wait (the original extension-runtime bug),
+        /// so phase 2 runs from a delayed event instead — the UI
+        /// stays responsive meanwhile and the folder (cookies,
+        /// sessions) is preserved.
+        fn start_ext_recreate_phase1(&mut self) {
+            if self.ext_recreate_pending.is_some() {
+                return;
+            }
+            let mut jobs: Vec<(u64, String, i64)> = Vec::new();
+            for tab in self.tabs.iter_mut() {
+                if tab.webview.is_some() {
+                    tab.webview = None;
+                    tab.fs_core = None;
+                    tab.fs_token = None;
+                    let y = self.ext_scroll_y.remove(&tab.id).unwrap_or(0);
+                    jobs.push((tab.id, tab.url.clone(), y));
+                }
+            }
+            self.ext_scroll_y.clear();
+            self.ext_scroll_pending.clear();
+            *self.page_web_context.borrow_mut() =
+                wry::WebContext::new(Some(profile_sync::webview_page_data_dir()));
+            self.ext_recreate_pending = Some(jobs);
+            self.layout();
+            self.push_state();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(3000));
+                let _ = proxy.send_event(UserEvent::ExtRecreateNow);
+            });
+        }
+
+        /// Phase 2: the old environment has released the user-data
+        /// folder — rebuild every dropped page webview (current URL,
+        /// captured scroll) against the fresh environment, which
+        /// picks up the newly staged extension set.
+        fn finish_ext_recreate(&mut self) {
+            let Some(jobs) = self.ext_recreate_pending.take() else {
+                return;
+            };
+            for (id, url, y) in jobs {
+                if self.tab_mut(id).is_none() {
+                    continue;
+                }
+                match self.make_page_webview(id, &url) {
+                    Ok((wv, fs)) => {
+                        if let Some(tab) = self.tab_mut(id) {
+                            tab.webview = Some(wv);
+                            if let Some((core, token)) = fs {
+                                tab.fs_core = Some(core);
+                                tab.fs_token = Some(token);
+                            }
+                            tab.pending_scroll = if y > 0 { Some(y) } else { None };
+                            tab.loading = true;
+                        }
+                    }
+                    Err(e) => debug_log(&format!("ext-toggle recreate tab {id} failed: {e}")),
+                }
+            }
+            self.layout();
+            self.push_state();
         }
 
         fn make_ui_webview(&self, profile_dir: Option<PathBuf>) -> Result<WebView, String> {
@@ -1010,13 +1167,23 @@ mod imp {
                 zoom: 1.0,
                 fs_core: None,
                 fs_token: None,
+                pending_scroll: None,
             };
             if let TabInit::Web(u) = &init {
-                let (wv, fs) = self.make_page_webview(id, u)?;
-                tab.webview = Some(wv);
-                if let Some((core, token)) = fs {
-                    tab.fs_core = Some(core);
-                    tab.fs_token = Some(token);
+                if let Some(jobs) = self.ext_recreate_pending.as_mut() {
+                    // Extension-toggle reload in flight: building a
+                    // webview right now could hang against the folder
+                    // the old environment is still releasing. Queue
+                    // this tab; phase 2 builds it.
+                    jobs.push((id, u.clone(), 0));
+                    tab.loading = true;
+                } else {
+                    let (wv, fs) = self.make_page_webview(id, u)?;
+                    tab.webview = Some(wv);
+                    if let Some((core, token)) = fs {
+                        tab.fs_core = Some(core);
+                        tab.fs_token = Some(token);
+                    }
                 }
             }
             self.tabs.push(tab);
@@ -1456,7 +1623,7 @@ mod imp {
                             .extension_enabled_overrides
                             .insert(id.to_string(), en);
                         self.save_and_refresh();
-                        self.restage_extensions();
+                        self.begin_ext_restage();
                     }
                 }
                 "ext-set-pinned" => {
@@ -1484,7 +1651,7 @@ mod imp {
                             self.local.removed_extensions.push(id.to_string());
                         }
                         self.save_and_refresh();
-                        self.restage_extensions();
+                        self.begin_ext_restage();
                     }
                 }
                 "set-bookmark-bar" => {
@@ -1789,6 +1956,11 @@ mod imp {
             let Ok(value) = serde_json::from_str::<Value>(body) else {
                 return;
             };
+            if value["cmd"].as_str() == Some("scrollpos") {
+                let y = value["y"].as_i64().unwrap_or(0);
+                let _ = self.proxy.send_event(UserEvent::PageScroll(tab_id, y));
+                return;
+            }
             if value["cmd"].as_str() == Some("url-change") {
                 let kind = value["kind"].as_str().unwrap_or("push").to_string();
                 if let Some(url) = value["url"].as_str() {
@@ -1973,16 +2145,25 @@ mod imp {
             local.ask_where_download,
         )));
 
+        let base_snapshot = profile_sync::read_base_snapshot(profile_dir.as_deref());
         let mut app = App {
             window,
             ui: None,
             tabs: Vec::new(),
             active_id: 0,
             next_id: 1,
-            snapshot: profile_sync::build_snapshot(None, &local),
+            snapshot: profile_sync::merge_local_snapshot(&base_snapshot, &local),
+            base_snapshot,
+            snapshot_version: 1,
+            last_push_sig: std::cell::RefCell::new(String::new()),
             local,
             profile_dir: profile_dir.clone(),
             extensions_path: None,
+            ext_restaging: false,
+            ext_restage_pending: false,
+            ext_scroll_pending: std::collections::HashSet::new(),
+            ext_scroll_y: std::collections::HashMap::new(),
+            ext_recreate_pending: None,
             downloads: Vec::new(),
             closed_tabs: Vec::new(),
             cursor_logical: None,
@@ -2017,10 +2198,10 @@ mod imp {
                     // fingerprint): only pay for a full snapshot build
                     // (History DB copy + parse) when something that the
                     // snapshot depends on actually changed.
-                    let sig = profile_sync::snapshot_signature();
+                    let sig = profile_sync::chrome_signature();
                     if sig != last_sig {
                         last_sig = sig;
-                        let (snapshot, _) = profile_sync::collect_snapshot();
+                        let snapshot = profile_sync::collect_base_snapshot();
                         if sync_proxy.send_event(UserEvent::ProfileSync(
                             snapshot,
                             String::new(),
@@ -2386,6 +2567,15 @@ mod imp {
                         if !url.is_empty() && url != "about:blank" {
                             tab.url = url;
                         }
+                        if finished {
+                            if let Some(y) = tab.pending_scroll.take() {
+                                if let Some(wv) = tab.webview.as_ref() {
+                                    let _ = wv.evaluate_script(&format!(
+                                        "window.scrollTo(0,{y});"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     app.push_state();
                 }
@@ -2433,9 +2623,9 @@ mod imp {
                 }
                 Event::UserEvent(UserEvent::ProfileSync(snapshot, _sig)) => {
                     let was_bar_visible = app.bookmark_bar_visible;
-                    app.snapshot = snapshot;
+                    app.base_snapshot = snapshot;
                     app.local = profile_sync::load_local_state();
-                    app.recompute_bookmark_bar();
+                    app.refresh_snapshot();
                     // Only resize the webviews when the bookmark-bar
                     // strip actually appears/disappears — resizing on
                     // every sync repushed/repainted every page.
@@ -2443,6 +2633,28 @@ mod imp {
                         app.layout();
                     }
                     app.push_state();
+                }
+                Event::UserEvent(UserEvent::ExtRestaged(path)) => {
+                    app.extensions_path = path;
+                    app.ext_restaging = false;
+                    if app.ext_restage_pending {
+                        app.ext_restage_pending = false;
+                        app.begin_ext_restage();
+                    } else {
+                        app.begin_ext_recreate();
+                    }
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::ExtRecreateNow) => {
+                    app.finish_ext_recreate();
+                }
+                Event::UserEvent(UserEvent::PageScroll(id, y)) => {
+                    if app.ext_scroll_pending.remove(&id) {
+                        app.ext_scroll_y.insert(id, y);
+                        if app.ext_scroll_pending.is_empty() {
+                            app.start_ext_recreate_phase1();
+                        }
+                    }
                 }
                 _ => {}
             }

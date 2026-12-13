@@ -121,7 +121,11 @@ function luminance(hex) {
   if (!rgb) return 0.5;
   return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
 }
+let lastThemeKey = "";
 function applyTheme(colorHex, darkHint) {
+  const themeKey = `${colorHex}|${darkHint}`;
+  if (themeKey === lastThemeKey) return;
+  lastThemeKey = themeKey;
   const base = colorHex || (darkHint ? "#202124" : "#dee1e6");
   const dark = luminance(base) < 0.5;
   const root = document.documentElement.style;
@@ -287,7 +291,16 @@ function renderWindowControls() {
   $("#win-max").title = S.maximized ? "Restore" : "Maximize";
 }
 
+let lastTabsSig = "";
 function renderTabs() {
+  const sig =
+    S.activeTabId +
+    "|" +
+    S.tabs
+      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.can_back ? 1 : 0, t.can_forward ? 1 : 0, t.internal || "", t.zoom || 1].join(","))
+      .join(";");
+  if (sig === lastTabsSig) return;
+  lastTabsSig = sig;
   const wrap = $("#tabs");
   wrap.innerHTML = "";
   for (const tab of S.tabs) {
@@ -413,13 +426,16 @@ function renderToolbar() {
   const avatar = $("#profile-avatar");
   const initial = $("#profile-initial");
   const pic = (S.profile.name || "Y").charAt(0).toUpperCase();
-  send({ cmd: "debug", msg: `toolbar avatar_url=${S.profile.avatar_url} pinned=${(S.extensions || []).filter((e) => e.pinned).length} exts=${(S.extensions || []).length}` });
   if (S.profile.avatar_url) {
     avatar.hidden = false;
     initial.hidden = true;
-    avatar.onerror = () => { send({ cmd: "debug", msg: "avatar error" }); avatar.hidden = true; initial.hidden = false; initial.textContent = pic; };
-    avatar.onload = () => send({ cmd: "debug", msg: `avatar loaded ${avatar.naturalWidth}x${avatar.naturalHeight}` });
-    avatar.src = S.profile.avatar_url;
+    // Only assign src when the URL actually changed: resetting it on
+    // every renderAll reloaded/redecoded the image (visible flicker).
+    if (avatar.dataset.loadedSrc !== S.profile.avatar_url) {
+      avatar.dataset.loadedSrc = S.profile.avatar_url;
+      avatar.onerror = () => { avatar.hidden = true; initial.hidden = false; initial.textContent = pic; };
+      avatar.src = S.profile.avatar_url;
+    }
   } else {
     avatar.hidden = true;
     initial.hidden = false;
@@ -427,18 +443,25 @@ function renderToolbar() {
   }
   $("#profile-btn").title = S.profile.name;
 
-  // Pinned extensions
-  const pinnedWrap = $("#pinned-extensions");
-  pinnedWrap.innerHTML = "";
-  for (const ext of S.extensions.filter((e) => e.pinned)) {
-    const img = document.createElement("img");
-    img.src = ext.icon_url;
-    img.alt = ext.name;
-    img.title = ext.name;
-    img.onerror = () => { send({ cmd: "debug", msg: `ext icon error ${ext.id} src=${img.src}` }); img.remove(); };
-    img.onload = () => send({ cmd: "debug", msg: `ext icon ok ${ext.id} ${img.naturalWidth}x${img.naturalHeight}` });
-    img.addEventListener("click", () => showExtensionPopup(ext));
-    pinnedWrap.appendChild(img);
+  // Pinned extensions (rebuilt only when the pinned set changes;
+  // clearing innerHTML here on every push reload-flickered icons)
+  const pinnedSig = S.extensions
+    .filter((e) => e.pinned)
+    .map((e) => `${e.id}@${e.icon_url}#${e.enabled ? 1 : 0}`)
+    .join("|");
+  if (pinnedSig !== renderToolbar._pinnedSig) {
+    renderToolbar._pinnedSig = pinnedSig;
+    const pinnedWrap = $("#pinned-extensions");
+    pinnedWrap.innerHTML = "";
+    for (const ext of S.extensions.filter((e) => e.pinned)) {
+      const img = document.createElement("img");
+      img.src = ext.icon_url;
+      img.alt = ext.name;
+      img.title = ext.name;
+      img.onerror = () => img.remove();
+      img.addEventListener("click", () => showExtensionPopup(ext));
+      pinnedWrap.appendChild(img);
+    }
   }
 
   // Downloads button
@@ -454,11 +477,18 @@ function bookmarkBarRoot() {
   return (S.bookmarks || []).find((r) => r.key === "bookmark_bar");
 }
 
+let lastBookmarkBarSig = "";
 function renderBookmarkBar() {
   const bar = $("#bookmark-bar");
   const visible = Boolean(S.bookmarkBarVisible);
   bar.classList.toggle("shown", visible);
-  if (!visible) return;
+  if (!visible) {
+    lastBookmarkBarSig = "";
+    return;
+  }
+  const bbSig = JSON.stringify(S.bookmarks || []);
+  if (bbSig === lastBookmarkBarSig) return;
+  lastBookmarkBarSig = bbSig;
   const wrap = $("#bb-items");
   wrap.querySelectorAll(".bb-item").forEach((n) => n.remove());
   const root = bookmarkBarRoot();
@@ -765,14 +795,71 @@ document.addEventListener("click", (e) => {
 });
 
 /* ------------------------------------------------------------- internal pages */
+let lastInternalSig = null;
+let lastInternalPage = null;
+function internalSignature(tab) {
+  const p = S.profile;
+  switch (tab.internal) {
+    case "settings": {
+      let bmCount = 0;
+      for (const root of S.bookmarks || []) {
+        bmCount += flattenBookmarks(root.children).filter((n) => n.url).length;
+      }
+      return JSON.stringify([
+        settingsSection, settingsQuery, p.name, p.avatar_url, p.theme_color, p.dark_theme,
+        p.bookmark_bar_mode, p.color_mode, p.font_size, p.show_home_button, p.homepage,
+        p.search_url_template, p.startup_mode, p.startup_urls, p.download_dir,
+        p.ask_where_download, p.profile_source, p.profile_dir, S.sync_ok, S.appVersion,
+        bmCount, (S.extensions || []).length,
+      ]);
+    }
+    case "history": {
+      const h = S.history || [];
+      const last = h[h.length - 1] || {};
+      return [internalState.historyQuery, h.length, (h[0] && h[0].url) || "", last.url || "", last.title || ""].join("|");
+    }
+    case "bookmarks": {
+      let count = 0;
+      let first = "";
+      for (const root of S.bookmarks || []) {
+        const flat = flattenBookmarks(root.children);
+        count += flat.filter((n) => n.url).length;
+        if (!first && flat[0]) first = flat[0].name || "";
+      }
+      return [internalState.bookmarksQuery, internalState.bookmarksRoot, count, first, JSON.stringify(internalState.collapsedFolders)].join("|");
+    }
+    case "extensions":
+      return (
+        JSON.stringify((S.extensions || []).map((e) => [e.id, e.enabled ? 1 : 0, e.pinned ? 1 : 0])) +
+        "|" + internalState.extensionsQuery
+      );
+    case "downloads":
+      return JSON.stringify(S.downloads || []);
+    case "newtab":
+      return JSON.stringify((S.top_sites || []).slice(0, 10).map((s) => s.url)) + "|" + p.name;
+    default:
+      return tab.internal || "";
+  }
+}
+
 function renderInternal() {
   const tab = activeTab();
   const page = $("#internal-page");
   if (!tab || !tab.internal) {
     page.hidden = true;
+    lastInternalPage = null;
+    lastInternalSig = null;
     return;
   }
   page.hidden = false;
+  // Skip the full re-render when nothing this page displays has
+  // changed: onState fires many times per page load, and rebuilding
+  // the DOM each time flickered, dropped input focus, and reset
+  // scroll. Real re-renders also preserve the scroll position.
+  const sig = internalSignature(tab);
+  if (tab.internal === lastInternalPage && sig === lastInternalSig) return;
+  const samePage = tab.internal === lastInternalPage;
+  const prevScroll = page.scrollTop;
   const c = $("#internal-content");
   switch (tab.internal) {
     case "newtab": c.innerHTML = renderNewTab(); wireNewTab(); break;
@@ -783,6 +870,9 @@ function renderInternal() {
     case "settings": c.innerHTML = renderSettings(); wireSettings(); break;
     default: c.innerHTML = "";
   }
+  lastInternalPage = tab.internal;
+  lastInternalSig = sig;
+  if (samePage) page.scrollTop = prevScroll;
 }
 
 function renderNewTab() {
@@ -949,13 +1039,13 @@ function renderExtensions() {
       <div class="ext-card-actions">
         <button class="btn" data-ext-pin="${esc(x.id)}">${icon("pin", 16)} ${x.pinned ? "Unpin" : "Pin to toolbar"}</button>
         <span class="spacer"></span>
-        <span class="switch ${x.enabled ? "on" : ""}" data-ext-toggle="${esc(x.id)}" title="${x.enabled ? "Disable" : "Enable"}"></span>
+        <button type="button" class="switch ${x.enabled ? "on" : ""}" data-ext-toggle="${esc(x.id)}" role="switch" aria-checked="${Boolean(x.enabled)}" aria-label="${esc(x.name)}" title="${x.enabled ? "Disable" : "Enable"}"></button>
         <button class="btn danger" data-ext-remove="${esc(x.id)}">Remove</button>
       </div></div>`)
     .join("");
   return `<div class="page-wrap">
     <div class="page-title">Extensions</div>
-    <div class="page-sub">Synced from your Chrome profile — names, icons, permissions and enabled/pinned state match what Chrome has installed. Enabled MV3 extensions run inside pages (staged copies loaded into WebView2); toggles take effect for newly opened tabs. WebView2 cannot host extension action popups, so a pinned extension's toolbar button opens its homepage here instead.</div>
+    <div class="page-sub">Synced from your Chrome profile — names, icons, permissions and enabled/pinned state match what Chrome has installed. Enabled MV3 extensions run inside pages (staged copies loaded into WebView2); toggles reload your open pages immediately with the new extension set. WebView2 cannot host extension action popups, so a pinned extension's toolbar button opens its homepage here instead.</div>
     <div class="search-box">${icon("search", 18)}<input id="ext-search" type="text" placeholder="Search extensions" value="${esc(internalState.extensionsQuery)}"></div>
     <div class="ext-grid">${cards || `<div class="empty-state">No extensions found in your Chrome profile.</div>`}</div>
   </div>`;
@@ -974,8 +1064,10 @@ function wireExtensions() {
   }
   $$("[data-ext-toggle]").forEach((el) =>
     el.addEventListener("click", () => {
-      const ext = (S.extensions || []).find((x) => x.id === el.dataset.extToggle);
-      if (ext) send({ cmd: "ext-set-enabled", id: ext.id, enabled: !ext.enabled });
+      const on = el.classList.toggle("on");
+      el.setAttribute("aria-checked", String(on));
+      el.title = on ? "Disable" : "Enable";
+      send({ cmd: "ext-set-enabled", id: el.dataset.extToggle, enabled: on });
     })
   );
   $$("[data-ext-pin]").forEach((b) =>
@@ -1199,7 +1291,7 @@ function renderSettings() {
   const appearanceInner = `<div class="set-card">
       ${row("Theme", `Colour synced from your Chrome theme: ${esc(p.theme_color || "default")}. Pick a colour to override it locally.`, `<div style="display:flex;gap:7px;flex:none">${swatches}</div>`)}
       ${row("Mode", "", `<select class="set-select" id="set-color-mode">${modeOptions}</select>`)}
-      ${row("Show home button", homeOn ? "Enabled" : "Disabled", `<span class="switch ${homeOn ? "on" : ""}" id="set-home-toggle"></span>`)}
+      ${row("Show home button", homeOn ? "Enabled" : "Disabled", `<button type="button" class="switch ${homeOn ? "on" : ""}" id="set-home-toggle" role="switch" aria-checked="${homeOn}" aria-label="Show home button"></button>`)}
       <div id="set-home-rows" ${homeOn ? "" : "hidden"}>
         <label class="set-row set-row-sub set-row-click">
           <input type="radio" name="home-kind" value="ntp" ${homeCustom ? "" : "checked"}>
@@ -1262,7 +1354,7 @@ function renderSettings() {
         p.download_dir ? "Custom download folder." : "Your Windows Downloads folder.",
         `<input class="set-input" id="set-dl-dir" type="text" style="width:210px" placeholder="Downloads folder" value="${esc(p.download_dir || "")}"><button class="set-btn" id="set-dl-choose">Choose…</button><button class="set-btn" id="set-dl-open">Open</button>`
       )}
-      ${row("Ask where to save each file before downloading", "", `<span class="switch ${p.ask_where_download ? "on" : ""}" id="set-ask-toggle"></span>`)}
+      ${row("Ask where to save each file before downloading", "", `<button type="button" class="switch ${p.ask_where_download ? "on" : ""}" id="set-ask-toggle" role="switch" aria-checked="${Boolean(p.ask_where_download)}" aria-label="Ask where to save each file before downloading"></button>`)}
     </div>`;
 
   /* ---- Accessibility ---- */
@@ -1381,7 +1473,11 @@ function wireSettings() {
   if (fontSel) fontSel.addEventListener("change", () => send({ cmd: "set-font-size", size: fontSel.value }));
 
   const homeToggle = $("#set-home-toggle");
-  if (homeToggle) homeToggle.addEventListener("click", () => send({ cmd: "set-show-home", shown: p.show_home_button === false }));
+  if (homeToggle) homeToggle.addEventListener("click", () => {
+    const on = homeToggle.classList.toggle("on");
+    homeToggle.setAttribute("aria-checked", String(on));
+    send({ cmd: "set-show-home", shown: on });
+  });
   const homeInput = $("#set-homepage");
   const syncHomeInput = () => {
     const custom = (document.querySelector('input[name="home-kind"]:checked') || {}).value === "custom";
@@ -1436,7 +1532,11 @@ function wireSettings() {
   const dlOpen = $("#set-dl-open");
   if (dlOpen) dlOpen.addEventListener("click", () => send({ cmd: "open-downloads-dir" }));
   const askToggle = $("#set-ask-toggle");
-  if (askToggle) askToggle.addEventListener("click", () => send({ cmd: "set-ask-where", ask: !p.ask_where_download }));
+  if (askToggle) askToggle.addEventListener("click", () => {
+    const on = askToggle.classList.toggle("on");
+    askToggle.setAttribute("aria-checked", String(on));
+    send({ cmd: "set-ask-where", ask: on });
+  });
 
   const clearBtn = $("#set-clear-btn");
   if (clearBtn) clearBtn.addEventListener("click", () => {

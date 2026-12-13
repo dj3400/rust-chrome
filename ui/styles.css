@@ -432,6 +432,7 @@ svg { pointer-events: none; }
 }
 .switch.on { background: var(--accent); }
 .switch.on::after { left: 16px; background: #202124; }
+button.switch { border: none; padding: 0; font: inherit; }
 
 /* profile menu header */
 .profile-head {

@@ -1038,9 +1038,11 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
     }
 }
 
-/// Build the full snapshot merged with local sync state. `None` profile
-/// (no Chrome found) yields a valid empty snapshot so the UI still works.
-pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSnapshot {
+/// Chrome-only snapshot (no local overlay applied): profile as synced,
+/// raw bookmarks, Chrome-enabled extensions, imported history. Building
+/// this is the expensive part (History DB copy + parse), so the app
+/// caches it and only re-merges the cheap local overlay on edits.
+pub fn read_base_snapshot(profile_dir: Option<&Path>) -> SyncSnapshot {
     let Some(profile_dir) = profile_dir else {
         return SyncSnapshot {
             profile: ProfileInfo {
@@ -1072,7 +1074,31 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
         };
     };
 
-    let mut profile = read_profile_info(profile_dir);
+    let profile = read_profile_info(profile_dir);
+    let bookmarks = read_bookmarks(profile_dir);
+    let bookmark_count: usize = bookmarks
+        .iter()
+        .map(|r| count_bookmarks(&r.children))
+        .sum();
+    let history = read_history(profile_dir);
+    let top_sites = derive_top_sites(&history);
+    SyncSnapshot {
+        profile,
+        bookmarks,
+        bookmark_count,
+        extensions: read_extensions(profile_dir, &LocalState::default()),
+        history,
+        top_sites,
+        sync_ok: true,
+    }
+}
+
+/// Apply the local overlay (settings, starred/hidden bookmarks,
+/// extension enabled/pinned/removed overrides, recorded history) over
+/// a cached base snapshot. Cheap: no profile-file I/O, so it is safe
+/// to run on the UI thread for every preference edit.
+pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnapshot {
+    let mut profile = base.profile.clone();
     if let Some(v) = local.bookmark_bar_shown {
         profile.bookmark_bar_shown = v;
     }
@@ -1112,7 +1138,7 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
     profile.homepage = local.homepage.clone().unwrap_or_default();
     profile.show_home_button = local.show_home_button.unwrap_or(true);
 
-    let mut bookmarks = read_bookmarks(profile_dir);
+    let mut bookmarks = base.bookmarks.clone();
     for root in bookmarks.iter_mut() {
         prune_hidden(&mut root.children, &local.hidden_bookmark_guids);
     }
@@ -1144,12 +1170,36 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
         .map(|r| count_bookmarks(&r.children))
         .sum();
 
+    // Extension toggles/pins/removals are pure field adjustments over
+    // the base (Chrome-truth) extension list.
+    let removed: std::collections::HashSet<&str> =
+        local.removed_extensions.iter().map(|s| s.as_str()).collect();
+    let extensions = base
+        .extensions
+        .iter()
+        .filter(|e| !removed.contains(e.id.as_str()))
+        .map(|e| {
+            let mut e = e.clone();
+            if let Some(en) = local.extension_enabled_overrides.get(&e.id) {
+                e.enabled = *en;
+            }
+            if let Some(pinned) = &local.pinned_extensions {
+                e.pinned = pinned.iter().any(|id| id == &e.id);
+            }
+            e
+        })
+        .collect();
+
     // Imported Chrome history merged with pages visited in the Rust
     // browser itself, aggregated per URL (like Chrome's urls table),
     // newest first.
     let mut by_url: std::collections::HashMap<String, HistoryItem> =
         std::collections::HashMap::new();
-    let mut merge_item = |item: HistoryItem| {
+    for item in base
+        .history
+        .iter()
+        .filter(|h| h.last_visit_unix > local.history_cleared_after_unix)
+    {
         match by_url.get_mut(&item.url) {
             Some(existing) => {
                 existing.visit_count += item.visit_count;
@@ -1157,19 +1207,13 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
                     existing.last_visit_unix = item.last_visit_unix;
                 }
                 if !item.title.is_empty() {
-                    existing.title = item.title;
+                    existing.title = item.title.clone();
                 }
             }
             None => {
-                by_url.insert(item.url.clone(), item);
+                by_url.insert(item.url.clone(), item.clone());
             }
         }
-    };
-    for item in read_history(profile_dir)
-        .into_iter()
-        .filter(|h| h.last_visit_unix > local.history_cleared_after_unix)
-    {
-        merge_item(item);
     }
     for visit in &local.recorded_history {
         if visit.unix > local.history_cleared_after_unix
@@ -1183,12 +1227,26 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
             && !visit.url.contains("display=popup")
             && !visit.url.contains("ux_mode=popup")
         {
-            merge_item(HistoryItem {
+            let item = HistoryItem {
                 url: visit.url.clone(),
                 title: visit.title.clone(),
                 visit_count: 1,
                 last_visit_unix: visit.unix,
-            });
+            };
+            match by_url.get_mut(&item.url) {
+                Some(existing) => {
+                    existing.visit_count += item.visit_count;
+                    if item.last_visit_unix > existing.last_visit_unix {
+                        existing.last_visit_unix = item.last_visit_unix;
+                    }
+                    if !item.title.is_empty() {
+                        existing.title = item.title.clone();
+                    }
+                }
+                None => {
+                    by_url.insert(item.url.clone(), item);
+                }
+            }
         }
     }
     let mut history: Vec<HistoryItem> = by_url.into_values().collect();
@@ -1199,10 +1257,35 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
         profile,
         bookmarks,
         bookmark_count,
-        extensions: read_extensions(profile_dir, local),
+        extensions,
         history,
         top_sites,
-        sync_ok: true,
+        sync_ok: base.sync_ok,
+    }
+}
+
+/// Build the full snapshot merged with local sync state. Kept for the
+/// sync thread's standalone collection and tests; the app itself caches
+/// the base and re-merges via `merge_local_snapshot`.
+pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSnapshot {
+    merge_local_snapshot(&read_base_snapshot(profile_dir), local)
+}
+
+/// Chrome-only snapshot for the running app's base cache.
+pub fn collect_base_snapshot() -> SyncSnapshot {
+    match find_chrome_user_data() {
+        Some(user_data) => read_base_snapshot(Some(&find_profile_dir(&user_data))),
+        None => read_base_snapshot(None),
+    }
+}
+
+/// Signature of Chrome's profile files ONLY (excludes the local
+/// overlay): local edits are merged instantly by the app itself, so
+/// the background sync thread only needs to watch Chrome's files.
+pub fn chrome_signature() -> String {
+    match find_chrome_user_data() {
+        Some(user_data) => profile_signature(&find_profile_dir(&user_data)),
+        None => "no-profile".to_string(),
     }
 }
 
