@@ -125,6 +125,23 @@ mod imp {
       document.addEventListener('fullscreenchange', () => {
         window.ipc.postMessage(JSON.stringify({ cmd: 'fullscreen', active: !!document.fullscreenElement }));
       });
+      // Same-document history tracking: SPA navigations (YouTube, X)
+      // use history.pushState and never fire host navigation events, so
+      // without this the host's back/forward stack stays empty and the
+      // buttons do nothing. Report push/replace/pop so the host stack
+      // mirrors the browser's.
+      (() => {
+        const notify = (kind) => {
+          try {
+            window.ipc.postMessage(JSON.stringify({ cmd: 'url-change', kind, url: location.href }));
+          } catch (e) {}
+        };
+        const origPush = history.pushState.bind(history);
+        const origReplace = history.replaceState.bind(history);
+        history.pushState = (...a) => { const r = origPush(...a); notify('push'); return r; };
+        history.replaceState = (...a) => { const r = origReplace(...a); notify('replace'); return r; };
+        addEventListener('popstate', () => notify('pop'));
+      })();
     "#;
 
     #[derive(Debug)]
@@ -910,13 +927,127 @@ mod imp {
             if target < 0 || target as usize >= tab.history.len() {
                 return;
             }
-            let target_url = tab.history[target as usize].clone();
+            let target = target as usize;
+            let core = tab.fs_core.clone();
             if let Some(tab) = self.active_tab_mut() {
-                tab.pending_hist = Some(target as usize);
-                if let Some(wv) = &tab.webview {
-                    let _ = wv.load_url(&target_url);
+                tab.pending_hist = Some(target);
+            }
+            // Traverse the browser's own history stack (handles
+            // same-document entries correctly: popstate fires, scroll
+            // restores). load_url of the tracked URL would reload
+            // same-document targets instead of traversing to them.
+            let traversed = match &core {
+                Some(core) => unsafe {
+                    if delta < 0 {
+                        core.GoBack()
+                    } else {
+                        core.GoForward()
+                    }
+                }
+                .is_ok(),
+                None => false,
+            };
+            if !traversed {
+                // Fallback: load the tracked entry URL directly.
+                if let Some(tab) = self.active_tab_mut() {
+                    let url = tab.history[target].clone();
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.load_url(&url);
+                    }
                 }
             }
+            debug_log(&format!(
+                "history_go delta={delta} target={target} traversed={traversed}"
+            ));
+            self.push_state();
+        }
+
+        /// Same-document URL change reported by the injected script
+        /// (`push` / `replace` / `pop`). Mirrors the change into the
+        /// host history stack so Back/Forward stay accurate on SPAs.
+        fn on_url_change(&mut self, id: u64, kind: &str, url: &str) {
+            let mut visit: Option<(String, String)> = None;
+            if let Some(tab) = self.tab_mut(id) {
+                tab.url = url.to_string();
+                if let Some(p) = tab.pending_hist.take() {
+                    if p < tab.history.len() {
+                        tab.history[p] = url.to_string();
+                        tab.hist_index = Some(p);
+                    }
+                } else {
+                    match kind {
+                        "replace" => {
+                            if let Some(i) = tab.hist_index {
+                                if i < tab.history.len() {
+                                    tab.history[i] = url.to_string();
+                                }
+                            }
+                        }
+                        "pop" => {
+                            if let Some(i) = tab.hist_index {
+                                let mut found: Option<usize> = None;
+                                if tab.history.get(i).map(|s| s == url).unwrap_or(false) {
+                                    found = Some(i);
+                                } else {
+                                    let mut radius = 1usize;
+                                    while radius <= tab.history.len() {
+                                        if i >= radius
+                                            && tab
+                                                .history
+                                                .get(i - radius)
+                                                .map(|s| s == url)
+                                                .unwrap_or(false)
+                                        {
+                                            found = Some(i - radius);
+                                            break;
+                                        }
+                                        if tab
+                                            .history
+                                            .get(i + radius)
+                                            .map(|s| s == url)
+                                            .unwrap_or(false)
+                                        {
+                                            found = Some(i + radius);
+                                            break;
+                                        }
+                                        if i < radius && i + radius >= tab.history.len() {
+                                            break;
+                                        }
+                                        radius += 1;
+                                    }
+                                }
+                                if let Some(p) = found {
+                                    tab.hist_index = Some(p);
+                                }
+                            }
+                        }
+                        _ => {
+                            let current = tab
+                                .hist_index
+                                .and_then(|i| tab.history.get(i))
+                                .cloned();
+                            if current.as_deref() != Some(url) {
+                                let keep = tab.hist_index.map(|i| i + 1).unwrap_or(0);
+                                tab.history.truncate(keep);
+                                tab.history.push(url.to_string());
+                                tab.hist_index = Some(tab.history.len() - 1);
+                            }
+                        }
+                    }
+                }
+                if kind == "push" {
+                    visit = Some((tab.url.clone(), tab.title.clone()));
+                }
+                debug_log(&format!(
+                    "url-change tab={id} kind={kind} url={url} stack={:?} idx={:?}",
+                    tab.history, tab.hist_index
+                ));
+            }
+            if let Some((u, t)) = &visit {
+                self.record_visit(u, t);
+            }
+            self.persist_session();
+            self.push_state();
         }
 
         fn set_zoom(&mut self, delta: f64, reset: bool) {
@@ -1287,6 +1418,15 @@ mod imp {
             let Ok(value) = serde_json::from_str::<Value>(body) else {
                 return;
             };
+            if value["cmd"].as_str() == Some("url-change") {
+                let kind = value["kind"].as_str().unwrap_or("push").to_string();
+                if let Some(url) = value["url"].as_str() {
+                    if !url.is_empty() {
+                        self.on_url_change(tab_id, &kind, url);
+                    }
+                }
+                return;
+            }
             if value["cmd"].as_str() == Some("fullscreen") {
                 self.set_tab_fullscreen(tab_id, value["active"].as_bool().unwrap_or(false));
                 return;
@@ -1746,7 +1886,20 @@ mod imp {
                     let mut visit: Option<(String, String)> = None;
                     if let Some(tab) = app.tab_mut(id) {
                         tab.url = url.clone();
-                        if let Some(pending) = tab.pending_hist.take() {
+                        let pending_ok = tab.pending_hist.map_or(false, |p| {
+                            p < tab.history.len()
+                                && (tab.history[p] == url
+                                    || tab
+                                        .hist_index
+                                        .map(|i| (p as i32 - i as i32).abs() == 1)
+                                        .unwrap_or(false))
+                        });
+                        if url == "about:blank" && tab.history.is_empty() && !pending_ok {
+                            // Transient initial blank before the first real
+                            // navigation; recording it would make the first
+                            // Back press land on a blank page.
+                        } else if pending_ok {
+                            let pending = tab.pending_hist.take().unwrap();
                             tab.hist_index = Some(pending);
                             if tab.history.get(pending) != Some(&url) {
                                 if let Some(slot) = tab.history.get_mut(pending) {
@@ -1754,17 +1907,39 @@ mod imp {
                                 }
                             }
                         } else {
-                            let current = tab
-                                .hist_index
-                                .and_then(|i| tab.history.get(i))
-                                .cloned();
-                            if current.as_deref() != Some(url.as_str()) {
-                                let keep = tab.hist_index.map(|i| i + 1).unwrap_or(0);
-                                tab.history.truncate(keep);
-                                tab.history.push(url.clone());
-                                tab.hist_index = Some(tab.history.len() - 1);
+                            tab.pending_hist = None;
+                            // Native traversal triggered without our
+                            // history_go (e.g. page script history.back()):
+                            // an adjacent-entry URL moves the index instead
+                            // of pushing a duplicate entry.
+                            let adjacent = match tab.hist_index {
+                                Some(i) if i > 0 && tab.history.get(i - 1).map(|s| s == &url).unwrap_or(false) => {
+                                    Some(i - 1)
+                                }
+                                Some(i) if tab.history.get(i + 1).map(|s| s == &url).unwrap_or(false) => {
+                                    Some(i + 1)
+                                }
+                                _ => None,
+                            };
+                            if let Some(p) = adjacent {
+                                tab.hist_index = Some(p);
+                            } else {
+                                let current = tab
+                                    .hist_index
+                                    .and_then(|i| tab.history.get(i))
+                                    .cloned();
+                                if current.as_deref() != Some(url.as_str()) {
+                                    let keep = tab.hist_index.map(|i| i + 1).unwrap_or(0);
+                                    tab.history.truncate(keep);
+                                    tab.history.push(url.clone());
+                                    tab.hist_index = Some(tab.history.len() - 1);
+                                }
                             }
                         }
+                        debug_log(&format!(
+                            "hist tab={id} url={url} stack={:?} idx={:?}",
+                            tab.history, tab.hist_index
+                        ));
                         if tab.title.is_empty() || tab.title == host_of(&url) {
                             tab.title = host_of(&url);
                         }
