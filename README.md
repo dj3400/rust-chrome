@@ -105,6 +105,13 @@ snapshot — nothing is ever written back into Chrome's profile. The Rust
 browser's own WebView2 profile (cookies/cache for visited pages) lives
 at `%LOCALAPPDATA%\RustChrome\webview2`.
 
+Chrome-identical tab/link behaviour includes middle-click tab close,
+drag-to-reorder tabs, Ctrl+Shift+T reopen-closed-tab, and Ctrl/Cmd+click
+or middle-click on links/bookmarks opening background tabs. WebView2
+cannot host extension *action popups* (`chrome-extension://` navigation
+is rewritten to an error page), so a pinned extension's toolbar button
+opens its popup-style menu here (enable/pin/homepage/options) instead.
+
 Two behaviours are Chrome-identical on the Rust side: **session restore**
 (open tabs are persisted to the overlay and reopened, with the previously
 active tab active, on the next launch; explicit launch URLs open on top),

@@ -1,6 +1,6 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Rust rewrite of the 'Google Chrome' Start Menu shortcut: a launcher that installs itself as the .lnk and forwards to the real chrome.exe"
 license = "MIT"

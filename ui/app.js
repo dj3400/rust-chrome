@@ -316,6 +316,38 @@ function renderTabs() {
     el.addEventListener("auxclick", (e) => {
       if (e.button === 1) send({ cmd: "close-tab", id: tab.id });
     });
+    // Drag to reorder (Chrome tab dragging).
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest(".tab-close")) return;
+      const startX = e.clientX;
+      let dragging = false;
+      const move = (ev) => {
+        const dx = ev.clientX - startX;
+        if (!dragging && Math.abs(dx) < 5) return;
+        dragging = true;
+        el.classList.add("tab-dragging");
+        el.style.transform = `translateX(${dx}px)`;
+        el.style.zIndex = "5";
+      };
+      const up = (ev) => {
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+        if (!dragging) return;
+        el.classList.remove("tab-dragging");
+        el.style.transform = "";
+        el.style.zIndex = "";
+        const tabEls = Array.from(wrap.querySelectorAll(".tab"));
+        let insertBefore = tabEls.length;
+        for (let i = 0; i < tabEls.length; i++) {
+          if (tabEls[i] === el) continue;
+          const r = tabEls[i].getBoundingClientRect();
+          if (ev.clientX < r.left + r.width / 2) { insertBefore = i; break; }
+        }
+        send({ cmd: "move-tab", id: tab.id, toIndex: insertBefore });
+      };
+      document.addEventListener("pointermove", move);
+      document.addEventListener("pointerup", up);
+    });
     const favImg = el.querySelector(".tab-favicon img");
     if (favImg) {
       favImg.addEventListener("error", () => {
@@ -441,7 +473,13 @@ function bookmarkBarItem(node) {
   } else {
     el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(node.name))}</span>`;
     el.title = node.name;
-    el.addEventListener("click", () => send({ cmd: "navigate", url: node.url }));
+    el.addEventListener("click", (e) => {
+      if (e.ctrlKey || e.metaKey) send({ cmd: "open-tab-bg", url: node.url });
+      else send({ cmd: "navigate", url: node.url });
+    });
+    el.addEventListener("auxclick", (e) => {
+      if (e.button === 1) send({ cmd: "open-tab-bg", url: node.url });
+    });
     el.addEventListener("mouseenter", (e) => setStatus(node.url));
     el.addEventListener("mouseleave", () => setStatus(null));
   }
@@ -648,7 +686,7 @@ function showExtensionPopup(ext) {
     <div class="menu-item" data-action="ext-toggle" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}"><span class="menu-label" style="padding-left:30px">${ext.enabled ? "Disable extension" : "Enable extension"}</span><span class="switch ${ext.enabled ? "on" : ""}"></span></div>
     <div class="menu-item" data-action="ext-pin" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}">${icon("pin", 18)}<span class="menu-label">${ext.pinned ? "Unpin from toolbar" : "Pin to toolbar"}</span></div>
     <div class="menu-separator"></div>
-    ${menuItem("settings", "Extension options", "open-internal", "extensions")}`;
+    ${ext.homepage_url ? menuItem("globe", "Visit extension homepage", "open-url", ext.homepage_url) : ""}${menuItem("settings", "Extension options", "open-internal", "extensions")}`;
   openPopup(html, $("#ext-btn"), true);
 }
 
@@ -711,6 +749,10 @@ document.addEventListener("click", (e) => {
       if (ext) showExtensionPopup(ext);
       break;
     }
+    case "open-url":
+      closePopup();
+      send({ cmd: "open-tab", url: arg });
+      break;
     case "download-open-folder":
       if (arg) send({ cmd: "open-path", path: arg });
       break;
@@ -908,7 +950,7 @@ function renderExtensions() {
     .join("");
   return `<div class="page-wrap">
     <div class="page-title">Extensions</div>
-    <div class="page-sub">Synced from your Chrome profile — names, icons, permissions and enabled/pinned state match what Chrome has installed. Note: this browser runs on WebView2, which does not expose the Chrome extension runtime, so extensions are listed and managed here but their background/content scripts do not execute in pages yet.</div>
+    <div class="page-sub">Synced from your Chrome profile — names, icons, permissions and enabled/pinned state match what Chrome has installed. Enabled MV3 extensions run inside pages (staged copies loaded into WebView2); toggles take effect for newly opened tabs. WebView2 cannot host extension action popups, so a pinned extension's toolbar button opens its homepage here instead.</div>
     <div class="search-box">${icon("search", 18)}<input id="ext-search" type="text" placeholder="Search extensions" value="${esc(internalState.extensionsQuery)}"></div>
     <div class="ext-grid">${cards || `<div class="empty-state">No extensions found in your Chrome profile.</div>`}</div>
   </div>`;

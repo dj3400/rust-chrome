@@ -86,6 +86,7 @@ pub struct ExtensionInfo {
     pub icon_url: String,
     pub permissions: Vec<String>,
     pub location: u32,
+    pub homepage_url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -512,6 +513,7 @@ struct ParsedManifest {
     manifest_version: u32,
     icon_rel: Option<String>,
     permissions: Vec<String>,
+    homepage_url: String,
 }
 
 fn pick_icon(manifest: &Value) -> Option<String> {
@@ -571,6 +573,10 @@ fn parse_manifest(manifest: &Value, messages: Option<&Value>) -> ParsedManifest 
         manifest_version: manifest["manifest_version"].as_u64().unwrap_or(0) as u32,
         icon_rel: pick_icon(manifest).or_else(|| pick_action_icon(manifest)),
         permissions,
+        homepage_url: manifest["homepage_url"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -666,6 +672,7 @@ pub fn read_extensions(
             icon_url: format!("/exticon/{id}"),
             permissions: parsed.permissions,
             location: 1,
+            homepage_url: parsed.homepage_url,
         });
     }
     out.retain(|e| !local.removed_extensions.contains(&e.id));
@@ -1084,6 +1091,9 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
             && !visit.url.is_empty()
             && !visit.url.starts_with("about:")
             && !visit.url.starts_with("data:")
+            && !visit.url.starts_with("chrome-search://")
+            && !visit.url.starts_with("chrome-extension://")
+            && !visit.url.starts_with("devtools://")
         {
             merge_item(HistoryItem {
                 url: visit.url.clone(),

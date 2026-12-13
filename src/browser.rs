@@ -71,6 +71,28 @@ mod imp {
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action }));
         }
       }, true);
+      // Chrome link behaviour: Ctrl/Cmd+click and middle-click open in
+      // a background tab instead of navigating this tab.
+      const linkHref = (t) => {
+        const a = t && t.closest ? t.closest('a[href]') : null;
+        return a && a.href && !a.href.startsWith('javascript:') ? a.href : null;
+      };
+      document.addEventListener('click', (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        const href = linkHref(e.target);
+        if (href) {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'open-tab-bg', url: href }));
+        }
+      }, true);
+      document.addEventListener('mousedown', (e) => {
+        if (e.button !== 1) return;
+        const href = linkHref(e.target);
+        if (href) {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'open-tab-bg', url: href }));
+        }
+      }, true);
     "#;
 
     #[derive(Debug)]
@@ -374,7 +396,13 @@ mod imp {
         /// Record a page visit in the Rust browser into the local
         /// history overlay (merged over imported Chrome history).
         fn record_visit(&mut self, url: &str, title: &str) {
-            if url.is_empty() || url.starts_with("about:") || url.starts_with("data:") {
+            if url.is_empty()
+                || url.starts_with("about:")
+                || url.starts_with("data:")
+                || url.starts_with("chrome-search://")
+                || url.starts_with("chrome-extension://")
+                || url.starts_with("devtools://")
+            {
                 return;
             }
             let now = SystemTime::now()
@@ -749,6 +777,36 @@ mod imp {
                         }
                     }
                 }
+                "open-tab" => {
+                    if let Some(url) = value["url"].as_str() {
+                        let _ = self.create_tab(TabInit::Web(url.to_string()));
+                    }
+                }
+                "open-tab-bg" => {
+                    if let Some(url) = value["url"].as_str() {
+                        self.open_tab_background(url.to_string());
+                    }
+                }
+                "move-tab" => {
+                    if let (Some(id), Some(to)) =
+                        (value["id"].as_u64(), value["toIndex"].as_u64())
+                    {
+                        if let Some(from) = self.tabs.iter().position(|t| t.id == id) {
+                            let tab = self.tabs.remove(from);
+                            // toIndex counts positions in the list as it
+                            // was before removal (insert-before index).
+                            let mut insert = to as usize;
+                            if insert > from {
+                                insert -= 1;
+                            }
+                            let insert = insert.min(self.tabs.len());
+                            self.tabs.insert(insert, tab);
+                            self.layout();
+                            self.push_state();
+                            self.persist_session();
+                        }
+                    }
+                }
                 "close-tab" => {
                     if let Some(id) = value["id"].as_u64() {
                         if self.close_tab(id) {
@@ -1012,11 +1070,38 @@ mod imp {
             }
         }
 
+        /// Open a URL in a new background tab (Chrome Ctrl+click /
+        /// middle-click behaviour), keeping the current tab active.
+        fn open_tab_background(&mut self, url: String) {
+            let prev_active = self.active_id;
+            if self.create_tab(TabInit::Web(url)).is_ok() {
+                self.active_id = prev_active;
+                self.layout();
+                self.push_state();
+                self.persist_session();
+            }
+        }
+
         fn handle_page_shortcut(&mut self, body: &str) {
             let Ok(value) = serde_json::from_str::<Value>(body) else {
                 return;
             };
-            let action = value["action"].as_str().unwrap_or("");
+            // Link clicks from pages (Ctrl+click / middle-click) arrive as
+        // {cmd:'open-tab'|'open-tab-bg', url} instead of a shortcut name.
+        if let Some(url) = value["url"].as_str() {
+            match value["cmd"].as_str() {
+                Some("open-tab-bg") => {
+                    self.open_tab_background(url.to_string());
+                    return;
+                }
+                Some("open-tab") => {
+                    let _ = self.create_tab(TabInit::Web(url.to_string()));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let action = value["action"].as_str().unwrap_or("");
             let ui_script = |app: &App, script: &str| {
                 if let Some(ui) = &app.ui {
                     let _ = ui.evaluate_script(script);

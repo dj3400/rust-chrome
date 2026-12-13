@@ -72,6 +72,7 @@ svg { pointer-events: none; }
   overflow: hidden;
 }
 
+.tab-dragging { opacity: 0.75; pointer-events: none; }
 .tab {
   position: relative;
   display: flex;
