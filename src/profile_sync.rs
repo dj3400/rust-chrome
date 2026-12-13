@@ -1118,22 +1118,58 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
     }
 }
 
+/// Cheap fingerprint of everything that affects the built snapshot:
+/// Chrome profile file stats plus the snapshot-relevant local overlay
+/// fields. Session fields are deliberately excluded — persisting the
+/// tab list must not by itself trigger a snapshot rebuild/repush.
+pub fn snapshot_signature() -> String {
+    let local = load_local_state();
+    match find_chrome_user_data() {
+        Some(user_data) => {
+            let profile_dir = find_profile_dir(&user_data);
+            format!(
+                "{}|{}",
+                profile_signature(&profile_dir),
+                local_snapshot_fingerprint(&local)
+            )
+        }
+        None => format!("no-profile|{}", local_snapshot_fingerprint(&local)),
+    }
+}
+
+fn local_snapshot_fingerprint(local: &LocalState) -> String {
+    let last_visit = local
+        .recorded_history
+        .last()
+        .map(|v| format!("{}:{}:{}", v.url, v.unix, v.title))
+        .unwrap_or_default();
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+        local.starred.iter().map(|s| (&s.url, &s.title)).collect::<Vec<_>>(),
+        local.hidden_bookmark_guids,
+        local.extension_enabled_overrides,
+        local.pinned_extensions,
+        local.history_cleared_after_unix,
+        local.removed_extensions,
+        local.bookmark_bar_shown,
+        local.theme_color,
+        local.search_url_template,
+        local.recorded_history.len(),
+        last_visit,
+    )
+}
+
 /// Convenience: locate the profile, load local state, build + sign.
 pub fn collect_snapshot() -> (SyncSnapshot, String) {
     let local = load_local_state();
     match find_chrome_user_data() {
         Some(user_data) => {
             let profile_dir = find_profile_dir(&user_data);
-            let sig = format!(
-                "{}|{:?}",
-                profile_signature(&profile_dir),
-                serde_json::to_string(&local).unwrap_or_default()
-            );
-            (build_snapshot(Some(&profile_dir), &local), sig)
+            (build_snapshot(Some(&profile_dir), &local), snapshot_signature())
         }
         None => (
             build_snapshot(None, &local),
-            "no-profile".to_string(),
+            format!("no-profile|{}", local_snapshot_fingerprint(&local)),
         ),
     }
 }

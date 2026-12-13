@@ -53,6 +53,11 @@ mod imp {
     /// while a page (not the UI surface) has focus.
     const PAGE_KEY_SCRIPT: &str = r#"
       document.addEventListener('keydown', (e) => {
+        if (e.key === 'F5') {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'reload' }));
+          return;
+        }
         if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
         const k = e.key.toLowerCase();
         const map = {
@@ -437,9 +442,12 @@ mod imp {
             }
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("visit record failed: {e}"));
-                return;
             }
-            self.refresh_snapshot();
+            // No synchronous snapshot rebuild here: build_snapshot copies
+            // and queries the profile History DB (~150ms) and used to run
+            // on the main thread for every navigation, visibly freezing
+            // the UI. The sync thread pushes a fresh snapshot within one
+            // poll interval (its signature includes recorded_history).
         }
 
         /// Update the title of the most recently recorded visit (page
@@ -452,7 +460,8 @@ mod imp {
                 if last.url == url && last.title != title {
                     last.title = title.to_string();
                     let _ = profile_sync::save_local_state(&self.local);
-                    self.refresh_snapshot();
+                    // Snapshot refresh happens on the sync thread (see
+                    // record_visit) to keep the main thread responsive.
                 }
             }
         }
@@ -689,6 +698,22 @@ mod imp {
             self.persist_session();
         }
 
+        /// Reload the active page tab, with a load_url fallback if the
+        /// webview's reload fails, and spinner feedback in the UI.
+        fn reload_active(&mut self) {
+            let Some(tab) = self.active_tab() else { return };
+            let url = tab.url.clone();
+            let Some(wv) = tab.webview.as_ref() else { return };
+            if wv.reload().is_err() && !url.is_empty() {
+                debug_log(&format!("reload() failed for {url}; falling back to load_url"));
+                let _ = wv.load_url(&url);
+            }
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = true;
+            }
+            self.push_state();
+        }
+
         fn navigate_active(&mut self, raw_url: &str) -> Result<(), String> {
             let url = raw_url.trim();
             if url.is_empty() {
@@ -827,11 +852,7 @@ mod imp {
                 }
                 "back" => self.history_go(-1),
                 "forward" => self.history_go(1),
-                "reload" => {
-                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
-                        let _ = wv.reload();
-                    }
-                }
+                "reload" => self.reload_active(),
                 "stop" => {
                     if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.evaluate_script("window.stop()");
@@ -1138,11 +1159,7 @@ mod imp {
                         }
                     }
                 }
-                "reload" => {
-                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
-                        let _ = wv.reload();
-                    }
-                }
+                "reload" => self.reload_active(),
                 "print" => {
                     if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.print();
@@ -1291,17 +1308,20 @@ mod imp {
             std::thread::spawn(move || {
                 let mut last_sig = String::new();
                 loop {
-                    let (snapshot, sig) = profile_sync::collect_snapshot();
+                    // Cheap signature first (file stats + overlay
+                    // fingerprint): only pay for a full snapshot build
+                    // (History DB copy + parse) when something that the
+                    // snapshot depends on actually changed.
+                    let sig = profile_sync::snapshot_signature();
                     if sig != last_sig {
                         last_sig = sig;
+                        let (snapshot, _) = profile_sync::collect_snapshot();
                         if sync_proxy.send_event(UserEvent::ProfileSync(
-                            snapshot.clone(),
+                            snapshot,
                             String::new(),
                         )).is_err() {
                             break;
                         }
-                        // keep last_sig in sync with what was sent
-                        let _ = &snapshot;
                     }
                     std::thread::sleep(Duration::from_millis(2500));
                 }
@@ -1589,9 +1609,16 @@ mod imp {
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::ProfileSync(snapshot, _sig)) => {
+                    let was_bar_visible = app.bookmark_bar_visible;
                     app.snapshot = snapshot;
                     app.local = profile_sync::load_local_state();
-                    app.layout();
+                    app.recompute_bookmark_bar();
+                    // Only resize the webviews when the bookmark-bar
+                    // strip actually appears/disappears — resizing on
+                    // every sync repushed/repainted every page.
+                    if app.bookmark_bar_visible != was_bar_visible {
+                        app.layout();
+                    }
                     app.push_state();
                 }
                 _ => {}
