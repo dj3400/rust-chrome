@@ -198,6 +198,14 @@ pub fn webview_page_data_dir() -> PathBuf {
     webview_subdir("webview2-pages")
 }
 
+/// Fallback page data folder, used only when a page webview build with
+/// extensions fails and is retried without them: a retry environment
+/// must not reuse the pages folder with different options while the
+/// failed environment may still be alive (that combination hangs).
+pub fn webview_fallback_data_dir() -> PathBuf {
+    webview_subdir("webview2-pages-fallback")
+}
+
 fn webview_subdir(name: &str) -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -1094,6 +1102,9 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
             && !visit.url.starts_with("chrome-search://")
             && !visit.url.starts_with("chrome-extension://")
             && !visit.url.starts_with("devtools://")
+            && !visit.url.contains("accounts.google.com/gsi/")
+            && !visit.url.contains("display=popup")
+            && !visit.url.contains("ux_mode=popup")
         {
             merge_item(HistoryItem {
                 url: visit.url.clone(),

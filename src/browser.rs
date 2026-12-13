@@ -41,8 +41,8 @@ mod imp {
     };
     use wry::http::{header::CONTENT_TYPE, Request, Response};
     use wry::{
-        NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
-        WebViewBuilderExtWindows,
+        NewWindowFeatures, NewWindowResponse, PageLoadEvent, Rect, WebView,
+        WebViewBuilder, WebViewBuilderExtWindows,
     };
 
     const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -183,6 +183,9 @@ mod imp {
         /// extensions enabled) against the UI environment's folder hangs
         /// on this machine.
         page_web_context: std::cell::RefCell<wry::WebContext>,
+        /// Fallback-context for extension-less retries on a separate data
+        /// folder (see profile_sync::webview_fallback_data_dir).
+        page_web_context_fallback: std::cell::RefCell<wry::WebContext>,
     }
 
     fn debug_log(msg: &str) {
@@ -196,6 +199,19 @@ mod imp {
                 let _ = writeln!(f, "{msg}");
             }
         }
+    }
+
+    /// URLs that only exist inside OAuth/sign-in popup flows (Google GIS
+    /// transform/select/auth pages). With popups denied these used to be
+    /// opened as full tabs and then persisted/restored forever as dead
+    /// "Sign In" tabs; they are transient by nature and must never
+    /// become session tabs or history entries.
+    fn is_transient_popup_url(url: &str) -> bool {
+        url.contains("accounts.google.com/gsi/")
+            || url.contains("display=popup")
+            || url.contains("/o/oauth2/v2/auth")
+            || url.contains("ux_mode=popup")
+            || url.contains("redirect_uri=gis_transform")
     }
 
     fn internal_label(kind: &str) -> &'static str {
@@ -386,19 +402,25 @@ mod imp {
         /// Persist the current tab list into the local overlay state so
         /// the next launch restores the session (Chrome-like).
         fn persist_session(&mut self) {
-            self.local.session_tabs = self
+            let kept: Vec<(u64, profile_sync::SessionTab)> = self
                 .tabs
                 .iter()
-                .map(|t| profile_sync::SessionTab {
-                    url: t.url.clone(),
-                    internal: t.internal.clone(),
+                .filter(|t| !is_transient_popup_url(&t.url))
+                .map(|t| {
+                    (
+                        t.id,
+                        profile_sync::SessionTab {
+                            url: t.url.clone(),
+                            internal: t.internal.clone(),
+                        },
+                    )
                 })
                 .collect();
-            self.local.session_active = self
-                .tabs
+            self.local.session_active = kept
                 .iter()
-                .position(|t| t.id == self.active_id)
+                .position(|(id, _)| *id == self.active_id)
                 .unwrap_or(0);
+            self.local.session_tabs = kept.into_iter().map(|(_, tab)| tab).collect();
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("session persist failed: {e}"));
             }
@@ -413,6 +435,7 @@ mod imp {
                 || url.starts_with("chrome-search://")
                 || url.starts_with("chrome-extension://")
                 || url.starts_with("devtools://")
+                || is_transient_popup_url(url)
             {
                 return;
             }
@@ -534,21 +557,21 @@ mod imp {
                 self.extensions_path.as_ref().map(|p| p.display().to_string())
             ));
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.make_page_webview_with(tab_id, url, self.extensions_path.as_deref())
+                self.make_page_webview_with(tab_id, url, self.extensions_path.as_deref(), false)
             }));
             match attempt {
                 Ok(Ok(wv)) => Ok(wv),
                 Ok(Err(e)) => {
                     if self.extensions_path.is_some() {
                         debug_log(&format!("page webview with extensions failed ({e}); retrying without"));
-                        self.make_page_webview_with(tab_id, url, None)
+                        self.make_page_webview_with(tab_id, url, None, true)
                     } else {
                         Err(e)
                     }
                 }
                 Err(_) => {
                     debug_log("page webview with extensions PANICKED; retrying without");
-                    self.make_page_webview_with(tab_id, url, None)
+                    self.make_page_webview_with(tab_id, url, None, true)
                 }
             }
         }
@@ -558,6 +581,7 @@ mod imp {
             tab_id: u64,
             url: &str,
             extensions_path: Option<&Path>,
+            fallback_context: bool,
         ) -> Result<WebView, String> {
             let page_y = self.chrome_height();
             let page_h = self.height.saturating_sub(page_y);
@@ -569,8 +593,12 @@ mod imp {
             let dl_done_proxy = self.proxy.clone();
             let ipc_proxy = self.proxy.clone();
 
-            let mut ctx = self.page_web_context.borrow_mut();
-            let builder = WebViewBuilder::new_with_web_context(&mut ctx)
+            let mut ctx_guard = if fallback_context {
+                self.page_web_context_fallback.borrow_mut()
+            } else {
+                self.page_web_context.borrow_mut()
+            };
+            let builder = WebViewBuilder::new_with_web_context(&mut ctx_guard)
                 .with_bounds(Self::rect(0, page_y, self.width, page_h))
                 .with_url(url)
                 .with_initialization_script(PAGE_KEY_SCRIPT)
@@ -588,9 +616,20 @@ mod imp {
                         url,
                     });
                 })
-                .with_new_window_req_handler(move |url: String, _features| {
-                    let _ = newwin_proxy.send_event(UserEvent::OpenTab(url));
-                    NewWindowResponse::Deny
+                .with_new_window_req_handler(move |url: String, features: NewWindowFeatures| {
+                    // window.open() popups (OAuth flows like Google
+                    // sign-in, payment sheets) carry window features and
+                    // need a real popup window sharing this webview's
+                    // environment — turning them into tabs breaks the
+                    // opener/postMessage handshake and sign-in hangs.
+                    // Plain target=_blank links have no features and keep
+                    // opening as tabs, like Chrome.
+                    if features.size.is_some() || features.position.is_some() {
+                        NewWindowResponse::Allow
+                    } else {
+                        let _ = newwin_proxy.send_event(UserEvent::OpenTab(url));
+                        NewWindowResponse::Deny
+                    }
                 })
                 .with_download_started_handler(move |url: String, path: &mut PathBuf| {
                     *path = choose_download_path(path);
@@ -1299,6 +1338,9 @@ mod imp {
             page_web_context: std::cell::RefCell::new(wry::WebContext::new(Some(
                 profile_sync::webview_page_data_dir(),
             ))),
+            page_web_context_fallback: std::cell::RefCell::new(wry::WebContext::new(Some(
+                profile_sync::webview_fallback_data_dir(),
+            ))),
         };
 
         // Sync thread: push a fresh snapshot whenever Chrome's profile
@@ -1388,6 +1430,9 @@ mod imp {
                         let saved_tabs = std::mem::take(&mut app.local.session_tabs);
                         let saved_active = app.local.session_active;
                         for st in &saved_tabs {
+                            if is_transient_popup_url(&st.url) {
+                                continue;
+                            }
                             let result = match &st.internal {
                                 Some(kind) => {
                                     app.create_tab(TabInit::Internal(kind.clone()))
