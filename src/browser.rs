@@ -1,0 +1,1471 @@
+//! The Rust Chrome browser window: a frameless tao window whose top strip
+//! is a WebView2 surface rendering the Chrome-style UI (`ui/`, served over
+//! the `app://` custom protocol), with one WebView2 page surface per tab
+//! below it. Internal pages (New Tab, History, Bookmarks, Extensions,
+//! Downloads, Settings) are rendered by the UI surface itself, like
+//! `chrome://` pages, while page webviews are hidden.
+//!
+//! State flow: Rust owns tabs/downloads/profile-sync and pushes full
+//! snapshots to the UI (`window.__chrome.onState(...)`); the UI sends
+//! JSON commands back over IPC. A background thread re-reads the Chrome
+//! profile (see `profile_sync`) whenever its files change and pushes a
+//! fresh snapshot, which is how bookmarks/history/extensions stay in sync
+//! with real Chrome while it is running.
+
+#[cfg(not(windows))]
+pub fn run(_initial_urls: Vec<String>) -> Result<(), String> {
+    Err("the Rust Chrome UI currently requires Windows (WebView2)".to_string())
+}
+
+#[cfg(windows)]
+pub fn run(initial_urls: Vec<String>) -> Result<(), String> {
+    imp::run(initial_urls)
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::super::profile_sync::{
+        self, LocalState, SyncSnapshot,
+    };
+    use std::borrow::Cow;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use serde::Serialize;
+    use serde_json::{json, Value};
+    use tao::dpi::{LogicalPosition, LogicalSize};
+    use tao::event::{Event, StartCause, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+    use tao::window::{
+        CursorIcon, ResizeDirection, Window, WindowBuilder,
+    };
+    use wry::http::{header::CONTENT_TYPE, Request, Response};
+    use wry::{
+        NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
+        WebViewBuilderExtWindows,
+    };
+
+    const INDEX_HTML: &str = include_str!("../ui/index.html");
+    const STYLES_CSS: &str = include_str!("../ui/styles.css");
+    const APP_JS: &str = include_str!("../ui/app.js");
+
+    /// Injected into every web page: forward browser shortcuts that fire
+    /// while a page (not the UI surface) has focus.
+    const PAGE_KEY_SCRIPT: &str = r#"
+      document.addEventListener('keydown', (e) => {
+        if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+        const k = e.key.toLowerCase();
+        const map = {
+          t: 'new-tab', w: 'close-tab', l: 'focus-omnibox', f: 'find',
+          d: 'bookmark', r: 'reload', p: 'print', h: 'history', j: 'downloads',
+        };
+        let action = map[k];
+        if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
+        if ((k === '=' || k === '+')) action = 'zoom-in';
+        if (k === '-') action = 'zoom-out';
+        if (k === '0') action = 'zoom-reset';
+        if (e.altKey && e.key === 'ArrowLeft') action = 'back';
+        if (e.altKey && e.key === 'ArrowRight') action = 'forward';
+        if (action) {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action }));
+        }
+      }, true);
+    "#;
+
+    #[derive(Debug)]
+    enum UserEvent {
+        Ipc(String),
+        PageShortcut(String),
+        UiLoaded,
+        TabTitle(u64, String),
+        TabNavigated(u64, String),
+        TabLoad {
+            id: u64,
+            finished: bool,
+            url: String,
+        },
+        OpenTab(String),
+        DownloadStarted {
+            url: String,
+            path: PathBuf,
+        },
+        DownloadDone {
+            url: String,
+            path: Option<PathBuf>,
+            success: bool,
+        },
+        ProfileSync(SyncSnapshot, String),
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    struct DownloadEntry {
+        name: String,
+        url: String,
+        path: Option<String>,
+        status: String,
+    }
+
+    struct Tab {
+        id: u64,
+        webview: Option<WebView>,
+        title: String,
+        url: String,
+        loading: bool,
+        internal: Option<String>,
+        history: Vec<String>,
+        hist_index: Option<usize>,
+        pending_hist: Option<usize>,
+        zoom: f64,
+    }
+
+    #[derive(Clone)]
+    struct ClosedTab {
+        url: String,
+        internal: Option<String>,
+    }
+
+    struct App {
+        window: Window,
+        ui: Option<WebView>,
+        tabs: Vec<Tab>,
+        active_id: u64,
+        next_id: u64,
+        snapshot: SyncSnapshot,
+        local: LocalState,
+        profile_dir: Option<PathBuf>,
+        extensions_path: Option<PathBuf>,
+        downloads: Vec<DownloadEntry>,
+        closed_tabs: Vec<ClosedTab>,
+        width: u32,
+        height: u32,
+        bookmark_bar_visible: bool,
+        proxy: EventLoopProxy<UserEvent>,
+        initialized: bool,
+        pending_urls: Vec<String>,
+        /// WebContext for the UI surface (its own WebView2 data folder).
+        web_context: std::cell::RefCell<wry::WebContext>,
+        /// WebContext for page webviews, with a *different* data folder:
+        /// creating a second environment with different options (browser
+        /// extensions enabled) against the UI environment's folder hangs
+        /// on this machine.
+        page_web_context: std::cell::RefCell<wry::WebContext>,
+    }
+
+    fn debug_log(msg: &str) {
+        if let Ok(path) = std::env::var("CHROME_RUST_LOG") {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = writeln!(f, "{msg}");
+            }
+        }
+    }
+
+    fn internal_label(kind: &str) -> &'static str {
+        match kind {
+            "newtab" => "New Tab",
+            "history" => "History",
+            "bookmarks" => "Bookmarks",
+            "extensions" => "Extensions",
+            "downloads" => "Downloads",
+            "settings" => "Settings",
+            _ => "New Tab",
+        }
+    }
+
+    fn internal_from_chrome_url(url: &str) -> Option<&'static str> {
+        let rest = url.strip_prefix("chrome://")?;
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        match host {
+            "newtab" => Some("newtab"),
+            "history" => Some("history"),
+            "bookmarks" => Some("bookmarks"),
+            "extensions" => Some("extensions"),
+            "downloads" => Some("downloads"),
+            "settings" => Some("settings"),
+            _ => None,
+        }
+    }
+
+    fn host_of(url: &str) -> String {
+        let after = url.split("://").nth(1).unwrap_or(url);
+        let host = after.split(['/', '?', '#']).next().unwrap_or("");
+        host.split('@').last().unwrap_or(host)
+            .split(':').next().unwrap_or("")
+            .to_string()
+    }
+
+    fn find_bookmark_guid(nodes: &[profile_sync::BookmarkNode], url: &str) -> Option<String> {
+        for node in nodes {
+            if node.url.as_deref() == Some(url) {
+                if let Some(g) = &node.guid {
+                    return Some(g.clone());
+                }
+            }
+            if let Some(g) = find_bookmark_guid(&node.children, url) {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    fn choose_download_path(suggested: &Path) -> PathBuf {
+        let dir = std::env::var_os("USERPROFILE")
+            .map(|u| PathBuf::from(u).join("Downloads"))
+            .unwrap_or_else(|| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&dir);
+        let raw_name = suggested
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "download".to_string());
+        let clean: String = raw_name
+            .chars()
+            .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
+            .collect();
+        let (stem, ext) = match clean.rfind('.') {
+            Some(i) if i > 0 => (clean[..i].to_string(), clean[i..].to_string()),
+            _ => (clean, String::new()),
+        };
+        let mut candidate = dir.join(format!("{stem}{ext}"));
+        let mut n = 1;
+        while candidate.exists() {
+            candidate = dir.join(format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        candidate
+    }
+
+    impl App {
+        fn active_tab(&self) -> Option<&Tab> {
+            self.tabs.iter().find(|t| t.id == self.active_id)
+        }
+        fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+            let id = self.active_id;
+            self.tabs.iter_mut().find(|t| t.id == id)
+        }
+        fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+            self.tabs.iter_mut().find(|t| t.id == id)
+        }
+
+        fn recompute_bookmark_bar(&mut self) {
+            self.bookmark_bar_visible = match self.active_tab() {
+                Some(t) => match &t.internal {
+                    Some(kind) => kind == "newtab",
+                    None => self.snapshot.profile.bookmark_bar_shown,
+                },
+                None => self.snapshot.profile.bookmark_bar_shown,
+            };
+        }
+
+        fn chrome_height(&self) -> u32 {
+            92 + if self.bookmark_bar_visible { 30 } else { 0 }
+        }
+
+        fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
+            Rect {
+                position: LogicalPosition::new(x as f64, y as f64).into(),
+                size: LogicalSize::new(w as f64, h as f64).into(),
+            }
+        }
+
+        fn layout(&mut self) {
+            self.recompute_bookmark_bar();
+            let (w, h) = (self.width.max(1), self.height.max(1));
+            let active_internal = self
+                .active_tab()
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
+            if let Some(ui) = &self.ui {
+                let bounds = if active_internal {
+                    Self::rect(0, 0, w, h)
+                } else {
+                    Self::rect(0, 0, w, self.chrome_height().min(h))
+                };
+                let _ = ui.set_bounds(bounds);
+            }
+            let page_y = self.chrome_height().min(h);
+            let page_h = h.saturating_sub(page_y);
+            for tab in self.tabs.iter() {
+                if let Some(wv) = &tab.webview {
+                    let visible = tab.id == self.active_id && tab.internal.is_none();
+                    let _ = wv.set_visible(visible);
+                    if visible {
+                        let _ = wv.set_bounds(Self::rect(0, page_y, w, page_h));
+                    }
+                }
+            }
+        }
+
+        fn push_state(&self) {
+            let Some(ui) = &self.ui else { return };
+            let mut value = serde_json::to_value(&self.snapshot).unwrap_or_else(|_| json!({}));
+            let Some(obj) = value.as_object_mut() else { return };
+            let tabs: Vec<Value> = self
+                .tabs
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "title": t.title,
+                        "url": t.url,
+                        "loading": t.loading,
+                        "can_back": t.hist_index.map(|i| i > 0).unwrap_or(false),
+                        "can_forward": t.hist_index.map(|i| i + 1 < t.history.len()).unwrap_or(false),
+                        "internal": t.internal,
+                        "zoom": t.zoom,
+                    })
+                })
+                .collect();
+            obj.insert("tabs".into(), json!(tabs));
+            obj.insert("activeTabId".into(), json!(self.active_id));
+            obj.insert("maximized".into(), json!(self.window.is_maximized()));
+            obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
+            obj.insert("downloads".into(), json!(self.downloads));
+            let script = format!(
+                "window.__chrome && window.__chrome.onState({});",
+                value.to_string()
+            );
+            let _ = ui.evaluate_script(&script);
+        }
+
+        fn refresh_snapshot(&mut self) {
+            self.snapshot = profile_sync::build_snapshot(
+                self.profile_dir.as_deref(),
+                &self.local,
+            );
+            self.recompute_bookmark_bar();
+        }
+
+        fn save_and_refresh(&mut self) {
+            if let Err(e) = profile_sync::save_local_state(&self.local) {
+                eprintln!("warning: {e}");
+            }
+            self.refresh_snapshot();
+            self.layout();
+            self.push_state();
+        }
+
+        /// Persist the current tab list into the local overlay state so
+        /// the next launch restores the session (Chrome-like).
+        fn persist_session(&mut self) {
+            self.local.session_tabs = self
+                .tabs
+                .iter()
+                .map(|t| profile_sync::SessionTab {
+                    url: t.url.clone(),
+                    internal: t.internal.clone(),
+                })
+                .collect();
+            self.local.session_active = self
+                .tabs
+                .iter()
+                .position(|t| t.id == self.active_id)
+                .unwrap_or(0);
+            if let Err(e) = profile_sync::save_local_state(&self.local) {
+                debug_log(&format!("session persist failed: {e}"));
+            }
+        }
+
+        /// Record a page visit in the Rust browser into the local
+        /// history overlay (merged over imported Chrome history).
+        fn record_visit(&mut self, url: &str, title: &str) {
+            if url.is_empty() || url.starts_with("about:") || url.starts_with("data:") {
+                return;
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if let Some(last) = self.local.recorded_history.last_mut() {
+                if last.url == url {
+                    if !title.is_empty() {
+                        last.title = title.to_string();
+                    }
+                    last.unix = now;
+                    let _ = profile_sync::save_local_state(&self.local);
+                    return;
+                }
+            }
+            self.local.recorded_history.push(profile_sync::RecordedVisit {
+                url: url.to_string(),
+                title: title.to_string(),
+                unix: now,
+            });
+            const MAX_VISITS: usize = 5000;
+            if self.local.recorded_history.len() > MAX_VISITS {
+                let excess = self.local.recorded_history.len() - MAX_VISITS;
+                self.local.recorded_history.drain(0..excess);
+            }
+            if let Err(e) = profile_sync::save_local_state(&self.local) {
+                debug_log(&format!("visit record failed: {e}"));
+                return;
+            }
+            self.refresh_snapshot();
+        }
+
+        /// Update the title of the most recently recorded visit (page
+        /// titles arrive after the navigation event).
+        fn refine_visit_title(&mut self, url: &str, title: &str) {
+            if title.is_empty() {
+                return;
+            }
+            if let Some(last) = self.local.recorded_history.last_mut() {
+                if last.url == url && last.title != title {
+                    last.title = title.to_string();
+                    let _ = profile_sync::save_local_state(&self.local);
+                    self.refresh_snapshot();
+                }
+            }
+        }
+
+        /// Re-stage runtime extensions after an enable/remove toggle
+        /// so newly created tabs pick up the change without a restart.
+        fn restage_extensions(&mut self) {
+            if std::env::var("CHROME_RUST_EXT_PATH").is_ok() {
+                return;
+            }
+            if matches!(std::env::var("CHROME_RUST_NO_EXTENSIONS").as_deref(), Ok("1"))
+                || matches!(std::env::var("CHROME_RUST_EXT_RUNTIME").as_deref(), Ok("0"))
+            {
+                self.extensions_path = None;
+                return;
+            }
+            let Some(dir) = self.profile_dir.clone() else {
+                return;
+            };
+            let mut exts = profile_sync::read_extensions(&dir, &self.local);
+            if let Ok(only) = std::env::var("CHROME_RUST_EXT_TEST_ID") {
+                exts.retain(|e| e.id == only);
+            }
+            self.extensions_path = profile_sync::stage_extensions(&dir, &exts);
+            debug_log(&format!(
+                "extensions re-staged: {:?}",
+                self.extensions_path.as_ref().map(|p| p.display().to_string())
+            ));
+        }
+
+        fn make_ui_webview(&self, profile_dir: Option<PathBuf>) -> Result<WebView, String> {
+            let proxy = self.proxy.clone();
+            let mut ctx = self.web_context.borrow_mut();
+            let builder = WebViewBuilder::new_with_web_context(&mut ctx)
+                .with_bounds(Self::rect(0, 0, self.width, self.chrome_height()))
+                .with_url("app://localhost/index.html")
+                .with_custom_protocol("app".to_string(), move |_id, request| {
+                    serve_app_request(request, profile_dir.as_deref())
+                })
+                .with_ipc_handler({
+                    let proxy = proxy.clone();
+                    move |req: Request<String>| {
+                        let _ = proxy.send_event(UserEvent::Ipc(req.body().clone()));
+                    }
+                })
+                .with_on_page_load_handler({
+                    let proxy = proxy.clone();
+                    move |event: PageLoadEvent, _url: String| {
+                        if let PageLoadEvent::Finished = event {
+                            let _ = proxy.send_event(UserEvent::UiLoaded);
+                        }
+                    }
+                });
+            builder
+                .build(&self.window)
+                .map_err(|e| format!("failed to create UI webview (is WebView2 installed?): {e}"))
+        }
+
+        fn make_page_webview(
+            &self,
+            tab_id: u64,
+            url: &str,
+        ) -> Result<WebView, String> {
+            // Try with the synced Chrome extensions staged for WebView2;
+            // if the runtime rejects them (error or panic inside wry's
+            // extension loader), fall back to a plain webview rather than
+            // failing the tab or the process.
+            debug_log(&format!(
+                "make_page_webview tab={tab_id} ext={:?} url={url}",
+                self.extensions_path.as_ref().map(|p| p.display().to_string())
+            ));
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.make_page_webview_with(tab_id, url, self.extensions_path.as_deref())
+            }));
+            match attempt {
+                Ok(Ok(wv)) => Ok(wv),
+                Ok(Err(e)) => {
+                    if self.extensions_path.is_some() {
+                        debug_log(&format!("page webview with extensions failed ({e}); retrying without"));
+                        self.make_page_webview_with(tab_id, url, None)
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(_) => {
+                    debug_log("page webview with extensions PANICKED; retrying without");
+                    self.make_page_webview_with(tab_id, url, None)
+                }
+            }
+        }
+
+        fn make_page_webview_with(
+            &self,
+            tab_id: u64,
+            url: &str,
+            extensions_path: Option<&Path>,
+        ) -> Result<WebView, String> {
+            let page_y = self.chrome_height();
+            let page_h = self.height.saturating_sub(page_y);
+            let navigated_proxy = self.proxy.clone();
+            let title_proxy = self.proxy.clone();
+            let load_proxy = self.proxy.clone();
+            let newwin_proxy = self.proxy.clone();
+            let dl_start_proxy = self.proxy.clone();
+            let dl_done_proxy = self.proxy.clone();
+            let ipc_proxy = self.proxy.clone();
+
+            let mut ctx = self.page_web_context.borrow_mut();
+            let builder = WebViewBuilder::new_with_web_context(&mut ctx)
+                .with_bounds(Self::rect(0, page_y, self.width, page_h))
+                .with_url(url)
+                .with_initialization_script(PAGE_KEY_SCRIPT)
+                .with_navigation_handler(move |url: String| {
+                    let _ = navigated_proxy.send_event(UserEvent::TabNavigated(tab_id, url));
+                    true
+                })
+                .with_document_title_changed_handler(move |title: String| {
+                    let _ = title_proxy.send_event(UserEvent::TabTitle(tab_id, title));
+                })
+                .with_on_page_load_handler(move |event: PageLoadEvent, url: String| {
+                    let _ = load_proxy.send_event(UserEvent::TabLoad {
+                        id: tab_id,
+                        finished: matches!(event, PageLoadEvent::Finished),
+                        url,
+                    });
+                })
+                .with_new_window_req_handler(move |url: String, _features| {
+                    let _ = newwin_proxy.send_event(UserEvent::OpenTab(url));
+                    NewWindowResponse::Deny
+                })
+                .with_download_started_handler(move |url: String, path: &mut PathBuf| {
+                    *path = choose_download_path(path);
+                    let _ = dl_start_proxy.send_event(UserEvent::DownloadStarted {
+                        url,
+                        path: path.clone(),
+                    });
+                    true
+                })
+                .with_download_completed_handler(move |url: String, path: Option<PathBuf>, success: bool| {
+                    let _ = dl_done_proxy.send_event(UserEvent::DownloadDone {
+                        url,
+                        path,
+                        success,
+                    });
+                })
+                .with_ipc_handler(move |req: Request<String>| {
+                    let _ = ipc_proxy.send_event(UserEvent::PageShortcut(req.body().clone()));
+                })
+                .with_hotkeys_zoom(false);
+            let builder = match extensions_path {
+                Some(path) => builder
+                    .with_browser_extensions_enabled(true)
+                    .with_extensions_path(path.to_path_buf()),
+                None => builder,
+            };
+            builder
+                .build(&self.window)
+                .map_err(|e| format!("failed to create page webview: {e}"))
+        }
+
+        /// Create a tab and make it active. Returns Err on webview failure.
+        fn create_tab(&mut self, init: TabInit) -> Result<u64, String> {
+            let id = self.next_id;
+            self.next_id += 1;
+            let (title, url, internal) = match &init {
+                TabInit::Web(u) => {
+                    let host = host_of(u);
+                    (if host.is_empty() { u.clone() } else { host }, u.clone(), None)
+                }
+                TabInit::Internal(kind) => {
+                    (internal_label(kind).to_string(), String::new(), Some(kind.clone()))
+                }
+            };
+            let mut tab = Tab {
+                id,
+                webview: None,
+                title,
+                url,
+                loading: false,
+                internal,
+                history: Vec::new(),
+                hist_index: None,
+                pending_hist: None,
+                zoom: 1.0,
+            };
+            if let TabInit::Web(u) = &init {
+                tab.webview = Some(self.make_page_webview(id, u)?);
+            }
+            self.tabs.push(tab);
+            self.active_id = id;
+            self.layout();
+            self.push_state();
+            self.persist_session();
+            Ok(id)
+        }
+
+        /// Close a tab; returns true when it was the last one (exit app).
+        fn close_tab(&mut self, id: u64) -> bool {
+            let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+                return false;
+            };
+            let tab = self.tabs.remove(pos);
+            self.closed_tabs.push(ClosedTab {
+                url: tab.url.clone(),
+                internal: tab.internal.clone(),
+            });
+            if self.closed_tabs.len() > 10 {
+                self.closed_tabs.remove(0);
+            }
+            if self.tabs.is_empty() {
+                self.persist_session();
+                return true;
+            }
+            if self.active_id == id {
+                let next = self.tabs.get(pos).or_else(|| self.tabs.last()).unwrap();
+                self.active_id = next.id;
+            }
+            self.layout();
+            self.push_state();
+            self.persist_session();
+            false
+        }
+
+        fn convert_active_to_internal(&mut self, kind: &str) {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.webview = None;
+                tab.internal = Some(kind.to_string());
+                tab.title = internal_label(kind).to_string();
+                tab.url = String::new();
+                tab.loading = false;
+            }
+            self.layout();
+            self.push_state();
+            self.persist_session();
+        }
+
+        fn navigate_active(&mut self, raw_url: &str) -> Result<(), String> {
+            let url = raw_url.trim();
+            if url.is_empty() {
+                return Ok(());
+            }
+            if let Some(kind) = internal_from_chrome_url(url) {
+                self.convert_active_to_internal(kind);
+                return Ok(());
+            }
+            let active_id = self.active_id;
+            let needs_webview = self
+                .active_tab()
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
+            if needs_webview {
+                let wv = self.make_page_webview(active_id, url)?;
+                if let Some(tab) = self.tab_mut(active_id) {
+                    tab.webview = Some(wv);
+                    tab.internal = None;
+                    tab.title = host_of(url);
+                    tab.url = url.to_string();
+                    tab.history.clear();
+                    tab.hist_index = None;
+                    tab.pending_hist = None;
+                }
+            } else if let Some(tab) = self.active_tab_mut() {
+                if let Some(wv) = &tab.webview {
+                    wv.load_url(url).map_err(|e| format!("navigation failed: {e}"))?;
+                }
+                tab.url = url.to_string();
+            }
+            self.layout();
+            self.push_state();
+            Ok(())
+        }
+
+        fn history_go(&mut self, delta: i32) {
+            let Some(tab) = self.active_tab() else { return };
+            let Some(idx) = tab.hist_index else { return };
+            let target = idx as i32 + delta;
+            if target < 0 || target as usize >= tab.history.len() {
+                return;
+            }
+            let target_url = tab.history[target as usize].clone();
+            if let Some(tab) = self.active_tab_mut() {
+                tab.pending_hist = Some(target as usize);
+                if let Some(wv) = &tab.webview {
+                    let _ = wv.load_url(&target_url);
+                }
+            }
+        }
+
+        fn set_zoom(&mut self, delta: f64, reset: bool) {
+            let Some(tab) = self.active_tab_mut() else { return };
+            tab.zoom = if reset {
+                1.0
+            } else {
+                (tab.zoom + delta).clamp(0.25, 5.0)
+            };
+            let zoom = tab.zoom;
+            if let Some(wv) = &tab.webview {
+                let _ = wv.zoom(zoom);
+            }
+            self.push_state();
+        }
+
+        /// Handle one UI IPC JSON message. Ok(true) means exit the app.
+        fn handle_ipc(&mut self, body: &str) -> Result<bool, String> {
+            let value: Value = serde_json::from_str(body)
+                .map_err(|e| format!("bad IPC message: {e}"))?;
+            let cmd = value["cmd"].as_str().unwrap_or("");
+            match cmd {
+                "ready" => self.push_state(),
+                "debug" => {
+                    if let Some(msg) = value["msg"].as_str() {
+                        debug_log(&format!("ui: {msg}"));
+                    }
+                }
+                "new-tab" => {
+                    self.create_tab(TabInit::Internal("newtab".into()))?;
+                }
+                "activate-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        if self.tabs.iter().any(|t| t.id == id) {
+                            self.active_id = id;
+                            self.layout();
+                            self.push_state();
+                            self.persist_session();
+                            if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                                let _ = wv.focus();
+                            }
+                        }
+                    }
+                }
+                "close-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        if self.close_tab(id) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                "navigate" => {
+                    if let Some(url) = value["url"].as_str() {
+                        self.navigate_active(url)?;
+                    }
+                }
+                "back" => self.history_go(-1),
+                "forward" => self.history_go(1),
+                "reload" => {
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.reload();
+                    }
+                }
+                "stop" => {
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.evaluate_script("window.stop()");
+                    }
+                }
+                "home" => {
+                    self.convert_active_to_internal("newtab");
+                }
+                "open-internal" => {
+                    if let Some(page) = value["page"].as_str() {
+                        let is_internal = self
+                            .active_tab()
+                            .map(|t| t.internal.is_some())
+                            .unwrap_or(false);
+                        if is_internal {
+                            self.convert_active_to_internal(page);
+                        } else {
+                            self.create_tab(TabInit::Internal(page.to_string()))?;
+                        }
+                    }
+                }
+                "new-window" => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).spawn();
+                    }
+                }
+                "minimize" => self.window.set_minimized(true),
+                "toggle-maximize" => {
+                    let next = !self.window.is_maximized();
+                    self.window.set_maximized(next);
+                }
+                "close-window" => return Ok(true),
+                "drag" => {
+                    let _ = self.window.drag_window();
+                }
+                "hit-test" => self.handle_hit_test(&value),
+                "zoom" => {
+                    let reset = value["reset"].as_bool().unwrap_or(false);
+                    let delta = value["delta"].as_f64().unwrap_or(0.0);
+                    self.set_zoom(delta, reset);
+                }
+                "print" => {
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.print();
+                    }
+                }
+                "find" => {
+                    let query = value["query"].as_str().unwrap_or("");
+                    let dir = value["dir"].as_i64().unwrap_or(0);
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let q = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+                        let backwards = dir < 0;
+                        let _ = wv.evaluate_script(&format!(
+                            "window.find({q}, false, {backwards}, true, false, false)"
+                        ));
+                    }
+                }
+                "bookmark-toggle" => {
+                    let url = value["url"].as_str().unwrap_or("").to_string();
+                    let title = value["title"].as_str().unwrap_or("").to_string();
+                    if !url.is_empty() {
+                        self.toggle_bookmark(&url, &title);
+                    }
+                }
+                "delete-bookmark" => {
+                    let guid = value["guid"].as_str().map(|s| s.to_string());
+                    let url = value["url"].as_str().unwrap_or("").to_string();
+                    let local = value["local"].as_bool().unwrap_or(false);
+                    if local {
+                        self.local.starred.retain(|s| s.url != url);
+                    } else if let Some(g) = guid {
+                        if !self.local.hidden_bookmark_guids.contains(&g) {
+                            self.local.hidden_bookmark_guids.push(g);
+                        }
+                    }
+                    self.save_and_refresh();
+                }
+                "clear-history" => {
+                    self.local.history_cleared_after_unix =
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                    self.save_and_refresh();
+                }
+                "ext-set-enabled" => {
+                    if let (Some(id), Some(en)) = (
+                        value["id"].as_str(),
+                        value["enabled"].as_bool(),
+                    ) {
+                        self.local
+                            .extension_enabled_overrides
+                            .insert(id.to_string(), en);
+                        self.save_and_refresh();
+                        self.restage_extensions();
+                    }
+                }
+                "ext-set-pinned" => {
+                    if let (Some(id), Some(pinned)) = (
+                        value["id"].as_str(),
+                        value["pinned"].as_bool(),
+                    ) {
+                        let mut list: Vec<String> = self
+                            .snapshot
+                            .extensions
+                            .iter()
+                            .filter(|e| e.pinned && e.id != id)
+                            .map(|e| e.id.clone())
+                            .collect();
+                        if pinned {
+                            list.push(id.to_string());
+                        }
+                        self.local.pinned_extensions = Some(list);
+                        self.save_and_refresh();
+                    }
+                }
+                "ext-remove" => {
+                    if let Some(id) = value["id"].as_str() {
+                        if !self.local.removed_extensions.iter().any(|x| x == id) {
+                            self.local.removed_extensions.push(id.to_string());
+                        }
+                        self.save_and_refresh();
+                        self.restage_extensions();
+                    }
+                }
+                "set-bookmark-bar" => {
+                    if let Some(shown) = value["shown"].as_bool() {
+                        self.local.bookmark_bar_shown = Some(shown);
+                        self.save_and_refresh();
+                    }
+                }
+                "set-theme" => {
+                    if let Some(color) = value["color"].as_str() {
+                        self.local.theme_color = Some(color.to_string());
+                        self.save_and_refresh();
+                    }
+                }
+                "set-search-template" => {
+                    if let Some(t) = value["template"].as_str() {
+                        self.local.search_url_template = Some(t.to_string());
+                        self.save_and_refresh();
+                    }
+                }
+                "reset-local-state" => {
+                    self.local = LocalState::default();
+                    self.save_and_refresh();
+                }
+                "reopen-closed" => {
+                    if let Some(closed) = self.closed_tabs.pop() {
+                        let init = match closed.internal {
+                            Some(kind) => TabInit::Internal(kind),
+                            None if !closed.url.is_empty() => TabInit::Web(closed.url),
+                            None => TabInit::Internal("newtab".into()),
+                        };
+                        self.create_tab(init)?;
+                    }
+                }
+                "open-path" => {
+                    if let Some(path) = value["path"].as_str() {
+                        reopen_path(path);
+                    }
+                }
+                _ => {}
+            }
+            Ok(false)
+        }
+
+        fn toggle_bookmark(&mut self, url: &str, title: &str) {
+            // Find an existing bookmark (Chrome-synced or local) for url.
+            let mut found_guid: Option<String> = None;
+            for root in &self.snapshot.bookmarks {
+                if let Some(g) = find_bookmark_guid(&root.children, url) {
+                    found_guid = Some(g);
+                    break;
+                }
+            }
+            let is_local = self.local.starred.iter().any(|s| s.url == url);
+            if let Some(guid) = found_guid {
+                if !self.local.hidden_bookmark_guids.contains(&guid) {
+                    self.local.hidden_bookmark_guids.push(guid);
+                }
+            } else if is_local {
+                self.local.starred.retain(|s| s.url != url);
+            } else {
+                self.local.starred.push(profile_sync::StarredBookmark {
+                    url: url.to_string(),
+                    title: if title.is_empty() {
+                        host_of(url)
+                    } else {
+                        title.to_string()
+                    },
+                });
+            }
+            self.save_and_refresh();
+        }
+
+        fn handle_hit_test(&self, value: &Value) {
+            let x = value["x"].as_f64().unwrap_or(0.0);
+            let y = value["y"].as_f64().unwrap_or(0.0);
+            let (w, h) = (self.width as f64, self.height as f64);
+            let inset = 6.0;
+            let left = x < inset;
+            let right = x >= w - inset;
+            let top = y < inset;
+            let bottom = y >= h - inset;
+            let dir = match (top, bottom, left, right) {
+                (true, _, true, _) => Some(ResizeDirection::NorthWest),
+                (true, _, _, true) => Some(ResizeDirection::NorthEast),
+                (_, true, true, _) => Some(ResizeDirection::SouthWest),
+                (_, true, _, true) => Some(ResizeDirection::SouthEast),
+                (true, _, _, _) => Some(ResizeDirection::North),
+                (_, true, _, _) => Some(ResizeDirection::South),
+                (_, _, true, _) => Some(ResizeDirection::West),
+                (_, _, _, true) => Some(ResizeDirection::East),
+                _ => None,
+            };
+            match value["kind"].as_str().unwrap_or("") {
+                "move" => {
+                    let cursor = match dir {
+                        Some(ResizeDirection::West) | Some(ResizeDirection::East) => {
+                            CursorIcon::EResize
+                        }
+                        Some(ResizeDirection::North) | Some(ResizeDirection::South) => {
+                            CursorIcon::NResize
+                        }
+                        Some(ResizeDirection::NorthWest) | Some(ResizeDirection::SouthEast) => {
+                            CursorIcon::NwResize
+                        }
+                        Some(ResizeDirection::NorthEast) | Some(ResizeDirection::SouthWest) => {
+                            CursorIcon::NeResize
+                        }
+                        None => CursorIcon::Default,
+                    };
+                    self.window.set_cursor_icon(cursor);
+                }
+                "down" => {
+                    if let Some(d) = dir {
+                        let _ = self.window.drag_resize_window(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn handle_page_shortcut(&mut self, body: &str) {
+            let Ok(value) = serde_json::from_str::<Value>(body) else {
+                return;
+            };
+            let action = value["action"].as_str().unwrap_or("");
+            let ui_script = |app: &App, script: &str| {
+                if let Some(ui) = &app.ui {
+                    let _ = ui.evaluate_script(script);
+                }
+            };
+            match action {
+                "new-tab" => {
+                    let _ = self.create_tab(TabInit::Internal("newtab".into()));
+                }
+                "close-tab" => {
+                    let id = self.active_id;
+                    if !self.close_tab(id) {
+                        // stay running
+                    }
+                }
+                "focus-omnibox" => ui_script(self, "window.__chromeUi && window.__chromeUi.focusOmnibox()"),
+                "find" => {
+                    ui_script(self, "window.__chromeUi && window.__chromeUi.showFind()");
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.focus_parent();
+                    }
+                }
+                "bookmark" => {
+                    if let Some(tab) = self.active_tab() {
+                        if tab.internal.is_none() && !tab.url.is_empty() {
+                            let (url, title) = (tab.url.clone(), tab.title.clone());
+                            self.toggle_bookmark(&url, &title);
+                        }
+                    }
+                }
+                "reload" => {
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.reload();
+                    }
+                }
+                "print" => {
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.print();
+                    }
+                }
+                "history" => {
+                    let _ = self.handle_ipc(
+                        r#"{"cmd":"open-internal","page":"history"}"#,
+                    );
+                }
+                "downloads" => {
+                    let _ = self.handle_ipc(
+                        r#"{"cmd":"open-internal","page":"downloads"}"#,
+                    );
+                }
+                "reopen-closed" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"reopen-closed"}"#);
+                }
+                "zoom-in" => self.set_zoom(0.1, false),
+                "zoom-out" => self.set_zoom(-0.1, false),
+                "zoom-reset" => self.set_zoom(0.0, true),
+                "back" => self.history_go(-1),
+                "forward" => self.history_go(1),
+                _ => {}
+            }
+        }
+    }
+
+    enum TabInit {
+        Web(String),
+        Internal(String),
+    }
+
+    fn reopen_path(path: &str) {
+        let target = Path::new(path);
+        let arg = if target.is_file() {
+            format!("/select,{path}")
+        } else if target.is_dir() {
+            path.to_string()
+        } else {
+            match target.parent() {
+                Some(p) => p.display().to_string(),
+                None => path.to_string(),
+            }
+        };
+        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    }
+
+    fn serve_app_request(
+        request: Request<Vec<u8>>,
+        profile_dir: Option<&Path>,
+    ) -> Response<Cow<'static, [u8]>> {
+        let path = request.uri().path().to_string();
+        let (bytes, mime, status) = match path.as_str() {
+            "/" | "/index.html" => (INDEX_HTML.as_bytes().to_vec(), "text/html; charset=utf-8", 200),
+            "/styles.css" => (STYLES_CSS.as_bytes().to_vec(), "text/css; charset=utf-8", 200),
+            "/app.js" => (APP_JS.as_bytes().to_vec(), "text/javascript; charset=utf-8", 200),
+            "/favicon.ico" => (Vec::new(), "image/x-icon", 200),
+            "/avatar.png" => match profile_dir.and_then(profile_sync::avatar_bytes) {
+                Some(b) => (b, "image/png", 200),
+                None => (Vec::new(), "image/png", 404),
+            },
+            _ if path.starts_with("/exticon/") => {
+                let id = &path["/exticon/".len()..];
+                match profile_dir.and_then(|p| profile_sync::extension_icon_bytes(p, id)) {
+                    Some((b, m)) => (b, m, 200),
+                    None => (Vec::new(), "image/png", 404),
+                }
+            }
+            _ => (Vec::new(), "text/plain", 404),
+        };
+        debug_log(&format!(
+            "serve path={path} status={status} bytes={} profile_dir={:?}",
+            bytes.len(),
+            profile_dir.map(|p| p.display().to_string())
+        ));
+        Response::builder()
+            .header(CONTENT_TYPE, mime)
+            .status(status)
+            .body(Cow::Owned(bytes))
+            .unwrap_or_else(|_| {
+                Response::builder()
+                    .status(500)
+                    .body(Cow::Borrowed(b"internal error" as &[u8]))
+                    .unwrap()
+            })
+    }
+
+    pub fn run(initial_urls: Vec<String>) -> Result<(), String> {
+        let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+        let proxy = event_loop.create_proxy();
+
+        let window = WindowBuilder::new()
+            .with_title("Google Chrome")
+            .with_decorations(false)
+            .with_inner_size(LogicalSize::new(1366.0, 840.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 420.0))
+            .build(&event_loop)
+            .map_err(|e| format!("failed to create window: {e}"))?;
+
+        // Read back the window's actual size: on a scaled display the
+        // requested logical size may be clamped to the work area, and
+        // laying out at the requested size would overflow the window.
+        let scale = window.scale_factor();
+        let logical = window.inner_size().to_logical::<u32>(scale);
+        let (init_width, init_height) = (logical.width.max(1), logical.height.max(1));
+        debug_log(&format!(
+            "startup scale={scale} physical={:?} logical={init_width}x{init_height}",
+            window.inner_size()
+        ));
+
+        let local = profile_sync::load_local_state();
+        let profile_dir = profile_sync::find_chrome_user_data()
+            .map(|ud| profile_sync::find_profile_dir(&ud));
+
+        let mut app = App {
+            window,
+            ui: None,
+            tabs: Vec::new(),
+            active_id: 0,
+            next_id: 1,
+            snapshot: profile_sync::build_snapshot(None, &local),
+            local,
+            profile_dir: profile_dir.clone(),
+            extensions_path: None,
+            downloads: Vec::new(),
+            closed_tabs: Vec::new(),
+            width: init_width,
+            height: init_height,
+            bookmark_bar_visible: true,
+            proxy: proxy.clone(),
+            initialized: false,
+            pending_urls: initial_urls,
+            web_context: std::cell::RefCell::new(wry::WebContext::new(Some(
+                profile_sync::webview_data_dir(),
+            ))),
+            page_web_context: std::cell::RefCell::new(wry::WebContext::new(Some(
+                profile_sync::webview_page_data_dir(),
+            ))),
+        };
+
+        // Sync thread: push a fresh snapshot whenever Chrome's profile
+        // files change (also sends the first real snapshot promptly).
+        {
+            let sync_proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let mut last_sig = String::new();
+                loop {
+                    let (snapshot, sig) = profile_sync::collect_snapshot();
+                    if sig != last_sig {
+                        last_sig = sig;
+                        if sync_proxy.send_event(UserEvent::ProfileSync(
+                            snapshot.clone(),
+                            String::new(),
+                        )).is_err() {
+                            break;
+                        }
+                        // keep last_sig in sync with what was sent
+                        let _ = &snapshot;
+                    }
+                    std::thread::sleep(Duration::from_millis(2500));
+                }
+            });
+        }
+
+        // Runtime extension execution in WebView2 (via wry's
+        // AddBrowserExtension) is ON by default: enabled MV3 extensions
+        // are staged as real copies (see profile_sync::stage_extensions)
+        // and loaded into each page webview's environment. Two details
+        // make this work on this machine's WebView2 runtime:
+        //  - page webviews use a different WebView2 data folder than the
+        //    UI surface (a second environment with different options
+        //    against the same folder never finishes creation), and
+        //  - staged extensions are copies, not junctions into Chrome's
+        //    locked profile (loads through junctions silently fail).
+        // CHROME_RUST_NO_EXTENSIONS=1 disables runtime loading (the
+        // extensions are still listed/synced in the UI);
+        // CHROME_RUST_EXT_RUNTIME=0 also disables it;
+        // CHROME_RUST_EXT_TEST_ID=<id> / CHROME_RUST_EXT_PATH=<dir>
+        // restrict/override what is loaded (debugging).
+        let runtime_on = !matches!(std::env::var("CHROME_RUST_NO_EXTENSIONS").as_deref(), Ok("1"))
+            && !matches!(std::env::var("CHROME_RUST_EXT_RUNTIME").as_deref(), Ok("0"));
+        if runtime_on {
+            if let Some(dir) = &profile_dir {
+                let mut exts = profile_sync::read_extensions(dir, &app.local);
+                if let Ok(only) = std::env::var("CHROME_RUST_EXT_TEST_ID") {
+                    exts.retain(|e| e.id == only);
+                }
+                if let Ok(p) = std::env::var("CHROME_RUST_EXT_PATH") {
+                    app.extensions_path = Some(std::path::PathBuf::from(p));
+                } else {
+                    app.extensions_path = profile_sync::stage_extensions(dir, &exts);
+                }
+            }
+        }
+        debug_log(&format!(
+            "extensions runtime: on={runtime_on} path={:?}",
+            app.extensions_path.as_ref().map(|p| p.display().to_string())
+        ));
+
+        debug_log("before make_ui_webview");
+        app.ui = Some(app.make_ui_webview(profile_dir)?);
+        debug_log("ui webview created");
+
+        // NOTE: initial tabs are created inside the event loop (on the
+        // Init event below), not here. Creating a second WebView before
+        // the loop starts deadlocks: its controller-completion callback
+        // needs the main thread to pump messages, which only happens
+        // once the loop is running.
+
+        event_loop.run(move |event, _, control_flow| {
+            *control_flow = ControlFlow::Wait;
+            match event {
+                Event::NewEvents(StartCause::Init) => {
+                    debug_log("init event");
+                    if !app.initialized {
+                        app.initialized = true;
+                        let urls = std::mem::take(&mut app.pending_urls);
+                        let mut created_any = false;
+                        // Chrome-like session restore: reopen the tabs
+                        // from the last run (explicit launch URLs are
+                        // then opened on top, as new active tabs).
+                        let saved_tabs = std::mem::take(&mut app.local.session_tabs);
+                        let saved_active = app.local.session_active;
+                        for st in &saved_tabs {
+                            let result = match &st.internal {
+                                Some(kind) => {
+                                    app.create_tab(TabInit::Internal(kind.clone()))
+                                }
+                                None if !st.url.is_empty() => {
+                                    app.create_tab(TabInit::Web(st.url.clone()))
+                                }
+                                None => continue,
+                            };
+                            if result.is_ok() {
+                                created_any = true;
+                            } else if let Err(e) = &result {
+                                debug_log(&format!("session tab restore failed: {e}"));
+                            }
+                        }
+                        if created_any && urls.is_empty() {
+                            if let Some(tab) = app.tabs.get(saved_active) {
+                                let id = tab.id;
+                                app.active_id = id;
+                                app.layout();
+                            }
+                        }
+                        for url in &urls {
+                            let result = if let Some(kind) = internal_from_chrome_url(url) {
+                                app.create_tab(TabInit::Internal(kind.to_string()))
+                            } else {
+                                app.create_tab(TabInit::Web(url.clone()))
+                            };
+                            if let Err(e) = result {
+                                debug_log(&format!("initial tab failed: {e}"));
+                            } else {
+                                created_any = true;
+                            }
+                        }
+                        if !created_any {
+                            let _ = app.create_tab(TabInit::Internal("newtab".into()));
+                        }
+                        app.layout();
+                        app.push_state();
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => {
+                    app.persist_session();
+                    *control_flow = ControlFlow::Exit;
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::Resized(size),
+                    ..
+                } => {
+                    let scale = app.window.scale_factor();
+                    let logical = size.to_logical::<u32>(scale);
+                    app.width = logical.width.max(1);
+                    app.height = logical.height.max(1);
+                    debug_log(&format!(
+                        "resized physical={size:?} scale={scale} logical={}x{}",
+                        app.width, app.height
+                    ));
+                    app.layout();
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::UiLoaded) => {
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::Ipc(body)) => {
+                    match app.handle_ipc(&body) {
+                        Ok(true) => *control_flow = ControlFlow::Exit,
+                        Ok(false) => {}
+                        Err(e) => eprintln!("IPC error: {e}"),
+                    }
+                }
+                Event::UserEvent(UserEvent::PageShortcut(body)) => {
+                    let was_last = app.tabs.len() == 1;
+                    app.handle_page_shortcut(&body);
+                    if was_last && app.tabs.is_empty() {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                Event::UserEvent(UserEvent::TabTitle(id, title)) => {
+                    let tab_url = app.tab_mut(id).map(|tab| {
+                        if !title.is_empty() {
+                            tab.title = title.clone();
+                        }
+                        tab.url.clone()
+                    });
+                    if let Some(u) = &tab_url {
+                        app.refine_visit_title(u, &title);
+                    }
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::TabNavigated(id, url)) => {
+                    let mut visit: Option<(String, String)> = None;
+                    if let Some(tab) = app.tab_mut(id) {
+                        tab.url = url.clone();
+                        if let Some(pending) = tab.pending_hist.take() {
+                            tab.hist_index = Some(pending);
+                            if tab.history.get(pending) != Some(&url) {
+                                if let Some(slot) = tab.history.get_mut(pending) {
+                                    *slot = url.clone();
+                                }
+                            }
+                        } else {
+                            let current = tab
+                                .hist_index
+                                .and_then(|i| tab.history.get(i))
+                                .cloned();
+                            if current.as_deref() != Some(url.as_str()) {
+                                let keep = tab.hist_index.map(|i| i + 1).unwrap_or(0);
+                                tab.history.truncate(keep);
+                                tab.history.push(url.clone());
+                                tab.hist_index = Some(tab.history.len() - 1);
+                            }
+                        }
+                        if tab.title.is_empty() || tab.title == host_of(&url) {
+                            tab.title = host_of(&url);
+                        }
+                        visit = Some((tab.url.clone(), tab.title.clone()));
+                    }
+                    if let Some((u, t)) = &visit {
+                        app.record_visit(u, t);
+                    }
+                    app.persist_session();
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::TabLoad {
+                    id,
+                    finished,
+                    url,
+                }) => {
+                    if let Some(tab) = app.tab_mut(id) {
+                        tab.loading = !finished;
+                        if !url.is_empty() && url != "about:blank" {
+                            tab.url = url;
+                        }
+                    }
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::OpenTab(url)) => {
+                    if let Some(kind) = internal_from_chrome_url(&url) {
+                        let _ = app.create_tab(TabInit::Internal(kind.to_string()));
+                    } else {
+                        let _ = app.create_tab(TabInit::Web(url));
+                    }
+                }
+                Event::UserEvent(UserEvent::DownloadStarted { url, path }) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "download".to_string());
+                    app.downloads.push(DownloadEntry {
+                        name,
+                        url,
+                        path: Some(path.display().to_string()),
+                        status: "downloading".to_string(),
+                    });
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::DownloadDone {
+                    url,
+                    path,
+                    success,
+                }) => {
+                    if let Some(entry) = app
+                        .downloads
+                        .iter_mut()
+                        .rev()
+                        .find(|d| d.url == url && d.status == "downloading")
+                    {
+                        entry.status = if success {
+                            "complete".to_string()
+                        } else {
+                            "failed".to_string()
+                        };
+                        if let Some(p) = &path {
+                            entry.path = Some(p.display().to_string());
+                        }
+                    }
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::ProfileSync(snapshot, _sig)) => {
+                    app.snapshot = snapshot;
+                    app.local = profile_sync::load_local_state();
+                    app.layout();
+                    app.push_state();
+                }
+                _ => {}
+            }
+        })
+    }
+}

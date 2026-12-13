@@ -1,0 +1,1385 @@
+/*
+ * Chrome-identical browser chrome (tab strip, omnibox, bookmark bar,
+ * menus, internal pages) rendered in a WebView2 UI surface.
+ *
+ * Native Rust owns the windows/webviews/tabs/profile-sync. This script is
+ * a pure view: Rust pushes full state via window.__chrome.onState(...),
+ * and user actions go back as JSON IPC commands via window.ipc.
+ *
+ * When opened without the native bridge (e.g. in a plain browser preview)
+ * it falls back to mock state so the UI can be inspected standalone.
+ */
+"use strict";
+
+/* ------------------------------------------------------------------ utils */
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const esc = (s) =>
+  String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+
+const PATHS = {
+  back: "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z",
+  fwd: "M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z",
+  reload: "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z",
+  stop: "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
+  home: "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z",
+  star: "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.62L12 2 9.19 8.62 2 9.24l5.46 4.73L5.82 21z",
+  starBorder: "M22 9.24l-7.19-.62L12 2 9.19 8.62 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z",
+  lock: "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z",
+  search: "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z",
+  plus: "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z",
+  close: "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
+  download: "M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z",
+  puzzle: "M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5C13 2.12 11.88 1 10.5 1S8 2.12 8 3.5V5H4c-1.1 0-2 .9-2 2v3.8h1.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5c1.38 0 2.5-1.12 2.5-2.5S21.88 11 20.5 11z",
+  history: "M13 3a9 9 0 0 0-9 9H1l4 4 4-4H6a7 7 0 1 1 7 7 7 7 0 0 1-7-7H4a9 9 0 1 0 9-9zm-1 5v5l4.25 2.52.77-1.29-3.52-2.09V8H12z",
+  bookmark: "M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z",
+  bookmarkBorder: "M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2zm0 15-5-2.18L7 18V5h10v13z",
+  settings: "M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z",
+  trash: "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z",
+  folder: "M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z",
+  check: "M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z",
+  chevronDown: "M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z",
+  chevronRight: "M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z",
+  chevronUp: "M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z",
+  print: "M19 8H5c-1.66 0-3 1.34-3 3v6h4v4h12v-4h4v-6c0-1.66-1.34-3-3-3zm-3 11H8v-5h8v5zm3-7c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm-1-9H6v4h12V3z",
+  zoomIn: "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14zm2.5-4h-2v2H8v-2H6v-2h2V6h2v2h2v2z",
+  sync: "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z",
+  pin: "M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4v2h6v6l1.5 1.5L13 20v-6h6v-2h-1c-1.66 0-3-1.34-3-3z",
+  globe: "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zm6.93 6h-2.95a15.65 15.65 0 0 0-1.38-3.56A8.03 8.03 0 0 1 18.92 8zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14C4.1 13.36 4 12.69 4 12s.1-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2 0 .68.06 1.34.14 2H4.26zm.82 2h2.95c.32 1.25.78 2.45 1.38 3.56A7.987 7.987 0 0 1 5.08 16zm2.95-8H5.08a7.987 7.987 0 0 1 4.33-3.56A15.65 15.65 0 0 0 8.03 8zM12 19.96c-.83-1.2-1.48-2.53-1.91-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zm2.34-4.96c.08-.66.14-1.32.14-2 0-.68-.06-1.34-.14-2h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38zm.24 4.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56z",
+  info: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z",
+  external: "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z",
+  restoreIcon: "M19 3h-4.18C14.4 1.84 13.3 1 12 1c-3.31 0-6 2.69-6 6 0 .34.03.67.08 1H5c-1.1 0-2 .9-2 2v9c0 1.1.9 2 2 2h9c1.1 0 2-.9 2-2v-1.08C17.16 17.4 18 16.27 18 15V4c0-1.1-.9-2-2-2h-4zM12 3c2.76 0 5 2.24 5 5v11H5V9h1.9a7.7 7.7 0 0 1-.1-1C6.8 5.24 9.04 3 12 3z",
+  maximizeIcon: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
+};
+function icon(name, size) {
+  const p = PATHS[name] || PATHS.globe;
+  const st = size ? ` style="width:${size}px;height:${size}px"` : "";
+  return `<svg viewBox="0 0 24 24"${st}><path d="${p}"/></svg>`;
+}
+function chromeLogoSvg(size) {
+  const s = size || 16;
+  return `<svg viewBox="0 0 24 24" style="width:${s}px;height:${s}px" aria-hidden="true">
+    <path fill="#ea4335" d="M12 4.5 5.6 15.6a7.5 7.5 0 0 1 13.4-8.1L12 4.5z" transform="rotate(0 12 12)"/>
+    <path fill="#fbbc05" d="M4.6 16.6 12 12l5.2 9A7.5 7.5 0 0 1 4.6 16.6z"/>
+    <path fill="#34a853" d="M19.4 16.6 12 12l6.4-8.1a7.5 7.5 0 0 1 1 12.7z"/>
+    <circle cx="12" cy="12.8" r="4.4" fill="#fff"/>
+    <circle cx="12" cy="12.8" r="3.6" fill="#4285f4"/>
+  </svg>`;
+}
+
+/* ------------------------------------------------------------- bridge */
+const hasBridge = Boolean(window.ipc && window.ipc.postMessage);
+function send(obj) {
+  if (hasBridge) {
+    window.ipc.postMessage(JSON.stringify(obj));
+  } else {
+    mockApply(obj);
+  }
+}
+
+/* ------------------------------------------------------------- state */
+let S = null;
+let nativeReceived = false;
+let omniEditing = false;
+let omniSuggestions = [];
+let omniSelected = -1;
+let internalState = {
+  historyQuery: "",
+  bookmarksQuery: "",
+  bookmarksRoot: "bookmark_bar",
+  extensionsQuery: "",
+  collapsedFolders: {},
+};
+
+window.__chrome = {
+  onState(state) {
+    nativeReceived = true;
+    S = state;
+    renderAll();
+  },
+};
+
+/* ------------------------------------------------------------- theme */
+function hexToRgb(hex) {
+  const h = String(hex || "").replace("#", "");
+  if (h.length !== 6) return null;
+  return [0, 2, 4].map((i) => parseInt(h.substr(i, 2), 16));
+}
+function rgbToHex(r, g, b) {
+  const c = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+  return `#${c(r)}${c(g)}${c(b)}`;
+}
+function mix(hexA, hexB, t) {
+  const a = hexToRgb(hexA), b = hexToRgb(hexB);
+  if (!a || !b) return hexA;
+  return rgbToHex(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
+}
+function luminance(hex) {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return 0.5;
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+}
+function applyTheme(colorHex, darkHint) {
+  const base = colorHex || (darkHint ? "#202124" : "#dee1e6");
+  const dark = luminance(base) < 0.5;
+  const root = document.documentElement.style;
+  const set = (k, v) => root.setProperty(k, v);
+  document.body.dataset.theme = dark ? "dark" : "light";
+  if (dark) {
+    const frame = mix(base, "#202124", 0.65);
+    const toolbar = mix(frame, "#ffffff", 0.11);
+    set("--frame", frame);
+    set("--toolbar", toolbar);
+    set("--tab-active", toolbar);
+    set("--tab-inactive-hover", mix(frame, "#ffffff", 0.05));
+    set("--omnibox-bg", mix(frame, "#ffffff", 0.015));
+    set("--omnibox-focus-bg", mix(toolbar, "#ffffff", 0.05));
+    set("--text", "#e8eaed");
+    set("--text-dim", "#9aa0a6");
+    set("--icon", "#bdc1c6");
+    set("--hover", "rgba(255,255,255,0.08)");
+    set("--active-press", "rgba(255,255,255,0.16)");
+    set("--border", "rgba(255,255,255,0.12)");
+    set("--surface", mix(frame, "#202124", 0.5));
+    set("--surface-2", mix(mix(frame, "#202124", 0.5), "#ffffff", 0.06));
+    set("--menu-bg", mix(toolbar, "#000000", 0.12));
+    set("--accent", "#8ab4f8");
+  } else {
+    const frame = mix(base, "#dee1e6", 0.45);
+    const toolbar = mix(frame, "#ffffff", 0.75);
+    set("--frame", frame);
+    set("--toolbar", toolbar);
+    set("--tab-active", toolbar);
+    set("--tab-inactive-hover", mix(frame, "#ffffff", 0.35));
+    set("--omnibox-bg", "#f0f4f9");
+    set("--omnibox-focus-bg", "#ffffff");
+    set("--text", "#1f1f1f");
+    set("--text-dim", "#5f6368");
+    set("--icon", "#5f6368");
+    set("--hover", "rgba(0,0,0,0.06)");
+    set("--active-press", "rgba(0,0,0,0.12)");
+    set("--border", "rgba(0,0,0,0.14)");
+    set("--surface", "#ffffff");
+    set("--surface-2", mix(frame, "#ffffff", 0.55));
+    set("--menu-bg", "#ffffff");
+    set("--accent", "#1a73e8");
+  }
+}
+
+/* ------------------------------------------------------------- urls */
+function hostOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch (e) {
+    return "";
+  }
+}
+function displayUrl(url) {
+  if (!url) return "";
+  return url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+}
+function faviconUrl(url) {
+  return `https://www.google.com/s2/favicons?domain_url=${encodeURIComponent(url)}&sz=32`;
+}
+function looksLikeUrl(text) {
+  const t = text.trim();
+  if (!t || /\s/.test(t)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(t)) return true;
+  if (/^localhost(:\d+)?([/?#]|$)/i.test(t)) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?([/?#]|$)/.test(t)) return true;
+  if (/^(chrome|about):/i.test(t)) return true;
+  // domain.tld with at least one dot and a plausible TLD of 2+ letters
+  const m = t.match(/^([\w-]+(\.[\w-]+)+)(:\d+)?([/?#].*)?$/);
+  if (m) {
+    const labels = m[1].split(".");
+    const tld = labels[labels.length - 1];
+    if (/^[a-zA-Z]{2,}$/.test(tld)) return true;
+  }
+  return false;
+}
+function resolveInput(text) {
+  const t = (text || "").trim();
+  if (!t) return null;
+  if (/^(chrome|about):/i.test(t)) return t;
+  if (looksLikeUrl(t)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(t)) return t;
+    if (/^localhost(:\d+)?([/?#]|$)/i.test(t) || /^\d{1,3}(\.\d{1,3}){3}/.test(t)) {
+      return "http://" + t;
+    }
+    return "https://" + t;
+  }
+  let template =
+    (S && S.profile && S.profile.search_url_template) ||
+    "https://www.google.com/search?q={searchTerms}";
+  template = template.replace("{google:baseURL}", "https://www.google.com/");
+  template = template.replace("{google:baseUrl}", "https://www.google.com/");
+  if (!template.includes("{searchTerms}")) {
+    template = "https://www.google.com/search?q={searchTerms}";
+  }
+  return template.replace("{searchTerms}", encodeURIComponent(t));
+}
+function internalIcon(kind) {
+  switch (kind) {
+    case "newtab": return chromeLogoSvg(16);
+    case "history": return icon("history", 16);
+    case "bookmarks": return icon("bookmark", 16);
+    case "extensions": return icon("puzzle", 16);
+    case "downloads": return icon("download", 16);
+    case "settings": return icon("settings", 16);
+    default: return icon("globe", 16);
+  }
+}
+function internalTitle(kind) {
+  return {
+    newtab: "New Tab",
+    history: "History",
+    bookmarks: "Bookmarks",
+    extensions: "Extensions",
+    downloads: "Downloads",
+    settings: "Settings",
+  }[kind] || "New Tab";
+}
+function activeTab() {
+  if (!S) return null;
+  return S.tabs.find((t) => t.id === S.activeTabId) || S.tabs[0] || null;
+}
+function flattenBookmarks(nodes, out) {
+  out = out || [];
+  for (const n of nodes || []) {
+    if (n.url) out.push(n);
+    if (n.children) flattenBookmarks(n.children, out);
+  }
+  return out;
+}
+function allBookmarkUrls() {
+  const set = new Set();
+  for (const root of S.bookmarks || []) {
+    for (const n of flattenBookmarks(root.children)) set.add(n.url);
+  }
+  return set;
+}
+function isBookmarked(url) {
+  return allBookmarkUrls().has(url);
+}
+
+/* ------------------------------------------------------------- render */
+function renderAll() {
+  if (!S) return;
+  applyTheme(S.profile.theme_color, S.profile.dark_theme);
+  document.documentElement.style.setProperty(
+    "--chrome-offset",
+    (92 + (S.bookmarkBarVisible ? 30 : 0)) + "px"
+  );
+  renderTabs();
+  renderToolbar();
+  renderBookmarkBar();
+  renderInternal();
+  renderWindowControls();
+  const tab = activeTab();
+  document.title = tab ? tab.title : "Google Chrome";
+}
+
+function renderWindowControls() {
+  const path = S.maximized ? PATHS.restoreIcon : PATHS.maximizeIcon;
+  $("#win-max-icon path").setAttribute("d", path);
+  $("#win-max").title = S.maximized ? "Restore" : "Maximize";
+}
+
+function renderTabs() {
+  const wrap = $("#tabs");
+  wrap.innerHTML = "";
+  for (const tab of S.tabs) {
+    const el = document.createElement("div");
+    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "");
+    el.setAttribute("role", "tab");
+    el.setAttribute("aria-selected", tab.id === S.activeTabId ? "true" : "false");
+    el.dataset.tabId = tab.id;
+    el.title = tab.title || "";
+    let fav;
+    if (tab.loading) {
+      fav = `<span class="tab-favicon"><span class="spinner"></span></span>`;
+    } else if (tab.internal) {
+      fav = `<span class="tab-favicon">${internalIcon(tab.internal)}</span>`;
+    } else if (tab.url) {
+      fav = `<span class="tab-favicon"><img src="${esc(faviconUrl(tab.url))}" alt=""></span>`;
+    } else {
+      fav = `<span class="tab-favicon">${icon("globe", 16)}</span>`;
+    }
+    el.innerHTML = `${fav}<span class="tab-title">${esc(tab.title || "New Tab")}</span>
+      <button class="tab-close" title="Close tab" aria-label="Close tab">${icon("close", 14)}</button>`;
+    el.addEventListener("click", (e) => {
+      if (e.target.closest(".tab-close")) return;
+      send({ cmd: "activate-tab", id: tab.id });
+    });
+    el.addEventListener("auxclick", (e) => {
+      if (e.button === 1) send({ cmd: "close-tab", id: tab.id });
+    });
+    const favImg = el.querySelector(".tab-favicon img");
+    if (favImg) {
+      favImg.addEventListener("error", () => {
+        favImg.parentNode.innerHTML = icon("globe", 16);
+      });
+    }
+    el.querySelector(".tab-close").addEventListener("click", (e) => {
+      e.stopPropagation();
+      send({ cmd: "close-tab", id: tab.id });
+    });
+    wrap.appendChild(el);
+  }
+}
+
+function setVisible(el, show) {
+  if (!el) return;
+  if (show) {
+    el.removeAttribute("hidden");
+    el.style.display = "";
+  } else {
+    el.setAttribute("hidden", "");
+    el.style.display = "none";
+  }
+}
+
+function renderToolbar() {
+  const tab = activeTab();
+  if (!tab) return;
+  $("#nav-back").disabled = !tab.can_back;
+  $("#nav-fwd").disabled = !tab.can_forward;
+  const loading = tab.loading;
+  setVisible($("#reload-icon"), !loading);
+  setVisible($("#stop-icon"), loading);
+  $("#nav-reload").title = loading ? "Stop" : "Reload (Ctrl+R)";
+
+  const input = $("#omni-input");
+  if (!omniEditing) {
+    input.value = tab.internal ? "" : displayUrl(tab.url || "");
+  }
+  const isSearch = tab.internal || !tab.url || !looksLikeUrl(input.value) && !tab.url;
+  const showLock = Boolean(tab.url && tab.url.startsWith("https://") && !tab.internal);
+  setVisible($("#omni-lock"), showLock);
+  setVisible($("#omni-search"), !showLock);
+  $("#omni-icon").title = showLock
+    ? "Connection is secure"
+    : tab.internal
+      ? internalTitle(tab.internal)
+      : "Search or type a URL";
+
+  const star = $("#star-btn");
+  const bookmarked = !tab.internal && tab.url && isBookmarked(tab.url);
+  star.classList.toggle("bookmarked", Boolean(bookmarked));
+  setVisible($("#star-outline"), !bookmarked);
+  setVisible($("#star-filled"), Boolean(bookmarked));
+  star.title = bookmarked ? "Edit bookmark (Ctrl+D)" : "Bookmark this tab (Ctrl+D)";
+
+  // Profile button
+  const avatar = $("#profile-avatar");
+  const initial = $("#profile-initial");
+  const pic = (S.profile.name || "Y").charAt(0).toUpperCase();
+  send({ cmd: "debug", msg: `toolbar avatar_url=${S.profile.avatar_url} pinned=${(S.extensions || []).filter((e) => e.pinned).length} exts=${(S.extensions || []).length}` });
+  if (S.profile.avatar_url) {
+    avatar.hidden = false;
+    initial.hidden = true;
+    avatar.onerror = () => { send({ cmd: "debug", msg: "avatar error" }); avatar.hidden = true; initial.hidden = false; initial.textContent = pic; };
+    avatar.onload = () => send({ cmd: "debug", msg: `avatar loaded ${avatar.naturalWidth}x${avatar.naturalHeight}` });
+    avatar.src = S.profile.avatar_url;
+  } else {
+    avatar.hidden = true;
+    initial.hidden = false;
+    initial.textContent = pic;
+  }
+  $("#profile-btn").title = S.profile.name;
+
+  // Pinned extensions
+  const pinnedWrap = $("#pinned-extensions");
+  pinnedWrap.innerHTML = "";
+  for (const ext of S.extensions.filter((e) => e.pinned)) {
+    const img = document.createElement("img");
+    img.src = ext.icon_url;
+    img.alt = ext.name;
+    img.title = ext.name;
+    img.onerror = () => { send({ cmd: "debug", msg: `ext icon error ${ext.id} src=${img.src}` }); img.remove(); };
+    img.onload = () => send({ cmd: "debug", msg: `ext icon ok ${ext.id} ${img.naturalWidth}x${img.naturalHeight}` });
+    img.addEventListener("click", () => showExtensionPopup(ext));
+    pinnedWrap.appendChild(img);
+  }
+
+  // Downloads button
+  const dls = S.downloads || [];
+  const active = dls.filter((d) => d.status === "downloading").length;
+  $("#download-btn").hidden = dls.length === 0;
+  const badge = $("#download-badge");
+  badge.hidden = active === 0;
+  badge.textContent = active;
+}
+
+function bookmarkBarRoot() {
+  return (S.bookmarks || []).find((r) => r.key === "bookmark_bar");
+}
+
+function renderBookmarkBar() {
+  const bar = $("#bookmark-bar");
+  const visible = Boolean(S.bookmarkBarVisible);
+  bar.classList.toggle("shown", visible);
+  if (!visible) return;
+  const wrap = $("#bb-items");
+  wrap.querySelectorAll(".bb-item").forEach((n) => n.remove());
+  const root = bookmarkBarRoot();
+  for (const node of (root && root.children) || []) {
+    wrap.appendChild(bookmarkBarItem(node));
+  }
+  requestAnimationFrame(measureBookmarkBar);
+}
+
+function bookmarkBarItem(node) {
+  const el = document.createElement("button");
+  el.className = "bb-item";
+  el.dataset.bbNode = "1";
+  if (node.type === "folder") {
+    el.innerHTML = `<span class="bb-label">${esc(node.name)}</span><svg class="caret" viewBox="0 0 24 24"><path d="${PATHS.chevronDown}"/></svg>`;
+    el.addEventListener("click", (e) => showFolderMenu([node], e.currentTarget));
+  } else {
+    el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(node.name))}</span>`;
+    el.title = node.name;
+    el.addEventListener("click", () => send({ cmd: "navigate", url: node.url }));
+    el.addEventListener("mouseenter", (e) => setStatus(node.url));
+    el.addEventListener("mouseleave", () => setStatus(null));
+  }
+  return el;
+}
+
+function shortLabel(name) {
+  return name && name.length > 42 ? name.slice(0, 42) + "…" : name || "";
+}
+
+let bbOverflowNodes = [];
+function measureBookmarkBar() {
+  if (!S || !S.bookmarkBarVisible) return;
+  const bar = $("#bookmark-bar");
+  const wrap = $("#bb-items");
+  // Reserve room for the overflow (») and "All Bookmarks" buttons.
+  const avail = Math.max(bar.clientWidth - wrap.offsetLeft - 190, 0);
+  const items = Array.from(wrap.querySelectorAll(".bb-item"));
+  // Unhide everything first: display:none items report offsetWidth 0,
+  // which would make previously-overflowed items "fit" again and the
+  // bar would oscillate between two layouts on alternate renders.
+  for (const item of items) item.style.display = "";
+  bbOverflowNodes = [];
+  let used = 0;
+  let overflowing = false;
+  for (const item of items) {
+    const w = item.offsetWidth;
+    if (!overflowing && used + w <= avail) {
+      used += w + 2;
+      item.style.display = "";
+    } else {
+      overflowing = true;
+      item.style.display = "none";
+    }
+  }
+  send({ cmd: "debug", msg: `bb avail=${avail} barW=${bar.clientWidth} wrapLeft=${wrap.offsetLeft} items=${items.length} overflowing=${overflowing} visible=${items.filter((i) => i.style.display !== "none").length}` });
+  $("#bb-overflow").hidden = !overflowing;
+  if (overflowing) {
+    const root = bookmarkBarRoot();
+    const visibleCount = items.filter((i) => i.style.display !== "none").length;
+    bbOverflowNodes = ((root && root.children) || []).slice(visibleCount);
+  }
+}
+
+function setStatus(text) {
+  const bar = $("#statusbar");
+  if (!text) {
+    bar.hidden = true;
+    bar.textContent = "";
+  } else {
+    bar.hidden = false;
+    bar.textContent = text;
+  }
+}
+
+/* ------------------------------------------------------------- popups */
+let popupAnchorCleanup = null;
+function closePopup() {
+  const p = $("#menu-popup");
+  p.hidden = true;
+  p.innerHTML = "";
+  if (popupAnchorCleanup) {
+    popupAnchorCleanup();
+    popupAnchorCleanup = null;
+  }
+}
+function openPopup(html, anchorEl, alignRight) {
+  const p = $("#menu-popup");
+  p.innerHTML = html;
+  p.hidden = false;
+  const r = anchorEl.getBoundingClientRect();
+  const pw = p.offsetWidth || 260;
+  let x = alignRight ? r.right - pw : r.left;
+  x = Math.max(4, Math.min(x, window.innerWidth - pw - 4));
+  p.style.left = x + "px";
+  p.style.top = (r.bottom + 4) + "px";
+  const onDown = (e) => {
+    if (!p.contains(e.target) && e.target !== anchorEl && !anchorEl.contains(e.target)) {
+      closePopup();
+    }
+  };
+  const onKey = (e) => { if (e.key === "Escape") closePopup(); };
+  const onResize = () => closePopup();
+  setTimeout(() => {
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
+  }, 0);
+  popupAnchorCleanup = () => {
+    document.removeEventListener("mousedown", onDown, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", onResize);
+  };
+  return p;
+}
+function menuItem(iconName, label, action, arg, shortcut) {
+  const a = arg === undefined ? "" : ` data-arg="${esc(encodeURIComponent(JSON.stringify(arg)))}"`;
+  return `<div class="menu-item" data-action="${esc(action)}"${a}>
+    ${iconName ? icon(iconName, 18) : ""}<span class="menu-label">${esc(label)}</span>
+    ${shortcut ? `<span class="menu-shortcut">${esc(shortcut)}</span>` : ""}</div>`;
+}
+function decodeArg(el) {
+  const raw = el.dataset.arg;
+  return raw ? JSON.parse(decodeURIComponent(raw)) : null;
+}
+
+/* folder popup with drill-in stack */
+let folderStack = [];
+function showFolderMenu(stack, anchorEl) {
+  folderStack = stack;
+  const current = stack[stack.length - 1];
+  let html = "";
+  if (stack.length > 1) {
+    html += `<div class="menu-item" data-action="folder-back">${icon("chevronRight", 18)}<span class="menu-label">Back</span></div><div class="menu-separator"></div>`;
+  }
+  for (const child of current.children || []) {
+    if (child.type === "folder") {
+      html += `<div class="menu-item" data-action="folder-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}">${icon("folder", 18)}<span class="menu-label">${esc(child.name)}</span><span style="color:var(--text-dim)">${icon("chevronRight", 16)}</span></div>`;
+    } else {
+      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.remove()"><span class="menu-label">${esc(child.name)}</span></div>`;
+    }
+  }
+  if (!(current.children || []).length) {
+    html += `<div class="menu-item disabled"><span class="menu-label">Empty folder</span></div>`;
+  }
+  openPopup(html, anchorEl, false);
+}
+
+/* ------------------------------------------------------------- menus */
+function showMainMenu(anchor) {
+  const tab = activeTab();
+  const zoomPct = Math.round(((tab && tab.zoom) || 1) * 100);
+  const html = `
+    ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
+    ${menuItem("restoreIcon", "New window", "new-window")}
+    <div class="menu-separator"></div>
+    ${menuItem("history", "History", "open-internal", "history", "Ctrl+H")}
+    ${menuItem("download", "Downloads", "open-internal", "downloads", "Ctrl+J")}
+    ${menuItem("bookmark", "Bookmarks manager", "open-internal", "bookmarks", "Ctrl+Shift+O")}
+    ${menuItem("puzzle", "Extensions", "open-internal", "extensions")}
+    ${menuItem("settings", "Settings", "open-internal", "settings")}
+    <div class="menu-separator"></div>
+    <div class="menu-item" data-action="zoom-out">${icon("zoomOut", 18)}<span class="menu-label">Zoom out</span><span class="menu-shortcut">Ctrl+-</span></div>
+    <div class="menu-item" data-action="zoom-reset"><span class="menu-label" style="padding-left:30px">Zoom: ${zoomPct}%</span><span class="menu-shortcut">Ctrl+0</span></div>
+    <div class="menu-item" data-action="zoom-in">${icon("zoomIn", 18)}<span class="menu-label">Zoom in</span><span class="menu-shortcut">Ctrl++</span></div>
+    <div class="menu-separator"></div>
+    ${menuItem("print", "Print…", "print", null, "Ctrl+P")}
+    ${menuItem("search", "Find…", "find", null, "Ctrl+F")}
+    <div class="menu-separator"></div>
+    <div class="menu-item" data-action="toggle-bookmark-bar"><span class="menu-label" style="padding-left:30px">Show bookmarks bar</span><span class="switch ${S.profile.bookmark_bar_shown ? "on" : ""}"></span></div>
+    ${menuItem("restoreIcon", "Reopen closed tab", "reopen-closed", null, "Ctrl+Shift+T")}
+    <div class="menu-separator"></div>
+    ${menuItem("close", "Exit", "close-window")}`;
+  openPopup(html, anchor, true);
+}
+
+function showProfileMenu(anchor) {
+  const p = S.profile;
+  const syncText = S.sync_ok
+    ? "Sync is on — bookmarks, extensions & history mirror your Chrome profile"
+    : "Not synced — no Chrome profile found on this machine";
+  const html = `
+    <div class="profile-head">
+      ${p.avatar_url ? `<img src="${esc(p.avatar_url)}" alt="" onerror="this.outerHTML='<span class=&quot;avatar-fallback&quot;>${esc((p.name || "Y").charAt(0).toUpperCase())}</span>'">` : `<span class="avatar-fallback">${esc((p.name || "Y").charAt(0).toUpperCase())}</span>`}
+      <div><div class="p-name">${esc(p.name)}</div><div class="p-sub">${esc(p.profile_source)}</div></div>
+    </div>
+    <div class="menu-separator"></div>
+    ${menuItem("sync", syncText, "open-internal", "settings")}
+    ${menuItem("bookmark", "Bookmarks manager", "open-internal", "bookmarks")}
+    ${menuItem("puzzle", "Manage extensions", "open-internal", "extensions")}
+    ${menuItem("history", "History", "open-internal", "history")}
+    <div class="menu-separator"></div>
+    ${menuItem("settings", "Settings", "open-internal", "settings")}`;
+  openPopup(html, anchor, true);
+}
+
+function extensionPopupHtml() {
+  let html = `<div class="menu-section-title">Extensions</div>`;
+  if (!(S.extensions || []).length) {
+    html += `<div class="menu-item disabled"><span class="menu-label">No extensions synced from Chrome</span></div>`;
+  }
+  for (const ext of S.extensions || []) {
+    html += `<div class="menu-item" data-action="ext-popup" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}" style="height:auto;padding-top:6px;padding-bottom:6px;align-items:flex-start">
+      <img class="ext-icon" src="${esc(ext.icon_url)}" alt="" onerror="this.remove()">
+      <span class="menu-label" style="white-space:normal;line-height:1.35">${esc(ext.name)}${ext.enabled ? "" : '<br><span style="color:var(--text-dim);font-size:11.5px">Disabled</span>'}</span>
+      <span class="switch ${ext.enabled ? "on" : ""}" data-action="ext-toggle" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}" title="${ext.enabled ? "Disable" : "Enable"}"></span>
+    </div>`;
+  }
+  html += `<div class="menu-separator"></div>
+    ${menuItem("puzzle", "Manage extensions", "open-internal", "extensions")}`;
+  return html;
+}
+function showPuzzleMenu(anchor) {
+  openPopup(extensionPopupHtml(), anchor, true);
+}
+function showExtensionPopup(ext) {
+  const html = `
+    <div class="profile-head">
+      <img src="${esc(ext.icon_url)}" alt="" onerror="this.remove()">
+      <div><div class="p-name" style="font-size:14px">${esc(ext.name)}</div>
+      <div class="p-sub">Version ${esc(ext.version)} • Manifest V${ext.manifest_version}</div></div>
+    </div>
+    <div class="menu-separator"></div>
+    <div class="menu-item" data-action="ext-toggle" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}"><span class="menu-label" style="padding-left:30px">${ext.enabled ? "Disable extension" : "Enable extension"}</span><span class="switch ${ext.enabled ? "on" : ""}"></span></div>
+    <div class="menu-item" data-action="ext-pin" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}">${icon("pin", 18)}<span class="menu-label">${ext.pinned ? "Unpin from toolbar" : "Pin to toolbar"}</span></div>
+    <div class="menu-separator"></div>
+    ${menuItem("settings", "Extension options", "open-internal", "extensions")}`;
+  openPopup(html, $("#ext-btn"), true);
+}
+
+function showDownloadsMenu(anchor) {
+  const dls = S.downloads || [];
+  let html = `<div class="menu-section-title">Downloads</div>`;
+  for (const d of dls.slice().reverse().slice(0, 8)) {
+    const status = d.status === "downloading" ? "Downloading…" : d.status === "complete" ? "Completed" : "Failed";
+    html += `<div class="menu-item" data-action="download-open-folder" data-arg="${esc(encodeURIComponent(JSON.stringify(d.path || "")))}" style="height:auto;padding-top:6px;padding-bottom:6px;align-items:flex-start">
+      ${icon("download", 18)}<span class="menu-label" style="white-space:normal;line-height:1.35">${esc(d.name)}<br><span style="color:var(--text-dim);font-size:11.5px">${esc(status)}</span></span></div>`;
+  }
+  html += `<div class="menu-separator"></div>${menuItem("download", "Open downloads page", "open-internal", "downloads")}`;
+  openPopup(html, anchor, true);
+}
+
+/* popup action dispatch (event delegation, survives re-renders) */
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const action = el.dataset.action;
+  const arg = decodeArg(el);
+  const keepOpen = ["ext-toggle"].includes(action);
+  if (!keepOpen && !["folder-open", "folder-back", "ext-popup"].includes(action)) {
+    if (!el.closest("#menu-popup")) return;
+    closePopup();
+  }
+  switch (action) {
+    case "new-tab": send({ cmd: "new-tab" }); break;
+    case "new-window": send({ cmd: "new-window" }); break;
+    case "close-window": send({ cmd: "close-window" }); break;
+    case "open-internal": send({ cmd: "open-internal", page: arg }); break;
+    case "print": send({ cmd: "print" }); break;
+    case "find": showFindBar(true); break;
+    case "zoom-in": send({ cmd: "zoom", delta: 0.1 }); break;
+    case "zoom-out": send({ cmd: "zoom", delta: -0.1 }); break;
+    case "zoom-reset": send({ cmd: "zoom", reset: true }); break;
+    case "toggle-bookmark-bar":
+      send({ cmd: "set-bookmark-bar", shown: !S.profile.bookmark_bar_shown });
+      break;
+    case "reopen-closed": send({ cmd: "reopen-closed" }); break;
+    case "folder-open": showFolderMenu([...folderStack, arg], el.closest(".menu-item") || el); break;
+    case "folder-back": {
+      const stack = folderStack.slice(0, -1);
+      showFolderMenu(stack.length ? stack : [folderStack[0]], el);
+      break;
+    }
+    case "bm-open": closePopup(); send({ cmd: "navigate", url: arg.url }); break;
+    case "ext-toggle": {
+      const ext = (S.extensions || []).find((x) => x.id === arg);
+      if (ext) send({ cmd: "ext-set-enabled", id: ext.id, enabled: !ext.enabled });
+      break;
+    }
+    case "ext-pin": {
+      const ext = (S.extensions || []).find((x) => x.id === arg);
+      if (ext) send({ cmd: "ext-set-pinned", id: ext.id, pinned: !ext.pinned });
+      break;
+    }
+    case "ext-popup": {
+      const ext = (S.extensions || []).find((x) => x.id === arg);
+      if (ext) showExtensionPopup(ext);
+      break;
+    }
+    case "download-open-folder":
+      if (arg) send({ cmd: "open-path", path: arg });
+      break;
+  }
+});
+
+/* ------------------------------------------------------------- internal pages */
+function renderInternal() {
+  const tab = activeTab();
+  const page = $("#internal-page");
+  if (!tab || !tab.internal) {
+    page.hidden = true;
+    return;
+  }
+  page.hidden = false;
+  const c = $("#internal-content");
+  switch (tab.internal) {
+    case "newtab": c.innerHTML = renderNewTab(); wireNewTab(); break;
+    case "history": c.innerHTML = renderHistory(); wireHistory(); break;
+    case "bookmarks": c.innerHTML = renderBookmarksManager(); wireBookmarksManager(); break;
+    case "extensions": c.innerHTML = renderExtensions(); wireExtensions(); break;
+    case "downloads": c.innerHTML = renderDownloads(); break;
+    case "settings": c.innerHTML = renderSettings(); wireSettings(); break;
+    default: c.innerHTML = "";
+  }
+}
+
+function renderNewTab() {
+  const sites = (S.top_sites || []).slice(0, 10);
+  const tiles = sites
+    .map((s) => `<div class="ntp-tile" data-ntp-url="${esc(s.url)}" title="${esc(s.title)}">
+        <span class="tile-icon"><img src="${esc(faviconUrl(s.url))}" alt="" onerror="this.remove()"></span>
+        <span class="tile-name">${esc(s.title || s.host)}</span></div>`)
+    .join("");
+  return `<div id="ntp">
+    <div id="ntp-logo" aria-label="Google"><span class="l1">G</span><span class="l2">o</span><span class="l3">o</span><span class="l4">g</span><span class="l5">l</span><span class="l6">e</span></div>
+    <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off"></form>
+    <div id="ntp-shortcuts">${tiles}</div>
+    ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions</span></div>` : ""}
+  </div>`;
+}
+function wireNewTab() {
+  $("#ntp-search").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const url = resolveInput($("#ntp-input").value);
+    if (url) send({ cmd: "navigate", url });
+  });
+  $$(".ntp-tile").forEach((t) =>
+    t.addEventListener("click", () => send({ cmd: "navigate", url: t.dataset.ntpUrl }))
+  );
+}
+
+function fmtTime(unixSecs) {
+  if (!unixSecs) return "";
+  const d = new Date(unixSecs * 1000);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return sameDay ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+function renderHistory() {
+  const q = internalState.historyQuery.toLowerCase();
+  const items = (S.history || []).filter(
+    (h) => !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q)
+  );
+  const rows = items
+    .map((h) => `<div class="list-row" data-history-url="${esc(h.url)}">
+        <img class="fav" src="${esc(faviconUrl(h.url))}" alt="" onerror="this.remove()">
+        <div class="row-main"><div class="row-title">${esc(h.title || h.url)}</div>
+        <div class="row-sub">${esc(h.url)}</div></div>
+        <span class="row-time">${fmtTime(h.last_visit_unix)}</span></div>`)
+    .join("");
+  return `<div class="page-wrap">
+    <div class="page-title">History</div>
+    <div class="page-sub">Synced from your Chrome profile history. Clearing here hides entries in this browser's synced view; real Chrome keeps its own history.</div>
+    <div class="search-box">${icon("search", 18)}<input id="history-search" type="text" placeholder="Search history" value="${esc(internalState.historyQuery)}"></div>
+    <div style="margin-bottom:16px"><button class="btn" id="clear-history-btn">${icon("trash", 16)} Clear synced history view</button></div>
+    <div class="card">${rows || `<div class="empty-state">No history found.<br>Pages you visit in Chrome will appear here.</div>`}</div>
+  </div>`;
+}
+function wireHistory() {
+  $("#history-search").addEventListener("input", (e) => {
+    internalState.historyQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    renderInternal();
+    const again = $("#history-search");
+    again.focus();
+    again.setSelectionRange(pos, pos);
+  });
+  $("#clear-history-btn").addEventListener("click", () => send({ cmd: "clear-history" }));
+  $$("[data-history-url]").forEach((r) =>
+    r.addEventListener("click", () => send({ cmd: "navigate", url: r.dataset.historyUrl }))
+  );
+}
+
+function bookmarkTreeHtml(nodes, depth, query) {
+  let html = "";
+  for (const n of nodes || []) {
+    if (n.type === "folder") {
+      const collapsed = internalState.collapsedFolders[n.guid || n.name];
+      if (query) {
+        html += bookmarkTreeHtml(n.children, depth + 1, query);
+      } else {
+        html += `<div class="folder-head" style="padding-left:${20 + depth * 18}px" data-folder-toggle="${esc(n.guid || n.name)}">${icon(collapsed ? "chevronRight" : "chevronDown", 18)} ${esc(n.name)}</div>`;
+        if (!collapsed) html += bookmarkTreeHtml(n.children, depth + 1, query);
+      }
+    } else if (n.url) {
+      if (query && !n.name.toLowerCase().includes(query) && !n.url.toLowerCase().includes(query)) continue;
+      html += `<div class="list-row" style="padding-left:${20 + depth * 18}px" data-bm-url="${esc(n.url)}">
+        <img class="fav" src="${esc(faviconUrl(n.url))}" alt="" onerror="this.remove()">
+        <div class="row-main"><div class="row-title">${esc(n.name || n.url)}</div><div class="row-sub">${esc(n.url)}</div></div>
+        <button class="row-btn" title="Delete bookmark" data-bm-delete="${esc(encodeURIComponent(JSON.stringify({ guid: n.guid || null, url: n.url, local: Boolean(n.local) })))}">${icon("trash", 18)}</button></div>`;
+    }
+  }
+  return html;
+}
+
+function renderBookmarksManager() {
+  const roots = S.bookmarks || [];
+  const rootButtons = roots
+    .map((r) => `<button class="btn ${internalState.bookmarksRoot === r.key ? "filled" : ""}" data-bm-root="${esc(r.key)}">${esc(r.label)}</button>`)
+    .join(" ");
+  const root = roots.find((r) => r.key === internalState.bookmarksRoot) || roots[0];
+  const q = internalState.bookmarksQuery.toLowerCase();
+  const body = root ? bookmarkTreeHtml(root.children, 0, q) : "";
+  return `<div class="page-wrap">
+    <div class="page-title">Bookmarks</div>
+    <div class="page-sub">Synced live from your Chrome profile (${S.bookmark_count} bookmarks). Edits made in Chrome appear here automatically; deletions here are stored in this browser's local sync state (real Chrome owns its bookmarks file).</div>
+    <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">${rootButtons}</div>
+    <div class="search-box">${icon("search", 18)}<input id="bm-search" type="text" placeholder="Search bookmarks" value="${esc(internalState.bookmarksQuery)}"></div>
+    <div class="card">${body || `<div class="empty-state">No bookmarks here yet.</div>`}</div>
+  </div>`;
+}
+function wireBookmarksManager() {
+  $$("[data-bm-root]").forEach((b) =>
+    b.addEventListener("click", () => {
+      internalState.bookmarksRoot = b.dataset.bmRoot;
+      renderInternal();
+    })
+  );
+  const search = $("#bm-search");
+  if (search) {
+    search.addEventListener("input", (e) => {
+      internalState.bookmarksQuery = e.target.value;
+      const pos = e.target.selectionStart;
+      renderInternal();
+      const again = $("#bm-search");
+      again.focus();
+      again.setSelectionRange(pos, pos);
+    });
+  }
+  $$("[data-folder-toggle]").forEach((f) =>
+    f.addEventListener("click", () => {
+      const k = f.dataset.folderToggle;
+      internalState.collapsedFolders[k] = !internalState.collapsedFolders[k];
+      renderInternal();
+    })
+  );
+  $$("[data-bm-url]").forEach((r) =>
+    r.addEventListener("click", (e) => {
+      if (e.target.closest("[data-bm-delete]")) return;
+      send({ cmd: "navigate", url: r.dataset.bmUrl });
+    })
+  );
+  $$("[data-bm-delete]").forEach((b) =>
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const arg = JSON.parse(decodeURIComponent(b.dataset.bmDelete));
+      send({ cmd: "delete-bookmark", guid: arg.guid, url: arg.url, local: arg.local });
+    })
+  );
+}
+
+function renderExtensions() {
+  const q = internalState.extensionsQuery.toLowerCase();
+  const list = (S.extensions || []).filter(
+    (x) => !q || x.name.toLowerCase().includes(q) || x.description.toLowerCase().includes(q)
+  );
+  const cards = list
+    .map((x) => `<div class="ext-card">
+      <div class="ext-card-head">
+        <img src="${esc(x.icon_url)}" alt="" onerror="this.remove()">
+        <div><div class="ext-card-name">${esc(x.name)}</div>
+        <div style="color:var(--text-dim);font-size:11.5px;margin-top:2px">Version ${esc(x.version)} • Manifest V${x.manifest_version}</div></div>
+      </div>
+      <div class="ext-card-desc">${esc(x.description || "No description.")}</div>
+      ${x.permissions && x.permissions.length ? `<div>${x.permissions.slice(0, 5).map((p) => `<span class="chip">${esc(p)}</span>`).join("")}</div>` : ""}
+      <div class="ext-card-actions">
+        <button class="btn" data-ext-pin="${esc(x.id)}">${icon("pin", 16)} ${x.pinned ? "Unpin" : "Pin to toolbar"}</button>
+        <span class="spacer"></span>
+        <span class="switch ${x.enabled ? "on" : ""}" data-ext-toggle="${esc(x.id)}" title="${x.enabled ? "Disable" : "Enable"}"></span>
+        <button class="btn danger" data-ext-remove="${esc(x.id)}">Remove</button>
+      </div></div>`)
+    .join("");
+  return `<div class="page-wrap">
+    <div class="page-title">Extensions</div>
+    <div class="page-sub">Synced from your Chrome profile — names, icons, permissions and enabled/pinned state match what Chrome has installed. Note: this browser runs on WebView2, which does not expose the Chrome extension runtime, so extensions are listed and managed here but their background/content scripts do not execute in pages yet.</div>
+    <div class="search-box">${icon("search", 18)}<input id="ext-search" type="text" placeholder="Search extensions" value="${esc(internalState.extensionsQuery)}"></div>
+    <div class="ext-grid">${cards || `<div class="empty-state">No extensions found in your Chrome profile.</div>`}</div>
+  </div>`;
+}
+function wireExtensions() {
+  const search = $("#ext-search");
+  if (search) {
+    search.addEventListener("input", (e) => {
+      internalState.extensionsQuery = e.target.value;
+      const pos = e.target.selectionStart;
+      renderInternal();
+      const again = $("#ext-search");
+      again.focus();
+      again.setSelectionRange(pos, pos);
+    });
+  }
+  $$("[data-ext-toggle]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const ext = (S.extensions || []).find((x) => x.id === el.dataset.extToggle);
+      if (ext) send({ cmd: "ext-set-enabled", id: ext.id, enabled: !ext.enabled });
+    })
+  );
+  $$("[data-ext-pin]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const ext = (S.extensions || []).find((x) => x.id === b.dataset.extPin);
+      if (ext) send({ cmd: "ext-set-pinned", id: ext.id, pinned: !ext.pinned });
+    })
+  );
+  $$("[data-ext-remove]").forEach((b) =>
+    b.addEventListener("click", () => send({ cmd: "ext-remove", id: b.dataset.extRemove }))
+  );
+}
+
+function renderDownloads() {
+  const dls = S.downloads || [];
+  const rows = dls
+    .slice()
+    .reverse()
+    .map((d) => `<div class="list-row" ${d.path ? `data-dl-open="${esc(encodeURIComponent(JSON.stringify(d.path)))}"` : ""}>
+      ${icon("download", 20)}
+      <div class="row-main"><div class="row-title">${esc(d.name)}</div>
+      <div class="row-sub">${esc(d.status)}${d.path ? " • " + esc(d.path) : ""}</div></div></div>`)
+    .join("");
+  return `<div class="page-wrap">
+    <div class="page-title">Downloads</div>
+    <div class="page-sub">Files you download in this browser. (Your real Chrome download history stays in Chrome.)</div>
+    <div class="card">${rows || `<div class="empty-state">No downloads yet.<br>Downloads will appear here.</div>`}</div>
+  </div>`;
+}
+
+const THEME_SWATCHES = ["#202124", "#000000", "#1a73e8", "#7b1fa2", "#00695c", "#c5221f", "#e37400", "#dee1e6", "#ffffff"];
+function renderSettings() {
+  const p = S.profile;
+  const engines = {
+    "https://www.google.com/search?q={searchTerms}": "Google",
+    "https://www.duckduckgo.com/?q={searchTerms}": "DuckDuckGo",
+    "https://www.bing.com/search?q={searchTerms}": "Bing",
+  };
+  const engineOptions = Object.entries(engines)
+    .map(([tpl, name]) => `<option value="${esc(tpl)}" ${p.search_url_template === tpl ? "selected" : ""}>${esc(name)}</option>`)
+    .join("");
+  const swatches = THEME_SWATCHES.map((c) => {
+    const selected = (p.theme_color || "").toLowerCase() === c.toLowerCase();
+    return `<button class="swatch ${selected ? "selected" : ""}" data-theme-swatch="${c}" style="background:${c}" title="${c}"></button>`;
+  }).join("");
+  return `<div class="page-wrap">
+    <div class="page-title">Settings</div>
+    <div class="page-sub">This browser syncs (read-only) from your Google Chrome profile. Preferences changed here are stored in this browser's local sync state and merged over the synced profile.</div>
+
+    <div class="card">
+      <div class="setting-row">
+        ${p.avatar_url ? `<img src="${esc(p.avatar_url)}" alt="" style="width:44px;height:44px;border-radius:50%;object-fit:cover" onerror="this.remove()">` : ""}
+        <div class="s-main"><div class="s-title">${esc(p.name)}</div>
+        <div class="s-sub">${esc(p.profile_source)}<br>${esc(p.profile_dir)}</div></div>
+        <span class="chip">${S.sync_ok ? "Sync on" : "Sync unavailable"}</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">Theme colour</div>
+        <div class="s-sub">Synced from your Chrome autogenerated theme. Pick a colour to override it locally.</div></div>
+        <div style="display:flex;gap:8px">${swatches}</div></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Show bookmarks bar</div>
+        <div class="s-sub">Synced from Chrome's “Show bookmarks bar” setting.</div></div>
+        <span class="switch ${p.bookmark_bar_shown ? "on" : ""}" id="set-bb-toggle"></span></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Default search engine</div>
+        <div class="s-sub">Used for omnibox searches that aren't URLs.</div></div>
+        <select id="set-search-engine">${engineOptions}</select></div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">Reset local sync state</div>
+        <div class="s-sub">Clears bookmarks you starred, hidden bookmarks, extension toggles/pins and appearance overrides made in this browser, and re-syncs purely from Chrome.</div></div>
+        <button class="btn" id="set-reset-local">Reset</button></div>
+    </div>
+  </div>`;
+}
+function wireSettings() {
+  $$("[data-theme-swatch]").forEach((b) =>
+    b.addEventListener("click", () => send({ cmd: "set-theme", color: b.dataset.themeSwatch }))
+  );
+  const bb = $("#set-bb-toggle");
+  if (bb) bb.addEventListener("click", () => send({ cmd: "set-bookmark-bar", shown: !S.profile.bookmark_bar_shown }));
+  const sel = $("#set-search-engine");
+  if (sel) sel.addEventListener("change", () => send({ cmd: "set-search-template", template: sel.value }));
+  const reset = $("#set-reset-local");
+  if (reset) reset.addEventListener("click", () => send({ cmd: "reset-local-state" }));
+  document.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-dl-open]");
+    if (row) send({ cmd: "open-path", path: JSON.parse(decodeURIComponent(row.dataset.dlOpen)) });
+  });
+}
+
+/* ------------------------------------------------------------- omnibox */
+const omniInput = $("#omni-input");
+const omniBox = $("#omnibox");
+const omniDrop = $("#omni-dropdown");
+
+function buildSuggestions(query) {
+  const q = query.trim().toLowerCase();
+  const out = [];
+  const searchUrl = resolveInput(query);
+  out.push({ kind: "search", label: query.trim(), url: searchUrl, hint: "Google Search" });
+  if (!q) return out;
+  const seen = new Set();
+  const add = (item) => {
+    if (seen.has(item.url)) return;
+    seen.add(item.url);
+    out.push(item);
+  };
+  for (const h of S.history || []) {
+    if (h.url.toLowerCase().includes(q) || (h.title || "").toLowerCase().includes(q)) {
+      add({ kind: "history", label: h.title || h.url, url: h.url, hint: hostOf(h.url) });
+      if (out.length >= 7) break;
+    }
+  }
+  for (const root of S.bookmarks || []) {
+    for (const n of flattenBookmarks(root.children)) {
+      if (n.name.toLowerCase().includes(q) || n.url.toLowerCase().includes(q)) {
+        add({ kind: "bookmark", label: n.name, url: n.url, hint: hostOf(n.url) });
+        if (out.length >= 9) break;
+      }
+    }
+    if (out.length >= 9) break;
+  }
+  return out;
+}
+
+function renderSuggestions() {
+  const q = omniInput.value;
+  omniSuggestions = buildSuggestions(q);
+  if (omniSelected >= omniSuggestions.length) omniSelected = -1;
+  omniDrop.innerHTML = omniSuggestions
+    .map((sug, i) => `<div class="omni-row ${i === omniSelected ? "selected" : ""}" data-sug="${i}">
+      ${sug.kind === "search" ? icon("search", 16) : `<img src="${esc(faviconUrl(sug.url))}" alt="" onerror="this.remove()">`}
+      <span class="omni-text">${esc(sug.label)}</span>
+      <span class="omni-hint">${esc(sug.hint || "")}</span></div>`)
+    .join("");
+  omniDrop.hidden = false;
+  $$("[data-sug]", omniDrop).forEach((row) => {
+    row.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const sug = omniSuggestions[Number(row.dataset.sug)];
+      if (sug && sug.url) navigateTo(sug.url);
+    });
+    row.addEventListener("mouseenter", () => setStatus(sugUrl(row)));
+  });
+}
+function sugUrl(row) {
+  const sug = omniSuggestions[Number(row.dataset.sug)];
+  return sug ? sug.url : "";
+}
+function hideSuggestions() {
+  omniDrop.hidden = true;
+  omniSelected = -1;
+}
+function navigateTo(url) {
+  hideSuggestions();
+  omniInput.blur();
+  send({ cmd: "navigate", url });
+}
+
+omniInput.addEventListener("focus", () => {
+  omniEditing = true;
+  omniBox.classList.add("focused");
+  omniInput.select();
+  renderSuggestions();
+});
+omniInput.addEventListener("blur", () => {
+  omniEditing = false;
+  omniBox.classList.remove("focused");
+  setTimeout(hideSuggestions, 120);
+  renderToolbar();
+});
+omniInput.addEventListener("input", () => {
+  omniSelected = -1;
+  renderSuggestions();
+});
+omniInput.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const n = omniSuggestions.length;
+    if (!n) return;
+    omniSelected =
+      e.key === "ArrowDown"
+        ? (omniSelected + 1) % n
+        : omniSelected <= 0
+          ? n - 1
+          : omniSelected - 1;
+    renderSuggestions();
+    const sug = omniSuggestions[omniSelected];
+    if (sug) setStatus(sug.url);
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    let url = null;
+    if (omniSelected >= 0 && omniSuggestions[omniSelected]) {
+      url = omniSuggestions[omniSelected].url;
+    } else {
+      url = resolveInput(omniInput.value);
+    }
+    if (url) navigateTo(url);
+  } else if (e.key === "Escape") {
+    hideSuggestions();
+    omniInput.blur();
+    renderToolbar();
+  }
+});
+omniBox.addEventListener("mousedown", (e) => {
+  if (e.target === omniBox) {
+    // Clicking the pill padding focuses the input like Chrome.
+    omniInput.focus();
+  }
+});
+
+/* ------------------------------------------------------------- toolbar wiring */
+$("#nav-back").addEventListener("click", () => send({ cmd: "back" }));
+$("#nav-fwd").addEventListener("click", () => send({ cmd: "forward" }));
+$("#nav-reload").addEventListener("click", () => {
+  const tab = activeTab();
+  send({ cmd: tab && tab.loading ? "stop" : "reload" });
+});
+$("#nav-home").addEventListener("click", () => send({ cmd: "home" }));
+$("#newtab-btn").addEventListener("click", () => send({ cmd: "new-tab" }));
+$("#star-btn").addEventListener("click", () => {
+  const tab = activeTab();
+  if (tab && tab.url && !tab.internal) {
+    send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || tab.url });
+  }
+});
+$("#ext-btn").addEventListener("click", (e) => showPuzzleMenu(e.currentTarget));
+$("#profile-btn").addEventListener("click", (e) => showProfileMenu(e.currentTarget));
+$("#menu-btn").addEventListener("click", (e) => showMainMenu(e.currentTarget));
+$("#download-btn").addEventListener("click", (e) => showDownloadsMenu(e.currentTarget));
+$("#bb-overflow").addEventListener("click", (e) => {
+  const wrap = document.createElement("div");
+  // Reuse folder-menu machinery with a synthetic root node.
+  showFolderMenu([{ type: "folder", name: "More bookmarks", children: bbOverflowNodes }], e.currentTarget);
+});
+$("#bb-all").addEventListener("click", () => send({ cmd: "open-internal", page: "bookmarks" }));
+
+$("#win-min").addEventListener("click", () => send({ cmd: "minimize" }));
+$("#win-max").addEventListener("click", () => send({ cmd: "toggle-maximize" }));
+$("#win-close").addEventListener("click", () => send({ cmd: "close-window" }));
+
+/* find bar */
+function showFindBar(focus) {
+  const bar = $("#find-bar");
+  bar.hidden = false;
+  const input = $("#find-input");
+  if (focus) {
+    input.focus();
+    input.select();
+  }
+}
+function hideFindBar() {
+  $("#find-bar").hidden = true;
+}
+function doFind(dir) {
+  send({ cmd: "find", query: $("#find-input").value, dir: dir || 0 });
+}
+$("#find-input").addEventListener("input", () => doFind(0));
+$("#find-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") doFind(e.shiftKey ? -1 : 1);
+  if (e.key === "Escape") hideFindBar();
+});
+$("#find-next").addEventListener("click", () => doFind(1));
+$("#find-prev").addEventListener("click", () => doFind(-1));
+$("#find-close").addEventListener("click", hideFindBar);
+
+/* ------------------------------------------------------------- window drag / resize */
+$("#tabstrip").addEventListener("mousedown", (e) => {
+  const isSpacer = e.target.id === "tabstrip-spacer" || e.target.id === "tabstrip";
+  if (isSpacer && e.button === 0) {
+    if (e.detail === 2) send({ cmd: "toggle-maximize" });
+    else send({ cmd: "drag" });
+  }
+});
+$("#bookmark-bar").addEventListener("mousedown", (e) => {
+  if ((e.target.id === "bb-spacer" || e.target.id === "bookmark-bar") && e.button === 0) {
+    send({ cmd: "drag" });
+  }
+});
+
+let lastMouseSend = 0;
+document.addEventListener("mousemove", (e) => {
+  const now = performance.now();
+  if (now - lastMouseSend < 50) return;
+  lastMouseSend = now;
+  send({ cmd: "hit-test", kind: "move", x: e.clientX, y: e.clientY });
+});
+document.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest("button, input, .tab, #menu-popup, #omnibox, select, .switch")) return;
+  const x = e.clientX, y = e.clientY;
+  const nearEdge = x < 6 || y < 6 || x > window.innerWidth - 6;
+  if (nearEdge) {
+    send({ cmd: "hit-test", kind: "down", x, y });
+  }
+}, true);
+
+/* ------------------------------------------------------------- keyboard */
+document.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === "t") { e.preventDefault(); send({ cmd: "new-tab" }); }
+  else if (mod && key === "w") { e.preventDefault(); const t = activeTab(); if (t) send({ cmd: "close-tab", id: t.id }); }
+  else if (mod && e.key === "Tab") {
+    e.preventDefault();
+    if (!S) return;
+    const idx = S.tabs.findIndex((t) => t.id === S.activeTabId);
+    const next = e.shiftKey
+      ? S.tabs[(idx - 1 + S.tabs.length) % S.tabs.length]
+      : S.tabs[(idx + 1) % S.tabs.length];
+    if (next) send({ cmd: "activate-tab", id: next.id });
+  } else if (mod && /^[1-9]$/.test(key)) {
+    e.preventDefault();
+    const t = (S && S.tabs[Number(key) - 1]) || (key === "9" && S && S.tabs[S.tabs.length - 1]);
+    if (t) send({ cmd: "activate-tab", id: t.id });
+  }
+  else if (mod && key === "l") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
+  else if (mod && key === "f") { e.preventDefault(); showFindBar(true); }
+  else if (mod && key === "d") {
+    e.preventDefault();
+    const tab = activeTab();
+    if (tab && tab.url && !tab.internal) send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || tab.url });
+  }
+  else if (mod && key === "h") { e.preventDefault(); send({ cmd: "open-internal", page: "history" }); }
+  else if (mod && key === "j") { e.preventDefault(); send({ cmd: "open-internal", page: "downloads" }); }
+  else if (mod && key === "r") { e.preventDefault(); send({ cmd: "reload" }); }
+  else if (mod && key === "p") { e.preventDefault(); send({ cmd: "print" }); }
+  else if (mod && (key === "=" || key === "+")) { e.preventDefault(); send({ cmd: "zoom", delta: 0.1 }); }
+  else if (mod && key === "-") { e.preventDefault(); send({ cmd: "zoom", delta: -0.1 }); }
+  else if (mod && key === "0") { e.preventDefault(); send({ cmd: "zoom", reset: true }); }
+  else if (mod && e.shiftKey && key === "t") { e.preventDefault(); send({ cmd: "reopen-closed" }); }
+  else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); send({ cmd: "back" }); }
+  else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); send({ cmd: "forward" }); }
+  else if (e.key === "F5") { e.preventDefault(); send({ cmd: "reload" }); }
+});
+
+window.addEventListener("resize", () => {
+  closePopup();
+  requestAnimationFrame(measureBookmarkBar);
+});
+
+/* ------------------------------------------------------------- mock (standalone preview) */
+function mockState() {
+  return {
+    sync_ok: true,
+    maximized: false,
+    bookmarkBarVisible: true,
+    activeTabId: 2,
+    tabs: [
+      { id: 1, title: "YouTube", url: "https://www.youtube.com/", loading: false, can_back: true, can_forward: false, internal: null, zoom: 1 },
+      { id: 2, title: "New Tab", url: "", loading: false, can_back: false, can_forward: false, internal: "newtab", zoom: 1 },
+    ],
+    profile: {
+      name: "Your Chrome",
+      avatar_url: "",
+      theme_color: "#000000",
+      dark_theme: true,
+      bookmark_bar_shown: true,
+      profile_dir: "C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default",
+      profile_source: "Google Chrome profile (synced read-only)",
+      search_url_template: "https://www.google.com/search?q={searchTerms}",
+    },
+    bookmarks: [
+      {
+        key: "bookmark_bar", label: "Bookmarks bar", children: [
+          { type: "url", name: "YouTube", url: "https://www.youtube.com/" },
+          { type: "url", name: "GitHub", url: "https://github.com/" },
+          { type: "folder", name: "Development", children: [
+            { type: "url", name: "Rust", url: "https://www.rust-lang.org/" },
+            { type: "url", name: "MDN Web Docs", url: "https://developer.mozilla.org/" },
+          ] },
+          { type: "url", name: "Stack Overflow", url: "https://stackoverflow.com/" },
+        ],
+      },
+      { key: "other", label: "Other bookmarks", children: [
+        { type: "url", name: "Example", url: "https://example.com/" },
+      ] },
+      { key: "synced", label: "Mobile bookmarks", children: [] },
+    ],
+    bookmark_count: 6,
+    extensions: [
+      { id: "mock1", name: "AdGuard AdBlocker", description: "Blocks ads and pop-ups on every page.", version: "5.6.2.31", manifest_version: 3, enabled: true, pinned: true, icon_url: "", permissions: ["storage", "tabs"], location: 1 },
+      { id: "mock2", name: "Dark Mode", description: "A global dark theme for the web.", version: "3.0", manifest_version: 3, enabled: true, pinned: false, icon_url: "", permissions: ["<all_urls>"], location: 1 },
+    ],
+    history: [
+      { url: "https://www.youtube.com/", title: "YouTube", visit_count: 42, last_visit_unix: Math.floor(Date.now() / 1000) - 600 },
+      { url: "https://github.com/", title: "GitHub", visit_count: 18, last_visit_unix: Math.floor(Date.now() / 1000) - 5400 },
+    ],
+    top_sites: [
+      { url: "https://www.youtube.com/", title: "YouTube", host: "www.youtube.com" },
+      { url: "https://github.com/", title: "GitHub", host: "github.com" },
+      { url: "https://www.google.com/", title: "Google", host: "www.google.com" },
+    ],
+    downloads: [],
+  };
+}
+
+let nextMockId = 3;
+function mockApply(obj) {
+  if (!S) S = mockState();
+  const tab = activeTab();
+  switch (obj.cmd) {
+    case "new-tab": {
+      const id = nextMockId++;
+      S.tabs.push({ id, title: "New Tab", url: "", loading: false, can_back: false, can_forward: false, internal: "newtab", zoom: 1 });
+      S.activeTabId = id;
+      break;
+    }
+    case "activate-tab": S.activeTabId = obj.id; break;
+    case "close-tab":
+      S.tabs = S.tabs.filter((t) => t.id !== obj.id);
+      if (!S.tabs.length) S.tabs.push({ id: nextMockId++, title: "New Tab", url: "", loading: false, can_back: false, can_forward: false, internal: "newtab", zoom: 1 });
+      if (!S.tabs.some((t) => t.id === S.activeTabId)) S.activeTabId = S.tabs[S.tabs.length - 1].id;
+      break;
+    case "navigate":
+      if (tab) { tab.url = obj.url; tab.internal = null; tab.title = obj.url; }
+      break;
+    case "open-internal":
+      if (tab && tab.internal) { tab.internal = obj.page; tab.title = internalTitle(obj.page); }
+      else {
+        const id = nextMockId++;
+        S.tabs.push({ id, title: internalTitle(obj.page), url: "", loading: false, can_back: false, can_forward: false, internal: obj.page, zoom: 1 });
+        S.activeTabId = id;
+      }
+      break;
+    case "toggle-maximize": S.maximized = !S.maximized; break;
+    case "set-bookmark-bar": S.profile.bookmark_bar_shown = obj.shown; S.bookmarkBarVisible = obj.shown; break;
+    default: break;
+  }
+  renderAll();
+}
+
+/* Native -> UI focus helpers (used when a shortcut fires in a page). */
+window.__chromeUi = {
+  focusOmnibox() {
+    omniInput.focus();
+    omniInput.select();
+  },
+  showFind() {
+    showFindBar(true);
+  },
+};
+
+/* ------------------------------------------------------------- boot */
+send({ cmd: "ready" });
+setTimeout(() => {
+  if (!nativeReceived && !S) {
+    S = mockState();
+    renderAll();
+  }
+}, 1500);
