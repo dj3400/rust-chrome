@@ -1,6 +1,9 @@
-# Google Chrome Start Menu shortcut, rewritten in Rust
+# Google Chrome, rewritten in Rust
 
-A Rust rewrite of the **“Google Chrome” Start Menu entry**
+A rewrite of **Google Chrome** in Rust — from its Start Menu entry
+(`Google Chrome.lnk`) outward: the launcher, a Chrome-identical browser
+UI, and live sync of your real Chrome profile. It started with the
+Start Menu entry:
 
 ```
 C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk
@@ -56,10 +59,14 @@ C:\Program Files\Google\Chrome\Application\chrome.exe  (real Chrome)
 
 ### Scope
 
-This rewrites the **shortcut/launcher** in Rust — the program behind the
-Start Menu entry. It does not reimplement the Chromium rendering engine;
-the real `chrome.exe` remains the browser, located and launched by this
-binary, exactly as the original shortcut launched it.
+This rewrites Google Chrome in Rust — the Start Menu entry point, the
+launcher, and the entire browser UI (tabs, omnibox, bookmark bar,
+menus, internal pages, downloads, find/print/zoom, profile sync,
+extension runtime). Page rendering uses WebView2 (the Chromium engine)
+via wry rather than a from-scratch engine, and the real `chrome.exe`
+remains available one flag away (`--real-chrome`) — but everything else
+about using the browser is this Rust binary, launched from the same
+Start Menu entry as before.
 
 ## Phase 2: Chrome-identical Rust browser UI with profile sync
 
