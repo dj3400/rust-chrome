@@ -215,6 +215,10 @@ mod imp {
         /// wheel forwarding to the page area only).
         cursor_logical: Option<(f64, f64)>,
         fullscreen_tab: Option<u64>,
+        /// Live download preferences (dir, ask-where) shared with the
+        /// download handler closures of every page webview.
+        dl_prefs: std::sync::Arc<std::sync::RwLock<(Option<PathBuf>, bool)>>,
+        ui_zoom_applied: f64,
         width: u32,
         height: u32,
         bookmark_bar_visible: bool,
@@ -307,10 +311,164 @@ mod imp {
         None
     }
 
-    fn choose_download_path(suggested: &Path) -> PathBuf {
-        let dir = std::env::var_os("USERPROFILE")
-            .map(|u| PathBuf::from(u).join("Downloads"))
-            .unwrap_or_else(|| std::env::temp_dir());
+    #[cfg(windows)]
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(windows)]
+    fn from_wide(p: *const u16) -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+        }
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const std::ffi::c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut std::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: isize,
+        pidl_root: *const std::ffi::c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *const std::ffi::c_void,
+        l_param: isize,
+        i_image: i32,
+    }
+
+    #[cfg(windows)]
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(open_file_name: *mut OpenFileNameW) -> i32;
+        fn SHBrowseForFolderW(browse_info: *const BrowseInfoW) -> *mut std::ffi::c_void;
+        fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, path: *mut u16) -> i32;
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+
+    #[cfg(windows)]
+    fn show_save_dialog(hwnd: isize, initial_dir: &Path, filename: &str) -> Option<PathBuf> {
+        let filter = wide_nul("All Files (*.*)\0*.*");
+        let mut file_buf: Vec<u16> = vec![0; 1024];
+        for (i, c) in wide_nul(filename).into_iter().enumerate().take(file_buf.len() - 1) {
+            file_buf[i] = c;
+        }
+        let dir_w = wide_nul(&initial_dir.to_string_lossy());
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: hwnd,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: dir_w.as_ptr(),
+            lpstr_title: std::ptr::null(),
+            // OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST
+            flags: 0x0002 | 0x0008 | 0x00000800,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let s = from_wide(file_buf.as_ptr());
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+
+    #[cfg(windows)]
+    fn show_folder_dialog(hwnd: isize, title: &str) -> Option<PathBuf> {
+        let title_w = wide_nul(title);
+        let mut display_buf: Vec<u16> = vec![0; 260];
+        let bi = BrowseInfoW {
+            hwnd_owner: hwnd,
+            pidl_root: std::ptr::null(),
+            psz_display_name: display_buf.as_mut_ptr(),
+            lpsz_title: title_w.as_ptr(),
+            // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+            ul_flags: 0x0001 | 0x0040,
+            lpfn: std::ptr::null(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = unsafe { SHBrowseForFolderW(&bi) };
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf: Vec<u16> = vec![0; 1024];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+        unsafe { CoTaskMemFree(pidl) };
+        if ok == 0 {
+            return None;
+        }
+        let s = from_wide(path_buf.as_ptr());
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+
+    fn choose_download_path(
+        suggested: &Path,
+        prefs: &(Option<PathBuf>, bool),
+        hwnd: isize,
+    ) -> Option<PathBuf> {
+        let dir = prefs.0.clone().unwrap_or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|u| PathBuf::from(u).join("Downloads"))
+                .unwrap_or_else(|| std::env::temp_dir())
+        });
         let _ = std::fs::create_dir_all(&dir);
         let raw_name = suggested
             .file_name()
@@ -321,6 +479,12 @@ mod imp {
             .chars()
             .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
             .collect();
+        if prefs.1 {
+            #[cfg(windows)]
+            {
+                return show_save_dialog(hwnd, &dir, &clean);
+            }
+        }
         let (stem, ext) = match clean.rfind('.') {
             Some(i) if i > 0 => (clean[..i].to_string(), clean[i..].to_string()),
             _ => (clean, String::new()),
@@ -331,7 +495,7 @@ mod imp {
             candidate = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
-        candidate
+        Some(candidate)
     }
 
     impl App {
@@ -448,6 +612,7 @@ mod imp {
             obj.insert("maximized".into(), json!(self.window.is_maximized()));
             obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
             obj.insert("downloads".into(), json!(self.downloads));
+            obj.insert("appVersion".into(), json!(env!("CARGO_PKG_VERSION")));
             let script = format!(
                 "window.__chrome && window.__chrome.onState({});",
                 value.to_string()
@@ -463,11 +628,47 @@ mod imp {
             self.recompute_bookmark_bar();
         }
 
+        fn window_hwnd(&self) -> isize {
+            use tao::platform::windows::WindowExtWindows;
+            self.window.hwnd()
+        }
+
+        fn sync_dl_prefs(&self) {
+            if let Ok(mut g) = self.dl_prefs.write() {
+                *g = (
+                    self.local
+                        .download_dir
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| PathBuf::from(s)),
+                    self.local.ask_where_download,
+                );
+            }
+        }
+
+        fn apply_ui_zoom(&mut self) {
+            let zoom = match self.snapshot.profile.font_size.as_str() {
+                "very_small" => 0.8,
+                "small" => 0.9,
+                "large" => 1.15,
+                "very_large" => 1.3,
+                _ => 1.0,
+            };
+            if (zoom - self.ui_zoom_applied).abs() < f64::EPSILON {
+                return;
+            }
+            if let Some(ui) = &self.ui {
+                let _ = ui.zoom(zoom);
+                self.ui_zoom_applied = zoom;
+            }
+        }
+
         fn save_and_refresh(&mut self) {
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 eprintln!("warning: {e}");
             }
             self.refresh_snapshot();
+            self.apply_ui_zoom();
             self.layout();
             self.push_state();
         }
@@ -664,6 +865,8 @@ mod imp {
             let newwin_proxy = self.proxy.clone();
             let dl_start_proxy = self.proxy.clone();
             let dl_done_proxy = self.proxy.clone();
+            let dl_prefs = self.dl_prefs.clone();
+            let hwnd_isize = self.window_hwnd();
             let ipc_proxy = self.proxy.clone();
 
             let mut ctx_guard = if fallback_context {
@@ -705,12 +908,21 @@ mod imp {
                     }
                 })
                 .with_download_started_handler(move |url: String, path: &mut PathBuf| {
-                    *path = choose_download_path(path);
-                    let _ = dl_start_proxy.send_event(UserEvent::DownloadStarted {
-                        url,
-                        path: path.clone(),
-                    });
-                    true
+                    let prefs = dl_prefs
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or((None, false));
+                    match choose_download_path(path.as_path(), &prefs, hwnd_isize) {
+                        Some(chosen) => {
+                            *path = chosen;
+                            let _ = dl_start_proxy.send_event(UserEvent::DownloadStarted {
+                                url,
+                                path: path.clone(),
+                            });
+                            true
+                        }
+                        None => false,
+                    }
                 })
                 .with_download_completed_handler(move |url: String, path: Option<PathBuf>, success: bool| {
                     let _ = dl_done_proxy.send_event(UserEvent::DownloadDone {
@@ -1143,7 +1355,18 @@ mod imp {
                     }
                 }
                 "home" => {
-                    self.convert_active_to_internal("newtab");
+                    match self
+                        .local
+                        .homepage
+                        .as_ref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(url) => {
+                            let url = url.clone();
+                            self.navigate_active(&url)?;
+                        }
+                        None => self.convert_active_to_internal("newtab"),
+                    }
                 }
                 "open-internal" => {
                     if let Some(page) = value["page"].as_str() {
@@ -1276,12 +1499,137 @@ mod imp {
                 }
                 "set-search-template" => {
                     if let Some(t) = value["template"].as_str() {
-                        self.local.search_url_template = Some(t.to_string());
-                        self.save_and_refresh();
+                        if t.contains("{searchTerms}") {
+                            self.local.search_url_template = Some(t.to_string());
+                            self.save_and_refresh();
+                        }
                     }
                 }
                 "reset-local-state" => {
                     self.local = LocalState::default();
+                    self.sync_dl_prefs();
+                    self.save_and_refresh();
+                }
+                "set-font-size" => {
+                    if let Some(size) = value["size"].as_str() {
+                        if matches!(
+                            size,
+                            "very_small" | "small" | "medium" | "large" | "very_large"
+                        ) {
+                            self.local.font_size = Some(size.to_string());
+                            self.save_and_refresh();
+                        }
+                    }
+                }
+                "set-startup" => {
+                    let mode = value["mode"].as_str().unwrap_or("restore");
+                    if matches!(mode, "newtab" | "restore" | "urls") {
+                        self.local.startup_mode = Some(mode.to_string());
+                        if mode == "urls" {
+                            let mut urls: Vec<String> = Vec::new();
+                            if let Some(arr) = value["urls"].as_array() {
+                                for v in arr.iter().filter_map(|v| v.as_str()) {
+                                    let u = v.trim();
+                                    if u.contains("://") && urls.len() < 20 {
+                                        urls.push(u.to_string());
+                                    }
+                                }
+                            }
+                            self.local.startup_urls = urls;
+                        }
+                        self.save_and_refresh();
+                    }
+                }
+                "set-download-dir" => {
+                    let raw = value["path"].as_str().unwrap_or("").trim();
+                    if raw.is_empty() {
+                        self.local.download_dir = None;
+                    } else if std::fs::create_dir_all(raw).is_ok() {
+                        self.local.download_dir = Some(raw.to_string());
+                    }
+                    self.sync_dl_prefs();
+                    self.save_and_refresh();
+                }
+                "choose-download-dir" => {
+                    let hwnd = self.window_hwnd();
+                    if let Some(p) = show_folder_dialog(hwnd, "Choose download folder") {
+                        let _ = std::fs::create_dir_all(&p);
+                        self.local.download_dir = Some(p.to_string_lossy().into_owned());
+                        self.sync_dl_prefs();
+                        self.save_and_refresh();
+                    }
+                }
+                "set-ask-where" => {
+                    if let Some(ask) = value["ask"].as_bool() {
+                        self.local.ask_where_download = ask;
+                        self.sync_dl_prefs();
+                        self.save_and_refresh();
+                    }
+                }
+                "open-downloads-dir" => {
+                    let dir = self
+                        .local
+                        .download_dir
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            std::env::var_os("USERPROFILE")
+                                .map(|u| {
+                                    PathBuf::from(u)
+                                        .join("Downloads")
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                                .unwrap_or_default()
+                        });
+                    if !dir.is_empty() {
+                        reopen_path(&dir);
+                    }
+                }
+                "set-homepage" => {
+                    let url = value["url"].as_str().unwrap_or("").trim();
+                    self.local.homepage =
+                        if url.is_empty() { None } else { Some(url.to_string()) };
+                    self.save_and_refresh();
+                }
+                "set-show-home" => {
+                    if let Some(shown) = value["shown"].as_bool() {
+                        self.local.show_home_button = Some(shown);
+                        self.save_and_refresh();
+                    }
+                }
+                "clear-browsing-data" => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let secs = value["secs"].as_i64().unwrap_or(0);
+                    let cutoff = if secs <= 0 { now + 1 } else { now - secs };
+                    if value["history"].as_bool().unwrap_or(true) {
+                        if cutoff > self.local.history_cleared_after_unix {
+                            self.local.history_cleared_after_unix = cutoff;
+                        }
+                        self.local
+                            .recorded_history
+                            .retain(|v| v.unix > cutoff);
+                    }
+                    if value["downloads"].as_bool().unwrap_or(false) {
+                        self.downloads.clear();
+                    }
+                    self.save_and_refresh();
+                }
+                "reset-settings" => {
+                    self.local.theme_color = None;
+                    self.local.search_url_template = None;
+                    self.local.bookmark_bar_shown = None;
+                    self.local.font_size = None;
+                    self.local.startup_mode = None;
+                    self.local.startup_urls.clear();
+                    self.local.download_dir = None;
+                    self.local.ask_where_download = false;
+                    self.local.homepage = None;
+                    self.local.show_home_button = None;
+                    self.sync_dl_prefs();
                     self.save_and_refresh();
                 }
                 "reopen-closed" => {
@@ -1593,6 +1941,15 @@ mod imp {
         let profile_dir = profile_sync::find_chrome_user_data()
             .map(|ud| profile_sync::find_profile_dir(&ud));
 
+        let dl_prefs = std::sync::Arc::new(std::sync::RwLock::new((
+            local
+                .download_dir
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| PathBuf::from(s)),
+            local.ask_where_download,
+        )));
+
         let mut app = App {
             window,
             ui: None,
@@ -1607,6 +1964,8 @@ mod imp {
             closed_tabs: Vec::new(),
             cursor_logical: None,
             fullscreen_tab: None,
+            dl_prefs,
+            ui_zoom_applied: -1.0,
             width: init_width,
             height: init_height,
             bookmark_bar_visible: true,
@@ -1710,7 +2069,24 @@ mod imp {
                         // then opened on top, as new active tabs).
                         let saved_tabs = std::mem::take(&mut app.local.session_tabs);
                         let saved_active = app.local.session_active;
+                        // Settings > On startup: "newtab" skips session
+                        // restore; "urls" opens the configured pages
+                        // instead. (CLI URLs still open on top as before.)
+                        let startup_mode = app
+                            .local
+                            .startup_mode
+                            .clone()
+                            .unwrap_or_else(|| "restore".to_string());
+                        let startup_urls = if startup_mode == "urls" {
+                            app.local.startup_urls.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let skip_saved = startup_mode == "newtab" || !startup_urls.is_empty();
                         for st in &saved_tabs {
+                            if skip_saved {
+                                break;
+                            }
                             if is_transient_popup_url(&st.url) {
                                 continue;
                             }
@@ -1736,6 +2112,18 @@ mod imp {
                                 app.layout();
                             }
                         }
+                        for url in &startup_urls {
+                            let result = if let Some(kind) = internal_from_chrome_url(url) {
+                                app.create_tab(TabInit::Internal(kind.to_string()))
+                            } else {
+                                app.create_tab(TabInit::Web(url.clone()))
+                            };
+                            if let Err(e) = result {
+                                debug_log(&format!("startup page failed: {e}"));
+                            } else {
+                                created_any = true;
+                            }
+                        }
                         for url in &urls {
                             let result = if let Some(kind) = internal_from_chrome_url(url) {
                                 app.create_tab(TabInit::Internal(kind.to_string()))
@@ -1752,6 +2140,7 @@ mod imp {
                             let _ = app.create_tab(TabInit::Internal("newtab".into()));
                         }
                         app.layout();
+                        app.apply_ui_zoom();
                         app.push_state();
                     }
                 }
@@ -1774,6 +2163,19 @@ mod imp {
                         "resized physical={size:?} scale={scale} logical={}x{}",
                         app.width, app.height
                     ));
+                    app.layout();
+                    app.push_state();
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::ScaleFactorChanged { .. },
+                    ..
+                } => {
+                    // Window moved to a monitor with a different DPI scale:
+                    // re-derive logical size and re-layout all surfaces.
+                    let scale = app.window.scale_factor();
+                    let logical = app.window.inner_size().to_logical::<u32>(scale);
+                    app.width = logical.width.max(1);
+                    app.height = logical.height.max(1);
                     app.layout();
                     app.push_state();
                 }

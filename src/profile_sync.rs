@@ -46,6 +46,17 @@ pub struct ProfileInfo {
     pub profile_dir: String,
     pub profile_source: String,
     pub search_url_template: String,
+    /// "very_small" | "small" | "medium" | "large" | "very_large"
+    pub font_size: String,
+    /// "newtab" | "restore" | "urls"
+    pub startup_mode: String,
+    pub startup_urls: Vec<String>,
+    /// Empty = default Downloads folder.
+    pub download_dir: String,
+    pub ask_where_download: bool,
+    /// Empty = New Tab page.
+    pub homepage: String,
+    pub show_home_button: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +155,20 @@ pub struct LocalState {
     pub theme_color: Option<String>,
     #[serde(default)]
     pub search_url_template: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<String>,
+    #[serde(default)]
+    pub startup_mode: Option<String>,
+    #[serde(default)]
+    pub startup_urls: Vec<String>,
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    #[serde(default)]
+    pub ask_where_download: bool,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub show_home_button: Option<bool>,
     /// Pages visited in the Rust browser itself (Chrome's History file
     /// is read-only for us), merged over the imported Chrome history.
     #[serde(default)]
@@ -993,6 +1018,13 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
         profile_dir: profile_dir.display().to_string(),
         profile_source: "Google Chrome profile (synced read-only)".to_string(),
         search_url_template: search_template,
+        font_size: "medium".to_string(),
+        startup_mode: "restore".to_string(),
+        startup_urls: Vec::new(),
+        download_dir: String::new(),
+        ask_where_download: false,
+        homepage: String::new(),
+        show_home_button: true,
     }
 }
 
@@ -1011,6 +1043,13 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
                 profile_source: "No Google Chrome profile found".to_string(),
                 search_url_template:
                     "https://www.google.com/search?q={searchTerms}".to_string(),
+                font_size: "medium".to_string(),
+                startup_mode: "restore".to_string(),
+                startup_urls: Vec::new(),
+                download_dir: String::new(),
+                ask_where_download: false,
+                homepage: String::new(),
+                show_home_button: true,
             },
             bookmarks: Vec::new(),
             bookmark_count: 0,
@@ -1034,6 +1073,17 @@ pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSna
             profile.search_url_template = s.clone();
         }
     }
+    if let Some(f) = &local.font_size {
+        profile.font_size = f.clone();
+    }
+    if let Some(m) = &local.startup_mode {
+        profile.startup_mode = m.clone();
+    }
+    profile.startup_urls = local.startup_urls.clone();
+    profile.download_dir = local.download_dir.clone().unwrap_or_default();
+    profile.ask_where_download = local.ask_where_download;
+    profile.homepage = local.homepage.clone().unwrap_or_default();
+    profile.show_home_button = local.show_home_button.unwrap_or(true);
 
     let mut bookmarks = read_bookmarks(profile_dir);
     for root in bookmarks.iter_mut() {
@@ -1155,7 +1205,7 @@ fn local_snapshot_fingerprint(local: &LocalState) -> String {
         .map(|v| format!("{}:{}:{}", v.url, v.unix, v.title))
         .unwrap_or_default();
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+        "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}",
         local.starred.iter().map(|s| (&s.url, &s.title)).collect::<Vec<_>>(),
         local.hidden_bookmark_guids,
         local.extension_enabled_overrides,
@@ -1167,6 +1217,13 @@ fn local_snapshot_fingerprint(local: &LocalState) -> String {
         local.search_url_template,
         local.recorded_history.len(),
         last_visit,
+        local.font_size,
+        local.startup_mode,
+        local.startup_urls,
+        local.download_dir,
+        local.ask_where_download,
+        local.homepage,
+        local.show_home_button,
     )
 }
 

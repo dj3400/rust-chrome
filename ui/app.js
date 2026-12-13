@@ -382,6 +382,7 @@ function renderToolbar() {
   if (!tab) return;
   $("#nav-back").disabled = !tab.can_back;
   $("#nav-fwd").disabled = !tab.can_forward;
+  setVisible($("#nav-home"), !S.profile || S.profile.show_home_button !== false);
   const loading = tab.loading;
   setVisible($("#reload-icon"), !loading);
   setVisible($("#stop-icon"), loading);
@@ -1016,10 +1017,20 @@ function renderSettings() {
   const engineOptions = Object.entries(engines)
     .map(([tpl, name]) => `<option value="${esc(tpl)}" ${p.search_url_template === tpl ? "selected" : ""}>${esc(name)}</option>`)
     .join("");
+  const isCustomEngine = !Object.prototype.hasOwnProperty.call(engines, p.search_url_template);
   const swatches = THEME_SWATCHES.map((c) => {
     const selected = (p.theme_color || "").toLowerCase() === c.toLowerCase();
     return `<button class="swatch ${selected ? "selected" : ""}" data-theme-swatch="${c}" style="background:${c}" title="${c}"></button>`;
   }).join("");
+  const fontOptions = [
+    ["very_small", "Very small"],
+    ["small", "Small"],
+    ["medium", "Medium (Recommended)"],
+    ["large", "Large"],
+    ["very_large", "Very large"],
+  ].map(([v, label]) => `<option value="${v}" ${(p.font_size || "medium") === v ? "selected" : ""}>${label}</option>`).join("");
+  const startupMode = p.startup_mode || "restore";
+  const radio = (value, label) => `<label class="set-radio"><input type="radio" name="startup-mode" value="${value}" ${startupMode === value ? "checked" : ""}> ${label}</label>`;
   return `<div class="page-wrap">
     <div class="page-title">Settings</div>
     <div class="page-sub">This browser syncs (read-only) from your Google Chrome profile. Preferences changed here are stored in this browser's local sync state and merged over the synced profile.</div>
@@ -1029,6 +1040,7 @@ function renderSettings() {
         ${p.avatar_url ? `<img src="${esc(p.avatar_url)}" alt="" style="width:44px;height:44px;border-radius:50%;object-fit:cover" onerror="this.remove()">` : ""}
         <div class="s-main"><div class="s-title">${esc(p.name)}</div>
         <div class="s-sub">${esc(p.profile_source)}<br>${esc(p.profile_dir)}</div></div>
+        <button class="btn" id="set-acct-btn">Google Account</button>
         <span class="chip">${S.sync_ok ? "Sync on" : "Sync unavailable"}</span>
       </div>
     </div>
@@ -1040,19 +1052,93 @@ function renderSettings() {
       <div class="setting-row"><div class="s-main"><div class="s-title">Show bookmarks bar</div>
         <div class="s-sub">Synced from Chrome's “Show bookmarks bar” setting.</div></div>
         <span class="switch ${p.bookmark_bar_shown ? "on" : ""}" id="set-bb-toggle"></span></div>
-      <div class="setting-row"><div class="s-main"><div class="s-title">Default search engine</div>
-        <div class="s-sub">Used for omnibox searches that aren't URLs.</div></div>
-        <select id="set-search-engine">${engineOptions}</select></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Font size</div>
+        <div class="s-sub">Size of text in this browser's own UI and pages.</div></div>
+        <select id="set-font-size">${fontOptions}</select></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Show Home button</div>
+        <div class="s-sub">Show the Home button in the toolbar.</div></div>
+        <span class="switch ${p.show_home_button !== false ? "on" : ""}" id="set-home-toggle"></span></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Homepage</div>
+        <div class="s-sub">Opened by the Home button. Leave empty for the New Tab page.</div></div>
+        <input class="set-input" id="set-homepage" type="text" style="width:320px" placeholder="New Tab page" value="${esc(p.homepage || "")}"></div>
     </div>
 
     <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">Default search engine</div>
+        <div class="s-sub">Used for omnibox searches that aren't URLs.</div></div>
+        <select id="set-search-engine">${engineOptions}</select></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Custom search engine</div>
+        <div class="s-sub">URL template containing {searchTerms}, e.g. https://example.com/search?q={searchTerms}</div></div>
+        <input class="set-input" id="set-custom-engine" type="text" style="width:320px" placeholder="https://…?q={searchTerms}" value="${isCustomEngine ? esc(p.search_url_template || "") : ""}">
+        <button class="btn" id="set-custom-engine-save">Save</button></div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">On startup</div>
+        <div class="s-sub">What to open when the browser starts.</div></div></div>
+      <div style="padding:4px 20px 14px">
+        ${radio("newtab", "Open the New Tab page")}
+        ${radio("restore", "Continue where you left off")}
+        ${radio("urls", "Open a specific page or set of pages")}
+        <textarea class="set-textarea" id="set-startup-urls" rows="3" placeholder="https://example.com/" ${startupMode === "urls" ? "" : "disabled"}>${esc((p.startup_urls || []).join("\n"))}</textarea>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">Download location</div>
+        <div class="s-sub">${p.download_dir ? "Custom folder." : "Your Downloads folder."}</div></div>
+        <input class="set-input" id="set-dl-dir" type="text" style="width:300px" placeholder="Downloads folder" value="${esc(p.download_dir || "")}">
+        <button class="btn" id="set-dl-choose">Choose…</button>
+        <button class="btn" id="set-dl-open">Open folder</button></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Ask where to save each file</div>
+        <div class="s-sub">Show a Save-as dialog before every download.</div></div>
+        <span class="switch ${p.ask_where_download ? "on" : ""}" id="set-ask-toggle"></span></div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">Extensions</div>
+        <div class="s-sub">Manage your synced Chrome extensions and their permissions.</div></div>
+        <button class="btn" id="set-ext-manage">Manage extensions</button></div>
+      <div class="setting-row"><div class="s-main"><div class="s-title">Clear browsing data</div>
+        <div class="s-sub">Delete history (and download history) recorded in this browser. Your Chrome profile is never modified.</div></div>
+        <button class="btn" id="set-clear-btn">Clear browsing data</button></div>
+      <div id="set-clear-panel" hidden style="padding:4px 20px 16px">
+        <div class="setting-row" style="padding-left:0;padding-right:0"><div class="s-main"><div class="s-title">Time range</div></div>
+          <select id="set-clear-range">
+            <option value="3600">Last hour</option>
+            <option value="86400">Last 24 hours</option>
+            <option value="604800">Last 7 days</option>
+            <option value="2592000">Last 4 weeks</option>
+            <option value="0" selected>All time</option>
+          </select></div>
+        <label class="set-check"><input type="checkbox" id="set-clear-history" checked> Browsing history</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-downloads"> Download history</label>
+        <div style="margin-top:12px;display:flex;gap:10px;align-items:center">
+          <button class="btn" id="set-clear-go">Clear data</button>
+          <span class="s-sub" id="set-clear-done" hidden>Done — browsing data cleared.</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">Reset all settings</div>
+        <div class="s-sub">Restores theme, search engine, font size, startup, downloads and homepage defaults. Bookmarks and history are kept.</div></div>
+        <button class="btn" id="set-reset-settings">Reset settings</button></div>
       <div class="setting-row"><div class="s-main"><div class="s-title">Reset local sync state</div>
         <div class="s-sub">Clears bookmarks you starred, hidden bookmarks, extension toggles/pins and appearance overrides made in this browser, and re-syncs purely from Chrome.</div></div>
         <button class="btn" id="set-reset-local">Reset</button></div>
     </div>
+
+    <div class="card">
+      <div class="setting-row"><div class="s-main"><div class="s-title">About Rust Chrome</div>
+        <div class="s-sub">Google Chrome, rewritten in Rust — version ${esc(S.appVersion || "—")}. Engine: WebView2 (Chromium).</div></div>
+        <button class="btn" id="set-about-btn">Open on GitHub</button></div>
+    </div>
   </div>`;
 }
+let settingsDlWired = false;
 function wireSettings() {
+  const p = S.profile;
   $$("[data-theme-swatch]").forEach((b) =>
     b.addEventListener("click", () => send({ cmd: "set-theme", color: b.dataset.themeSwatch }))
   );
@@ -1060,12 +1146,86 @@ function wireSettings() {
   if (bb) bb.addEventListener("click", () => send({ cmd: "set-bookmark-bar", shown: !S.profile.bookmark_bar_shown }));
   const sel = $("#set-search-engine");
   if (sel) sel.addEventListener("change", () => send({ cmd: "set-search-template", template: sel.value }));
+  const customSave = $("#set-custom-engine-save");
+  if (customSave) customSave.addEventListener("click", () => {
+    const input = $("#set-custom-engine");
+    const tpl = input.value.trim();
+    if (!tpl.includes("{searchTerms}")) {
+      input.style.borderColor = "var(--danger)";
+      input.focus();
+      return;
+    }
+    input.style.borderColor = "";
+    send({ cmd: "set-search-template", template: tpl });
+  });
+  const fontSel = $("#set-font-size");
+  if (fontSel) fontSel.addEventListener("change", () => send({ cmd: "set-font-size", size: fontSel.value }));
+  const homeToggle = $("#set-home-toggle");
+  if (homeToggle) homeToggle.addEventListener("click", () => send({ cmd: "set-show-home", shown: p.show_home_button === false }));
+  const homepage = $("#set-homepage");
+  if (homepage) homepage.addEventListener("change", () => send({ cmd: "set-homepage", url: homepage.value }));
+  const sendStartup = () => {
+    const mode = (document.querySelector('input[name="startup-mode"]:checked') || {}).value || "restore";
+    const urls = ($("#set-startup-urls")?.value || "").split(/\r?\n/).map((s) => s.trim()).filter((s) => s.includes("://"));
+    send({ cmd: "set-startup", mode, urls });
+    const ta = $("#set-startup-urls");
+    if (ta) ta.disabled = mode !== "urls";
+  };
+  $$('input[name="startup-mode"]').forEach((r) => r.addEventListener("change", sendStartup));
+  const startupUrls = $("#set-startup-urls");
+  if (startupUrls) startupUrls.addEventListener("change", sendStartup);
+  const dlDir = $("#set-dl-dir");
+  if (dlDir) dlDir.addEventListener("change", () => send({ cmd: "set-download-dir", path: dlDir.value }));
+  const dlChoose = $("#set-dl-choose");
+  if (dlChoose) dlChoose.addEventListener("click", () => send({ cmd: "choose-download-dir" }));
+  const dlOpen = $("#set-dl-open");
+  if (dlOpen) dlOpen.addEventListener("click", () => send({ cmd: "open-downloads-dir" }));
+  const askToggle = $("#set-ask-toggle");
+  if (askToggle) askToggle.addEventListener("click", () => send({ cmd: "set-ask-where", ask: !p.ask_where_download }));
+  const acct = $("#set-acct-btn");
+  if (acct) acct.addEventListener("click", () => send({ cmd: "open-tab", url: "https://accounts.google.com/" }));
+  const extManage = $("#set-ext-manage");
+  if (extManage) extManage.addEventListener("click", () => send({ cmd: "open-internal", page: "extensions" }));
+  const clearBtn = $("#set-clear-btn");
+  if (clearBtn) clearBtn.addEventListener("click", () => {
+    const panel = $("#set-clear-panel");
+    if (panel) panel.hidden = !panel.hidden;
+  });
+  const clearGo = $("#set-clear-go");
+  if (clearGo) clearGo.addEventListener("click", () => {
+    send({
+      cmd: "clear-browsing-data",
+      secs: Number($("#set-clear-range")?.value || 0),
+      history: $("#set-clear-history")?.checked ?? true,
+      downloads: $("#set-clear-downloads")?.checked ?? false,
+    });
+    const done = $("#set-clear-done");
+    if (done) done.hidden = false;
+  });
+  const resetSettings = $("#set-reset-settings");
+  if (resetSettings) resetSettings.addEventListener("click", () => {
+    if (!resetSettings.classList.contains("danger-armed")) {
+      resetSettings.classList.add("danger-armed");
+      resetSettings.textContent = "Click again to confirm";
+      setTimeout(() => {
+        resetSettings.classList.remove("danger-armed");
+        resetSettings.textContent = "Reset settings";
+      }, 3000);
+      return;
+    }
+    send({ cmd: "reset-settings" });
+  });
   const reset = $("#set-reset-local");
   if (reset) reset.addEventListener("click", () => send({ cmd: "reset-local-state" }));
-  document.addEventListener("click", (e) => {
-    const row = e.target.closest("[data-dl-open]");
-    if (row) send({ cmd: "open-path", path: JSON.parse(decodeURIComponent(row.dataset.dlOpen)) });
-  });
+  const aboutBtn = $("#set-about-btn");
+  if (aboutBtn) aboutBtn.addEventListener("click", () => send({ cmd: "open-tab", url: "https://github.com/dj3400/rust-chrome" }));
+  if (!settingsDlWired) {
+    settingsDlWired = true;
+    document.addEventListener("click", (e) => {
+      const row = e.target.closest("[data-dl-open]");
+      if (row) send({ cmd: "open-path", path: JSON.parse(decodeURIComponent(row.dataset.dlOpen)) });
+    });
+  }
 }
 
 /* ------------------------------------------------------------- omnibox */

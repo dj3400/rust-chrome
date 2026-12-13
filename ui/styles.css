@@ -565,6 +565,32 @@ select {
   font: inherit; font-size: 13px;
 }
 
+.set-input {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  height: 30px; padding: 0 8px;
+  font: inherit; font-size: 13px;
+  min-width: 0;
+}
+.set-input:focus { outline: 1px solid var(--accent); }
+.set-textarea {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  font: inherit; font-size: 13px;
+  width: 100%;
+  resize: vertical;
+}
+.set-textarea:focus { outline: 1px solid var(--accent); }
+.set-textarea[disabled] { opacity: 0.45; }
+.set-radio { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; font-size: 13.5px; }
+.set-check { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; font-size: 13.5px; }
+.btn.danger-armed { background: var(--danger); color: #fff; border-color: transparent; }
+
 .swatch {
   width: 30px; height: 30px; border-radius: 50%;
   border: 2px solid transparent; cursor: pointer;
