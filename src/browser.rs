@@ -171,6 +171,8 @@ mod imp {
         ExtRestaged(Option<PathBuf>),
         PageScroll(u64, i64),
         ExtRecreateNow,
+        IdleTick,
+        ShowMainWindow,
     }
 
     #[derive(Debug, Clone, Serialize)]
@@ -196,6 +198,8 @@ mod imp {
         fs_token: Option<i64>,
         /// Scroll offset to restore after an extension-toggle reload.
         pending_scroll: Option<i64>,
+        /// Last activation time (unix seconds) for Memory Saver.
+        last_active_unix: u64,
     }
 
     #[derive(Clone)]
@@ -253,6 +257,64 @@ mod imp {
         /// Fallback-context for extension-less retries on a separate data
         /// folder (see profile_sync::webview_fallback_data_dir).
         page_web_context_fallback: std::cell::RefCell<wry::WebContext>,
+    }
+
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    // -- Single instance (background mode): a second launch signals the
+    // first instance to unhide its window instead of opening another.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const std::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn CreateEventW(
+            lp_event_attributes: *const std::ffi::c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn OpenEventW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn SetEvent(h_event: *const std::ffi::c_void) -> i32;
+        fn WaitForSingleObject(h_handle: *const std::ffi::c_void, dw_milliseconds: u32) -> u32;
+        fn GetLastError() -> u32;
+    }
+
+    /// Claim single-instance ownership. Some(event) = primary instance
+    /// (spawn the waiter thread with it); None = another instance was
+    /// signalled to unhide, this process should exit right away.
+    fn claim_single_instance() -> Option<usize> {
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        let mutex_name = wide("RustChromeSingleInstanceMutex-v1");
+        let event_name = wide("RustChromeSingleInstanceEvent-v1");
+        // The mutex handle intentionally lives for the process lifetime
+        // (never closed), which is what makes ownership meaningful.
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+        let already_exists = !mutex.is_null() && unsafe { GetLastError() } == 183;
+        if already_exists {
+            let ev = unsafe { OpenEventW(2, 0, event_name.as_ptr()) };
+            if !ev.is_null() {
+                unsafe { SetEvent(ev) };
+            }
+            return None;
+        }
+        // Auto-reset: each signal is consumed by exactly one wait, so
+        // the waiter thread blocks instead of spinning after a signal.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
+        Some(ev as usize)
     }
 
     fn debug_log(msg: &str) {
@@ -622,6 +684,10 @@ mod imp {
                         "can_forward": t.hist_index.map(|i| i + 1 < t.history.len()).unwrap_or(false),
                         "internal": t.internal,
                         "zoom": t.zoom,
+                        "discarded": t.webview.is_none()
+                            && t.internal.is_none()
+                            && !t.url.is_empty()
+                            && self.ext_recreate_pending.is_none(),
                     })
                 })
                 .collect();
@@ -971,6 +1037,13 @@ mod imp {
                         }
                     }
                 });
+            let builder = if self.local.hw_accel.unwrap_or(true) {
+                builder
+            } else {
+                builder.with_additional_browser_args(
+                    "--disable-gpu --autoplay-policy=no-user-gesture-required",
+                )
+            };
             builder
                 .build(&self.window)
                 .map_err(|e| format!("failed to create UI webview (is WebView2 installed?): {e}"))
@@ -1100,6 +1173,13 @@ mod imp {
                     .with_extensions_path(path.to_path_buf()),
                 None => builder,
             };
+            let builder = if self.local.hw_accel.unwrap_or(true) {
+                builder
+            } else {
+                builder.with_additional_browser_args(
+                    "--disable-gpu --autoplay-policy=no-user-gesture-required",
+                )
+            };
             let webview = builder
                 .build(&self.window)
                 .map_err(|e| format!("failed to create page webview: {e}"))?;
@@ -1168,6 +1248,7 @@ mod imp {
                 fs_core: None,
                 fs_token: None,
                 pending_scroll: None,
+                last_active_unix: unix_now(),
             };
             if let TabInit::Web(u) = &init {
                 if let Some(jobs) = self.ext_recreate_pending.as_mut() {
@@ -1222,10 +1303,53 @@ mod imp {
                 let next = self.tabs.get(pos).or_else(|| self.tabs.last()).unwrap();
                 self.active_id = next.id;
             }
+            let nid = self.active_id;
+            self.revive_tab_if_discarded(nid);
+            self.touch_tab_activity(nid);
             self.layout();
             self.push_state();
             self.persist_session();
             false
+        }
+
+        fn touch_tab_activity(&mut self, id: u64) {
+            let now = unix_now();
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.last_active_unix = now;
+            }
+        }
+
+        /// Memory Saver: rebuild a discarded tab's webview on demand.
+        fn revive_tab_if_discarded(&mut self, id: u64) {
+            let url = {
+                let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+                    return;
+                };
+                if t.webview.is_some() || t.internal.is_some() || t.url.is_empty() {
+                    return;
+                }
+                t.url.clone()
+            };
+            if let Some(jobs) = self.ext_recreate_pending.as_mut() {
+                jobs.push((id, url, 0));
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    t.loading = true;
+                }
+                return;
+            }
+            match self.make_page_webview(id, &url) {
+                Ok((wv, fs)) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.webview = Some(wv);
+                        t.loading = true;
+                        if let Some((core, token)) = fs {
+                            t.fs_core = Some(core);
+                            t.fs_token = Some(token);
+                        }
+                    }
+                }
+                Err(e) => debug_log(&format!("revive tab {id} failed: {e}")),
+            }
         }
 
         fn convert_active_to_internal(&mut self, kind: &str) {
@@ -1464,6 +1588,8 @@ mod imp {
                     if let Some(id) = value["id"].as_u64() {
                         if self.tabs.iter().any(|t| t.id == id) {
                             self.active_id = id;
+                            self.revive_tab_if_discarded(id);
+                            self.touch_tab_activity(id);
                             self.layout();
                             self.push_state();
                             self.persist_session();
@@ -1786,6 +1912,32 @@ mod imp {
                         self.save_and_refresh();
                     }
                 }
+                "set-hw-accel" => {
+                    if let Some(on) = value["enabled"].as_bool() {
+                        if self.local.hw_accel.unwrap_or(true) != on {
+                            self.local.hw_accel = Some(on);
+                            self.save_and_refresh();
+                            self.begin_ext_recreate();
+                        }
+                    }
+                }
+                "set-background-mode" => {
+                    if let Some(on) = value["enabled"].as_bool() {
+                        self.local.background_mode = Some(on);
+                        self.save_and_refresh();
+                    }
+                }
+                "set-memory-saver" => {
+                    if let Some(on) = value["enabled"].as_bool() {
+                        self.local.memory_saver = Some(on);
+                        self.save_and_refresh();
+                    }
+                }
+                "set-memory-saver-minutes" => {
+                    let mins = value["minutes"].as_u64().unwrap_or(30).clamp(1, 1440) as u32;
+                    self.local.memory_saver_minutes = Some(mins);
+                    self.save_and_refresh();
+                }
                 "clear-browsing-data" => {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1807,6 +1959,7 @@ mod imp {
                     self.save_and_refresh();
                 }
                 "reset-settings" => {
+                    let hw_was_off = !self.local.hw_accel.unwrap_or(true);
                     self.local.theme_color = None;
                     self.local.search_url_template = None;
                     self.local.bookmark_bar_shown = None;
@@ -1819,8 +1972,15 @@ mod imp {
                     self.local.ask_where_download = false;
                     self.local.homepage = None;
                     self.local.show_home_button = None;
+                    self.local.hw_accel = None;
+                    self.local.background_mode = None;
+                    self.local.memory_saver = None;
+                    self.local.memory_saver_minutes = None;
                     self.sync_dl_prefs();
                     self.save_and_refresh();
+                    if hw_was_off {
+                        self.begin_ext_recreate();
+                    }
                 }
                 "reopen-closed" => {
                     if let Some(closed) = self.closed_tabs.pop() {
@@ -2110,8 +2270,34 @@ mod imp {
     }
 
     pub fn run(initial_urls: Vec<String>) -> Result<(), String> {
+        let instance_event = match claim_single_instance() {
+            Some(ev) => ev,
+            // Another instance owns the window; it has been signalled
+            // to unhide (background mode). Exit quietly.
+            None => return Ok(()),
+        };
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
+        if instance_event != 0 {
+            let waiter_proxy = proxy.clone();
+            std::thread::spawn(move || loop {
+                let rc = unsafe {
+                    WaitForSingleObject(
+                        instance_event as *const std::ffi::c_void,
+                        u32::MAX,
+                    )
+                };
+                if rc != 0 {
+                    break;
+                }
+                if waiter_proxy
+                    .send_event(UserEvent::ShowMainWindow)
+                    .is_err()
+                {
+                    break;
+                }
+            });
+        }
 
         let window = WindowBuilder::new()
             .with_title("Google Chrome")
@@ -2210,6 +2396,16 @@ mod imp {
                         }
                     }
                     std::thread::sleep(Duration::from_millis(2500));
+                }
+            });
+        }
+
+        {
+            let tick_proxy = proxy.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                if tick_proxy.send_event(UserEvent::IdleTick).is_err() {
+                    break;
                 }
             });
         }
@@ -2353,7 +2549,15 @@ mod imp {
                     ..
                 } => {
                     app.persist_session();
-                    *control_flow = ControlFlow::Exit;
+                    if app.local.background_mode.unwrap_or(false) {
+                        // Keep running in the background (like Chrome's
+                        // background apps mode); relaunching Rust Chrome
+                        // unhides the window via the single-instance
+                        // event. The sync thread keeps profile data fresh.
+                        app.window.set_visible(false);
+                    } else {
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
                 Event::WindowEvent {
                     event: WindowEvent::Resized(size),
@@ -2643,6 +2847,51 @@ mod imp {
                     } else {
                         app.begin_ext_recreate();
                     }
+                    app.push_state();
+                }
+                Event::UserEvent(UserEvent::IdleTick) => {
+                    if app.local.memory_saver.unwrap_or(true)
+                        && app.ext_recreate_pending.is_none()
+                    {
+                        let threshold =
+                            app.local.memory_saver_minutes.unwrap_or(30).max(1) as u64 * 60;
+                        let now = unix_now();
+                        let active = app.active_id;
+                        let fs_tab = app.fullscreen_tab;
+                        let mut changed = false;
+                        for tab in app.tabs.iter_mut() {
+                            if tab.id == active
+                                || tab.webview.is_none()
+                                || tab.internal.is_some()
+                                || tab.loading
+                                || fs_tab == Some(tab.id)
+                                || now.saturating_sub(tab.last_active_unix) <= threshold
+                            {
+                                continue;
+                            }
+                            if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
+                                let _ = unsafe {
+                                    core.remove_ContainsFullScreenElementChanged(token)
+                                };
+                            }
+                            tab.fs_core = None;
+                            tab.fs_token = None;
+                            tab.webview = None;
+                            changed = true;
+                            debug_log(&format!("memory saver: discarded tab {}", tab.id));
+                        }
+                        if changed {
+                            app.push_state();
+                        }
+                    }
+                }
+                Event::UserEvent(UserEvent::ShowMainWindow) => {
+                    if app.window.is_minimized() {
+                        app.window.set_minimized(false);
+                    }
+                    app.window.set_visible(true);
+                    app.window.set_focus();
+                    app.layout();
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::ExtRecreateNow) => {

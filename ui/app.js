@@ -297,7 +297,7 @@ function renderTabs() {
     S.activeTabId +
     "|" +
     S.tabs
-      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.can_back ? 1 : 0, t.can_forward ? 1 : 0, t.internal || "", t.zoom || 1].join(","))
+      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.can_back ? 1 : 0, t.can_forward ? 1 : 0, t.internal || "", t.zoom || 1, t.discarded ? 1 : 0].join(","))
       .join(";");
   if (sig === lastTabsSig) return;
   lastTabsSig = sig;
@@ -305,7 +305,7 @@ function renderTabs() {
   wrap.innerHTML = "";
   for (const tab of S.tabs) {
     const el = document.createElement("div");
-    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "");
+    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === S.activeTabId ? "true" : "false");
     el.dataset.tabId = tab.id;
@@ -810,6 +810,7 @@ function internalSignature(tab) {
         p.bookmark_bar_mode, p.color_mode, p.font_size, p.show_home_button, p.homepage,
         p.search_url_template, p.startup_mode, p.startup_urls, p.download_dir,
         p.ask_where_download, p.profile_source, p.profile_dir, S.sync_ok, S.appVersion,
+        p.hw_accel, p.background_mode, p.memory_saver, p.memory_saver_minutes,
         bmCount, (S.extensions || []).length,
       ]);
     }
@@ -1261,9 +1262,14 @@ function renderSettings() {
       ${row("Your Chrome profile is untouched", "History, cookies, passwords and bookmarks in Google Chrome are never modified by this browser.", "")}
     </div>`;
 
-  /* ---- Performance / AI (engine-managed) ---- */
+  /* ---- Performance ---- */
+  const msOn = p.memory_saver !== false;
+  const msMins = p.memory_saver_minutes || 30;
+  const msOptions = [[5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"]]
+    .map(([v, l]) => `<option value="${v}" ${msMins === v ? "selected" : ""}>${l}</option>`).join("");
   const performanceInner = `<div class="set-card">
-      ${row("Memory Saver", "Managed by the WebView2 engine — tab discarding can't be configured here.", `<button class="set-btn" data-open-url="https://support.google.com/chrome">Learn more</button>`)}
+      ${row("Memory Saver", msOn ? `Inactive tabs are discarded after ${msMins === 60 ? "1 hour" : msMins + " minutes"} to free memory. Their place (and sign-ins) are kept; clicking the tab reloads it.` : "Disabled", `<button type="button" class="switch ${msOn ? "on" : ""}" id="set-ms-toggle" role="switch" aria-checked="${msOn}" aria-label="Memory Saver"></button>`)}
+      ${row("Discard inactive tabs after", "", `<select class="set-select" id="set-ms-minutes">${msOptions}</select>`, `id="set-ms-row" ${msOn ? "" : "hidden"}`)}
       ${row("Energy Saver", "Managed by the WebView2 engine and your Windows power settings.", `<button class="set-btn" data-open-url="https://support.google.com/chrome">Learn more</button>`)}
     </div>`;
   const aiInner = `<div class="set-card">
@@ -1366,9 +1372,12 @@ function renderSettings() {
     </div>`;
 
   /* ---- System ---- */
+  const hwOn = p.hw_accel !== false;
+  const bgOn = Boolean(p.background_mode);
   const systemInner = `<div class="set-card">
+      ${row("Use hardware acceleration when available", hwOn ? "" : "Web pages use software rendering (slower, but works around GPU driver issues).", `<button type="button" class="switch ${hwOn ? "on" : ""}" id="set-hwaccel-toggle" role="switch" aria-checked="${hwOn}" aria-label="Use hardware acceleration when available"></button>`)}
+      ${row("Continue running background apps when Rust Chrome is closed", bgOn ? "Closing the window hides Rust Chrome instead of quitting it. Relaunch Rust Chrome to bring the window back." : "", `<button type="button" class="switch ${bgOn ? "on" : ""}" id="set-bg-toggle" role="switch" aria-checked="${bgOn}" aria-label="Continue running background apps when Rust Chrome is closed"></button>`)}
       ${row("Open your computer's system settings", "", extIco, `data-open-path="ms-settings:"`)}
-      ${row("Hardware acceleration", "Always on, provided by the WebView2 (Chromium) engine.", "")}
     </div>`;
 
   /* ---- Reset settings ---- */
@@ -1478,6 +1487,28 @@ function wireSettings() {
     homeToggle.setAttribute("aria-checked", String(on));
     send({ cmd: "set-show-home", shown: on });
   });
+  const hwToggle = $("#set-hwaccel-toggle");
+  if (hwToggle) hwToggle.addEventListener("click", () => {
+    const on = hwToggle.classList.toggle("on");
+    hwToggle.setAttribute("aria-checked", String(on));
+    send({ cmd: "set-hw-accel", enabled: on });
+  });
+  const bgToggle = $("#set-bg-toggle");
+  if (bgToggle) bgToggle.addEventListener("click", () => {
+    const on = bgToggle.classList.toggle("on");
+    bgToggle.setAttribute("aria-checked", String(on));
+    send({ cmd: "set-background-mode", enabled: on });
+  });
+  const msToggle = $("#set-ms-toggle");
+  if (msToggle) msToggle.addEventListener("click", () => {
+    const on = msToggle.classList.toggle("on");
+    msToggle.setAttribute("aria-checked", String(on));
+    const msRow = $("#set-ms-row");
+    if (msRow) msRow.hidden = !on;
+    send({ cmd: "set-memory-saver", enabled: on });
+  });
+  const msMinsSel = $("#set-ms-minutes");
+  if (msMinsSel) msMinsSel.addEventListener("change", () => send({ cmd: "set-memory-saver-minutes", minutes: Number(msMinsSel.value) }));
   const homeInput = $("#set-homepage");
   const syncHomeInput = () => {
     const custom = (document.querySelector('input[name="home-kind"]:checked') || {}).value === "custom";
@@ -1867,6 +1898,10 @@ function mockState() {
       profile_dir: "C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default",
       profile_source: "Google Chrome profile (synced read-only)",
       search_url_template: "https://www.google.com/search?q={searchTerms}",
+      hw_accel: true,
+      background_mode: false,
+      memory_saver: true,
+      memory_saver_minutes: 30,
     },
     bookmarks: [
       {

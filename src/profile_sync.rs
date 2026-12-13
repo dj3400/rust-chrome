@@ -61,6 +61,10 @@ pub struct ProfileInfo {
     /// Empty = New Tab page.
     pub homepage: String,
     pub show_home_button: bool,
+    pub hw_accel: bool,
+    pub background_mode: bool,
+    pub memory_saver: bool,
+    pub memory_saver_minutes: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,6 +191,14 @@ pub struct LocalState {
     pub session_tabs: Vec<SessionTab>,
     #[serde(default)]
     pub session_active: usize,
+    #[serde(default)]
+    pub hw_accel: Option<bool>,
+    #[serde(default)]
+    pub background_mode: Option<bool>,
+    #[serde(default)]
+    pub memory_saver: Option<bool>,
+    #[serde(default)]
+    pub memory_saver_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1035,6 +1047,10 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
         ask_where_download: false,
         homepage: String::new(),
         show_home_button: true,
+        hw_accel: true,
+        background_mode: false,
+        memory_saver: true,
+        memory_saver_minutes: 30,
     }
 }
 
@@ -1064,6 +1080,10 @@ pub fn read_base_snapshot(profile_dir: Option<&Path>) -> SyncSnapshot {
                 ask_where_download: false,
                 homepage: String::new(),
                 show_home_button: true,
+                hw_accel: true,
+                background_mode: false,
+                memory_saver: true,
+                memory_saver_minutes: 30,
             },
             bookmarks: Vec::new(),
             bookmark_count: 0,
@@ -1137,6 +1157,18 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
     profile.ask_where_download = local.ask_where_download;
     profile.homepage = local.homepage.clone().unwrap_or_default();
     profile.show_home_button = local.show_home_button.unwrap_or(true);
+    if let Some(v) = local.hw_accel {
+        profile.hw_accel = v;
+    }
+    if let Some(v) = local.background_mode {
+        profile.background_mode = v;
+    }
+    if let Some(v) = local.memory_saver {
+        profile.memory_saver = v;
+    }
+    if let Some(v) = local.memory_saver_minutes {
+        profile.memory_saver_minutes = v.clamp(1, 1440);
+    }
 
     let mut bookmarks = base.bookmarks.clone();
     for root in bookmarks.iter_mut() {

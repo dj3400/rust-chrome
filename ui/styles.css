@@ -91,6 +91,8 @@ svg { pointer-events: none; }
 
 .tab:not(.active):hover { background: var(--tab-inactive-hover); color: var(--text); }
 
+.tab.discarded{opacity:.55}
+.tab.discarded .tab-favicon{filter:grayscale(1)}
 .tab.active {
   background: var(--tab-active);
   color: var(--text);
