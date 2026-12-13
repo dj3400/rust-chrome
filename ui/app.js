@@ -309,7 +309,9 @@ function renderTabs() {
     }
     el.innerHTML = `${fav}<span class="tab-title">${esc(tab.title || "New Tab")}</span>
       <button class="tab-close" title="Close tab" aria-label="Close tab">${icon("close", 14)}</button>`;
+    let justDragged = false;
     el.addEventListener("click", (e) => {
+      if (justDragged) return; // drop from a drag is not an activation click
       if (e.target.closest(".tab-close")) return;
       send({ cmd: "activate-tab", id: tab.id });
     });
@@ -333,6 +335,8 @@ function renderTabs() {
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
         if (!dragging) return;
+        justDragged = true;
+        setTimeout(() => { justDragged = false; }, 80);
         el.classList.remove("tab-dragging");
         el.style.transform = "";
         el.style.zIndex = "";
@@ -1243,13 +1247,22 @@ $("#find-close").addEventListener("click", hideFindBar);
 /* ------------------------------------------------------------- window drag / resize */
 $("#tabstrip").addEventListener("mousedown", (e) => {
   const isSpacer = e.target.id === "tabstrip-spacer" || e.target.id === "tabstrip";
-  if (isSpacer && e.button === 0) {
-    if (e.detail === 2) send({ cmd: "toggle-maximize" });
-    else send({ cmd: "drag" });
+  if (isSpacer && e.button === 0 && e.detail === 1) {
+    e.preventDefault();
+    e.stopPropagation();
+    send({ cmd: "drag" });
+  }
+});
+$("#tabstrip").addEventListener("dblclick", (e) => {
+  if (e.target.id === "tabstrip-spacer" || e.target.id === "tabstrip") {
+    e.preventDefault();
+    send({ cmd: "toggle-maximize" });
   }
 });
 $("#bookmark-bar").addEventListener("mousedown", (e) => {
   if ((e.target.id === "bb-spacer" || e.target.id === "bookmark-bar") && e.button === 0) {
+    e.preventDefault();
+    e.stopPropagation();
     send({ cmd: "drag" });
   }
 });
@@ -1263,10 +1276,12 @@ document.addEventListener("mousemove", (e) => {
 });
 document.addEventListener("mousedown", (e) => {
   if (e.button !== 0) return;
-  if (e.target.closest("button, input, .tab, #menu-popup, #omnibox, select, .switch")) return;
+  if (e.target.closest("button, input, .tab, #menu-popup, #omnibox, select, .switch, a")) return;
   const x = e.clientX, y = e.clientY;
   const nearEdge = x < 6 || y < 6 || x > window.innerWidth - 6;
   if (nearEdge) {
+    e.preventDefault();
+    e.stopPropagation();
     send({ cmd: "hit-test", kind: "down", x, y });
   }
 }, true);

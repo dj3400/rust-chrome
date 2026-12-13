@@ -37,12 +37,14 @@ mod imp {
     use tao::event::{Event, MouseScrollDelta, StartCause, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
     use tao::window::{
-        CursorIcon, ResizeDirection, Window, WindowBuilder,
+        CursorIcon, Fullscreen, ResizeDirection, Window, WindowBuilder,
     };
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
     use wry::http::{header::CONTENT_TYPE, Request, Response};
     use wry::{
         NewWindowFeatures, NewWindowResponse, PageLoadEvent, Rect, WebView,
-        WebViewBuilder, WebViewBuilderExtWindows,
+        WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
     };
 
     const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -52,6 +54,16 @@ mod imp {
     /// Injected into every web page: forward browser shortcuts that fire
     /// while a page (not the UI surface) has focus.
     const PAGE_KEY_SCRIPT: &str = r#"
+      // wry builds an http::Request from the page URL for every IPC
+      // message and unwraps the result; page URLs that http::Uri
+      // rejects (file:// in particular) panic and abort the process.
+      // Only forward page IPC from http(s) pages.
+      if (window.ipc && window.ipc.postMessage) {
+        const __post = window.ipc.postMessage.bind(window.ipc);
+        window.ipc.postMessage = (m) => {
+          if (location.protocol === 'http:' || location.protocol === 'https:') __post(m);
+        };
+      }
       document.addEventListener('keydown', (e) => {
         if (e.key === 'F5') {
           e.preventDefault();
@@ -95,6 +107,7 @@ mod imp {
         const href = linkHref(e.target);
         if (href) {
           e.preventDefault();
+          e.stopPropagation();
           window.ipc.postMessage(JSON.stringify({ cmd: 'open-tab-bg', url: href }));
         }
       }, true);
@@ -104,12 +117,21 @@ mod imp {
       document.addEventListener('mousemove', (e) => {
         window.__rustChromeMouse = { x: e.clientX, y: e.clientY };
       }, true);
+      // Fullscreen state changes (YouTube etc.): tell the host so it can
+      // go true borderless fullscreen with the Chrome UI hidden. (The
+      // WebView2 ContainsFullScreenElementChanged host event does not
+      // fire reliably for child webviews, so the page event is the
+      // trigger; the protocol guard above keeps it crash-safe.)
+      document.addEventListener('fullscreenchange', () => {
+        window.ipc.postMessage(JSON.stringify({ cmd: 'fullscreen', active: !!document.fullscreenElement }));
+      });
     "#;
 
     #[derive(Debug)]
     enum UserEvent {
         Ipc(String),
-        PageShortcut(String),
+        PageShortcut(u64, String),
+        FullscreenChanged(u64, bool),
         UiLoaded,
         TabTitle(u64, String),
         TabNavigated(u64, String),
@@ -150,6 +172,8 @@ mod imp {
         hist_index: Option<usize>,
         pending_hist: Option<usize>,
         zoom: f64,
+        fs_core: Option<ICoreWebView2>,
+        fs_token: Option<i64>,
     }
 
     #[derive(Clone)]
@@ -170,6 +194,10 @@ mod imp {
         extensions_path: Option<PathBuf>,
         downloads: Vec<DownloadEntry>,
         closed_tabs: Vec<ClosedTab>,
+        /// Last known cursor position in logical coords (for gating
+        /// wheel forwarding to the page area only).
+        cursor_logical: Option<(f64, f64)>,
+        fullscreen_tab: Option<u64>,
         width: u32,
         height: u32,
         bookmark_bar_visible: bool,
@@ -325,26 +353,54 @@ mod imp {
         fn layout(&mut self) {
             self.recompute_bookmark_bar();
             let (w, h) = (self.width.max(1), self.height.max(1));
+            // Fullscreen belongs to a single tab; activating or creating
+            // any other tab (or closing/leaving it) exits fullscreen.
+            if self.fullscreen_tab.is_some() && self.fullscreen_tab != Some(self.active_id) {
+                self.fullscreen_tab = None;
+                self.window.set_fullscreen(None);
+            }
+            let fs_active = self.fullscreen_tab == Some(self.active_id);
             let active_internal = self
                 .active_tab()
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             if let Some(ui) = &self.ui {
-                let bounds = if active_internal {
-                    Self::rect(0, 0, w, h)
+                if fs_active {
+                    // True fullscreen: hide the Chrome UI strip entirely
+                    // and shrink it to nothing so the hidden surface can
+                    // never intercept clicks meant for the page.
+                    let _ = ui.set_visible(false);
+                    let _ = ui.set_bounds(Self::rect(0, 0, 1, 1));
                 } else {
-                    Self::rect(0, 0, w, self.chrome_height().min(h))
-                };
-                let _ = ui.set_bounds(bounds);
+                    let _ = ui.set_visible(true);
+                    let bounds = if active_internal {
+                        Self::rect(0, 0, w, h)
+                    } else {
+                        Self::rect(0, 0, w, self.chrome_height().min(h))
+                    };
+                    let _ = ui.set_bounds(bounds);
+                }
             }
             let page_y = self.chrome_height().min(h);
             let page_h = h.saturating_sub(page_y);
             for tab in self.tabs.iter() {
                 if let Some(wv) = &tab.webview {
                     let visible = tab.id == self.active_id && tab.internal.is_none();
-                    let _ = wv.set_visible(visible);
                     if visible {
-                        let _ = wv.set_bounds(Self::rect(0, page_y, w, page_h));
+                        let _ = wv.set_visible(true);
+                        if fs_active {
+                            let _ = wv.set_bounds(Self::rect(0, 0, w, h));
+                        } else {
+                            let _ = wv.set_bounds(Self::rect(0, page_y, w, page_h));
+                        }
+                    } else {
+                        // Hidden tabs must never intercept input meant for
+                        // the visible surface: hide AND collapse bounds
+                        // (a hidden HWND at full bounds can still win
+                        // hit-testing during visibility transitions,
+                        // causing phantom clicks in background tabs).
+                        let _ = wv.set_visible(false);
+                        let _ = wv.set_bounds(Self::rect(0, 0, 1, 1));
                     }
                 }
             }
@@ -547,7 +603,7 @@ mod imp {
             &self,
             tab_id: u64,
             url: &str,
-        ) -> Result<WebView, String> {
+        ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
             // Try with the synced Chrome extensions staged for WebView2;
             // if the runtime rejects them (error or panic inside wry's
             // extension loader), fall back to a plain webview rather than
@@ -582,7 +638,7 @@ mod imp {
             url: &str,
             extensions_path: Option<&Path>,
             fallback_context: bool,
-        ) -> Result<WebView, String> {
+        ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
             let page_y = self.chrome_height();
             let page_h = self.height.saturating_sub(page_y);
             let navigated_proxy = self.proxy.clone();
@@ -647,7 +703,7 @@ mod imp {
                     });
                 })
                 .with_ipc_handler(move |req: Request<String>| {
-                    let _ = ipc_proxy.send_event(UserEvent::PageShortcut(req.body().clone()));
+                    let _ = ipc_proxy.send_event(UserEvent::PageShortcut(tab_id, req.body().clone()));
                 })
                 .with_hotkeys_zoom(false);
             let builder = match extensions_path {
@@ -656,9 +712,45 @@ mod imp {
                     .with_extensions_path(path.to_path_buf()),
                 None => builder,
             };
-            builder
+            let webview = builder
                 .build(&self.window)
-                .map_err(|e| format!("failed to create page webview: {e}"))
+                .map_err(|e| format!("failed to create page webview: {e}"))?;
+            // WebView2 fullscreen needs host cooperation: without a
+            // ContainsFullScreenElementChanged handler, pages (e.g.
+            // YouTube) cannot enter real fullscreen. Register one that
+            // reports state changes so we can go borderless-fullscreen
+            // with the Chrome UI hidden; Esc/button exits automatically.
+            let core = webview.webview();
+            let handler_core = core.clone();
+            let fs_proxy = self.proxy.clone();
+            let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                move |_sender, _args| {
+                    let mut contains = Default::default();
+                    let q = unsafe { handler_core.ContainsFullScreenElement(&mut contains) };
+                    debug_log(&format!(
+                        "fs event tab={tab_id} query_ok={} contains={}",
+                        q.is_ok(),
+                        contains.as_bool()
+                    ));
+                    let _ = fs_proxy.send_event(UserEvent::FullscreenChanged(
+                        tab_id,
+                        contains.as_bool(),
+                    ));
+                    Ok(())
+                },
+            ));
+            let mut fs_token: i64 = 0;
+            let fs_registration = unsafe {
+                core.add_ContainsFullScreenElementChanged(&handler, &mut fs_token)
+            }
+            .is_ok()
+            .then(|| fs_token);
+            debug_log(&format!(
+                "fs handler tab={tab_id} registered={} token={fs_token}",
+                fs_registration.is_some()
+            ));
+            let fs = fs_registration.map(|token| (core, token));
+            Ok((webview, fs))
         }
 
         /// Create a tab and make it active. Returns Err on webview failure.
@@ -685,9 +777,16 @@ mod imp {
                 hist_index: None,
                 pending_hist: None,
                 zoom: 1.0,
+                fs_core: None,
+                fs_token: None,
             };
             if let TabInit::Web(u) = &init {
-                tab.webview = Some(self.make_page_webview(id, u)?);
+                let (wv, fs) = self.make_page_webview(id, u)?;
+                tab.webview = Some(wv);
+                if let Some((core, token)) = fs {
+                    tab.fs_core = Some(core);
+                    tab.fs_token = Some(token);
+                }
             }
             self.tabs.push(tab);
             self.active_id = id;
@@ -703,6 +802,13 @@ mod imp {
                 return false;
             };
             let tab = self.tabs.remove(pos);
+            if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
+                let _ = unsafe { core.remove_ContainsFullScreenElementChanged(token) };
+            }
+            if self.fullscreen_tab == Some(id) {
+                self.fullscreen_tab = None;
+                self.window.set_fullscreen(None);
+            }
             self.closed_tabs.push(ClosedTab {
                 url: tab.url.clone(),
                 internal: tab.internal.clone(),
@@ -731,6 +837,10 @@ mod imp {
                 tab.title = internal_label(kind).to_string();
                 tab.url = String::new();
                 tab.loading = false;
+            }
+            if self.fullscreen_tab == Some(self.active_id) {
+                self.fullscreen_tab = None;
+                self.window.set_fullscreen(None);
             }
             self.layout();
             self.push_state();
@@ -768,9 +878,13 @@ mod imp {
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             if needs_webview {
-                let wv = self.make_page_webview(active_id, url)?;
+                let (wv, fs) = self.make_page_webview(active_id, url)?;
                 if let Some(tab) = self.tab_mut(active_id) {
                     tab.webview = Some(wv);
+                    if let Some((core, token)) = fs {
+                        tab.fs_core = Some(core);
+                        tab.fs_token = Some(token);
+                    }
                     tab.internal = None;
                     tab.title = host_of(url);
                     tab.url = url.to_string();
@@ -1148,10 +1262,35 @@ mod imp {
             }
         }
 
-        fn handle_page_shortcut(&mut self, body: &str) {
+        /// Enter/leave true fullscreen for a tab (borderless window with
+        /// the Chrome UI hidden). Driven by the WebView2
+        /// ContainsFullScreenElementChanged host event (re-queried live
+        /// in the event arm); idempotent.
+        fn set_tab_fullscreen(&mut self, id: u64, active: bool) {
+            if active {
+                if self.fullscreen_tab == Some(id) {
+                    return;
+                }
+                self.fullscreen_tab = Some(id);
+                self.window
+                    .set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if self.fullscreen_tab == Some(id) {
+                self.fullscreen_tab = None;
+                self.window.set_fullscreen(None);
+            } else {
+                return;
+            }
+            self.layout();
+        }
+
+        fn handle_page_shortcut(&mut self, tab_id: u64, body: &str) {
             let Ok(value) = serde_json::from_str::<Value>(body) else {
                 return;
             };
+            if value["cmd"].as_str() == Some("fullscreen") {
+                self.set_tab_fullscreen(tab_id, value["active"].as_bool().unwrap_or(false));
+                return;
+            }
             // Link clicks from pages (Ctrl+click / middle-click) arrive as
         // {cmd:'open-tab'|'open-tab-bg', url} instead of a shortcut name.
         if let Some(url) = value["url"].as_str() {
@@ -1326,6 +1465,8 @@ mod imp {
             extensions_path: None,
             downloads: Vec::new(),
             closed_tabs: Vec::new(),
+            cursor_logical: None,
+            fullscreen_tab: None,
             width: init_width,
             height: init_height,
             bookmark_bar_visible: true,
@@ -1497,6 +1638,14 @@ mod imp {
                     app.push_state();
                 }
                 Event::WindowEvent {
+                    event: WindowEvent::CursorMoved { position, .. },
+                    ..
+                } => {
+                    let scale = app.window.scale_factor();
+                    let logical = position.to_logical::<f64>(scale);
+                    app.cursor_logical = Some((logical.x, logical.y));
+                }
+                Event::WindowEvent {
                     event: WindowEvent::MouseWheel { delta, .. },
                     ..
                 } => {
@@ -1516,7 +1665,18 @@ mod imp {
                         MouseScrollDelta::LineDelta(x, y) => (-x * 56.0, -y * 56.0),
                         _ => (0.0, 0.0),
                     };
-                    if dy != 0.0 || dx != 0.0 {
+                    // Only forward when the cursor is actually over the
+                    // page area — wheeling over the toolbar/bookmark bar
+                    // must not scroll the page behind them (phantom
+                    // scroll). Unknown position keeps legacy forwarding.
+                    let over_page = match app.cursor_logical {
+                        None => true,
+                        Some((_, y)) => {
+                            app.fullscreen_tab.is_some()
+                                || y >= app.chrome_height() as f64
+                        }
+                    };
+                    if over_page && (dy != 0.0 || dx != 0.0) {
                         if let Some(wv) = app.active_tab().and_then(|t| t.webview.as_ref()) {
                             let script = format!(
                                 "(() => {{ const dy={dy:.2}, dx={dx:.2}; \
@@ -1545,12 +1705,30 @@ mod imp {
                         Err(e) => eprintln!("IPC error: {e}"),
                     }
                 }
-                Event::UserEvent(UserEvent::PageShortcut(body)) => {
+                Event::UserEvent(UserEvent::PageShortcut(id, body)) => {
                     let was_last = app.tabs.len() == 1;
-                    app.handle_page_shortcut(&body);
+                    app.handle_page_shortcut(id, &body);
                     if was_last && app.tabs.is_empty() {
                         *control_flow = ControlFlow::Exit;
                     }
+                }
+                Event::UserEvent(UserEvent::FullscreenChanged(id, reported)) => {
+                    // The report is a snapshot from event time; re-query
+                    // the live state so a stale event can't undo a newer
+                    // enter/exit (events can queue behind each other).
+                    let live = app
+                        .tab_mut(id)
+                        .and_then(|t| t.fs_core.clone())
+                        .map(|core| {
+                            let mut contains = Default::default();
+                            let _ = unsafe { core.ContainsFullScreenElement(&mut contains) };
+                            contains.as_bool()
+                        })
+                        .unwrap_or(reported);
+                    debug_log(&format!(
+                        "fs changed id={id} reported={reported} live={live}"
+                    ));
+                    app.set_tab_fullscreen(id, live);
                 }
                 Event::UserEvent(UserEvent::TabTitle(id, title)) => {
                     let tab_url = app.tab_mut(id).map(|tab| {
