@@ -108,11 +108,64 @@ mod imp {
       };
       document.addEventListener('contextmenu', (e) => {
         // Replace WebView2's default menu (unreliable here: it could
-        // swallow the right-click / activate its first item) with the
-        // UI's own Chrome-style context menu.
+        // swallow the right-click / activate its first item) with our
+        // own Chrome-style menu rendered in this page (the page surface
+        // is always topmost in its own compositor, unlike the UI layer
+        // which renders under page webviews in DComp order).
         e.preventDefault();
         window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu', x: e.clientX, y: e.clientY, href: linkHref(e.target) || '' }));
       }, true);
+      window.__rustChromePageMenu = (x, y, items) => {
+        const MENU_ID = 'rc-ctx-menu';
+        const prev = document.getElementById(MENU_ID);
+        if (prev) prev.remove();
+        const menu = document.createElement('div');
+        menu.id = MENU_ID;
+        menu.style.cssText = 'position:fixed;z-index:2147483647;background:#2b2b2e;color:#e8eaed;border:1px solid rgba(255,255,255,0.14);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,0.5);padding:6px 0;font:13px/1.4 system-ui,Segoe UI,sans-serif;min-width:230px;user-select:none;';
+        const close = () => {
+          menu.remove();
+          document.removeEventListener('mousedown', onDown, true);
+          document.removeEventListener('keydown', onKey, true);
+        };
+        const onDown = (e) => { if (!menu.contains(e.target)) close(); };
+        const onKey = (e) => { if (e.key === 'Escape') close(); };
+        for (const it of items) {
+          if (it.sep) {
+            const s = document.createElement('div');
+            s.style.cssText = 'height:1px;background:rgba(255,255,255,0.12);margin:6px 0;';
+            menu.appendChild(s);
+            continue;
+          }
+          const row = document.createElement('div');
+          row.textContent = it.label;
+          if (it.disabled) {
+            row.style.cssText = 'padding:6px 18px;color:#7d838a;';
+          } else {
+            row.style.cssText = 'padding:6px 18px;cursor:pointer;display:flex;justify-content:space-between;gap:20px;';
+            row.addEventListener('mouseenter', () => { row.style.background = '#3c4043'; });
+            row.addEventListener('mouseleave', () => { row.style.background = ''; });
+            row.addEventListener('click', (e) => {
+              if (e.button !== 0) return; // right-click must never activate a menu item
+              e.stopPropagation();
+              close();
+              window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu-item', action: it.action, arg: it.arg === undefined ? null : it.arg }));
+            });
+          }
+          if (it.shortcut && !it.disabled) {
+            const sp = document.createElement('span');
+            sp.textContent = it.shortcut;
+            sp.style.color = '#9aa0a6';
+            row.appendChild(sp);
+          }
+          menu.appendChild(row);
+        }
+        document.documentElement.appendChild(menu);
+        const mw = menu.offsetWidth, mh = menu.offsetHeight;
+        menu.style.left = Math.max(4, Math.min(x, window.innerWidth - mw - 4)) + 'px';
+        menu.style.top = Math.max(4, Math.min(y, window.innerHeight - mh - 4)) + 'px';
+        document.addEventListener('mousedown', onDown, true);
+        document.addEventListener('keydown', onKey, true);
+      };
       document.addEventListener('mousedown', (e) => {
         if (e.button >= 1) window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'mousedown button=' + e.button + ' href=' + (linkHref(e.target) || '') }));
       }, true);
@@ -360,6 +413,20 @@ mod imp {
     #[link(name = "user32")]
     extern "system" {
         fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn GetWindow(hwnd: *mut std::ffi::c_void, u_cmd: u32) -> *mut std::ffi::c_void;
+        fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
+        fn GetClassNameW(hwnd: *mut std::ffi::c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetClientRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
+        fn ClientToScreen(hwnd: *mut std::ffi::c_void, lp_point: *mut std::ffi::c_void) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut std::ffi::c_void,
+            hwnd_insert_after: *mut std::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(
             u_format: u32,
@@ -421,6 +488,99 @@ mod imp {
         // the waiter thread blocks instead of spinning after a signal.
         let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
         Some(ev as usize)
+    }
+
+    /// Always-on diagnostics for popup/menu issues (tiny, popup events
+    /// only) so menu problems can be checked after normal launches
+    /// without the CHROME_RUST_LOG env var.
+    fn popup_log(msg: &str) {
+        use std::io::Write as _;
+        let path = profile_sync::local_state_path();
+        let Some(dir) = path.parent() else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let log = dir.join("popup-debug.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{ts}] {msg}");
+        }
+    }
+
+    #[repr(C)]
+    struct RectI {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct PointI {
+        x: i32,
+        y: i32,
+    }
+
+    /// Raise the UI webview HWND above the page webviews. Page
+    /// webviews are created after the UI layer and sit above it in
+    /// Win32 z-order, so a full-window-expanded UI (context menus!)
+    /// rendered UNDER the page surface and the menu was invisible /
+    /// flickered during repaints even though it was open. The UI
+    /// child is the full-client-width child anchored at the client
+    /// origin (pages start below the chrome strip; hidden pages are
+    /// collapsed 1x1).
+    fn raise_ui_child_to_top(parent: isize) -> bool {
+        const GW_CHILD: u32 = 5;
+        const GW_HWNDNEXT: u32 = 2;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        unsafe {
+            let parent_h = parent as *mut std::ffi::c_void;
+            let mut crect = RectI { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetClientRect(parent_h, &mut crect as *mut _ as *mut std::ffi::c_void) == 0 {
+                return false;
+            }
+            let client_w = crect.right - crect.left;
+            let mut origin = PointI { x: 0, y: 0 };
+            ClientToScreen(parent_h, &mut origin as *mut _ as *mut std::ffi::c_void);
+            let mut seen: Vec<String> = Vec::new();
+            let mut child = GetWindow(parent_h, GW_CHILD);
+            while !child.is_null() {
+                let mut r = RectI { left: 0, top: 0, right: 0, bottom: 0 };
+                if GetWindowRect(child, &mut r as *mut _ as *mut std::ffi::c_void) != 0 {
+                    let cw = r.right - r.left;
+                    let ch = r.bottom - r.top;
+                    let rel_top = r.top - origin.y;
+                    let rel_left = r.left - origin.x;
+                    let mut cls = [0u16; 40];
+                    let n = GetClassNameW(child, cls.as_mut_ptr(), 40);
+                    let class = if n > 0 {
+                        String::from_utf16_lossy(&cls[..n as usize])
+                    } else {
+                        String::new()
+                    };
+                    seen.push(format!("{class}@{rel_left},{rel_top} {cw}x{ch}"));
+                    if rel_left == 0 && rel_top == 0 && cw == client_w && ch > 10 {
+                        // HWND_TOP (null) = top of the z-order.
+                        SetWindowPos(
+                            child,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        return true;
+                    }
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+            popup_log(&format!("raise: UI child NOT found; children=[{}]", seen.join("; ")));
+        }
+        false
     }
 
     fn debug_log(msg: &str) {
@@ -725,6 +885,10 @@ mod imp {
             if expanded {
                 self.ui_expanded = true;
                 debug_log("popup-open: UI expanded full-window");
+                // Raise BEFORE expanding (rect still strip-sized);
+                // wry's set_bounds uses SWP_NOZORDER so it stays on top.
+                let raised = raise_ui_child_to_top(self.window_hwnd());
+                popup_log(&format!("expand: raised_ui={raised}"));
                 if let Some(ui) = &self.ui {
                     let _ = ui.set_visible(true);
                     let _ = ui.set_bounds(Self::rect(
@@ -737,6 +901,7 @@ mod imp {
             } else {
                 self.ui_expanded = false;
                 debug_log("popup-closed: UI restored to strip");
+                popup_log("collapse: UI restored to strip");
                 self.layout();
             }
         }
@@ -777,7 +942,9 @@ mod imp {
                 } else if self.ui_expanded {
                     // A popup/context menu is open: leave the expanded
                     // UI bounds alone (layout() must not collapse the
-                    // menu out from under the user).
+                    // menu out from under the user), and keep the UI
+                    // layer above any page surfaces.
+                    raise_ui_child_to_top(self.window_hwnd());
                     debug_log("layout: UI bounds kept (popup expanded)");
                 } else {
                     let _ = ui.set_visible(true);
@@ -1479,6 +1646,62 @@ mod imp {
             self.push_state();
         }
 
+        /// Build page-rendered context-menu items for a bookmark-bar
+        /// node (looked up by guid in the synced snapshot tree).
+        fn bookmark_context_items(&self, guid: &str, url: &str, local: bool) -> Vec<Value> {
+            fn find<'a>(
+                nodes: &'a [profile_sync::BookmarkNode],
+                guid: &str,
+            ) -> Option<&'a profile_sync::BookmarkNode> {
+                for n in nodes {
+                    if n.guid.as_deref() == Some(guid) && !guid.is_empty() {
+                        return Some(n);
+                    }
+                    if let Some(found) = find(&n.children, guid) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            fn collect_urls(nodes: &[profile_sync::BookmarkNode], out: &mut Vec<String>) {
+                for n in nodes {
+                    if let Some(u) = &n.url {
+                        out.push(u.clone());
+                    }
+                    collect_urls(&n.children, out);
+                }
+            }
+            let mut found: Option<&profile_sync::BookmarkNode> = None;
+            for root in &self.snapshot.bookmarks {
+                if let Some(f) = find(&root.children, guid) {
+                    found = Some(f);
+                    break;
+                }
+            }
+            let node_url = found
+                .and_then(|n| n.url.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| url.to_string());
+            let is_folder = found.map(|n| n.kind == "folder").unwrap_or(false);
+            let mut items: Vec<Value> = Vec::new();
+            if is_folder {
+                let mut urls = Vec::new();
+                if let Some(f) = found {
+                    collect_urls(&f.children, &mut urls);
+                }
+                items.push(json!({"label":"Open all bookmarks","action":"bm-open-all","arg":urls}));
+                items.push(json!({"sep":true}));
+            } else if !node_url.is_empty() {
+                items.push(json!({"label":"Open in new tab","action":"open-tab-bg","arg":node_url}));
+                items.push(json!({"label":"Open in new window","action":"open-tab","arg":node_url}));
+                items.push(json!({"sep":true}));
+                items.push(json!({"label":"Copy link address","action":"copy-text","arg":node_url}));
+                items.push(json!({"sep":true}));
+            }
+            items.push(json!({"label":"Delete bookmark","action":"bm-delete","arg":{"guid":guid,"url":node_url,"local":local}}));
+            items
+        }
+
         fn duplicate_tab(&mut self, id: u64) {
             let init = self.tabs.iter().find(|t| t.id == id).map(|tab| {
                 if let Some(kind) = &tab.internal {
@@ -1891,6 +2114,9 @@ mod imp {
                 "mouse-debug" => {
                     if let Some(m) = value["msg"].as_str() {
                         debug_log(&format!("ui-mouse {m}"));
+                        if m.starts_with("closePopup") {
+                            popup_log(&format!("ui-mouse {m}"));
+                        }
                     }
                 }
                 "stop" => {
@@ -1967,6 +2193,51 @@ mod imp {
                     if !url.is_empty() {
                         self.toggle_bookmark(&url, &title);
                     }
+                }
+                "context-menu-request" => {
+                    // Tab/bookmark menus while a web page is active are
+                    // rendered inside the page surface (see the page
+                    // context-menu arm for why). Page coords = UI coords
+                    // minus the chrome strip height.
+                    let kind = value["kind"].as_str().unwrap_or("").to_string();
+                    let x = value["x"].as_f64().unwrap_or(0.0);
+                    let y = (value["y"].as_f64().unwrap_or(0.0)
+                        - self.chrome_height() as f64)
+                    .max(0.0);
+                    let items: Vec<Value> = match kind.as_str() {
+                        "tab" => {
+                            let id = value["id"].as_u64().unwrap_or(0);
+                            let many = self.tabs.len() > 1;
+                            vec![
+                                json!({"label":"New tab","action":"new-tab-page","shortcut":"Ctrl+T"}),
+                                json!({"sep":true}),
+                                json!({"label":"Duplicate tab","action":"duplicate-tab","arg":id}),
+                                json!({"label":"Reload tab","action":"reload-tab","arg":id}),
+                                json!({"sep":true}),
+                                json!({"label":"Close tab","action":"close-tab","arg":id,"shortcut":"Ctrl+W"}),
+                                json!({"label":"Close other tabs","action":"close-other-tabs","arg":id,"disabled":!many}),
+                            ]
+                        }
+                        "bookmark" => {
+                            let guid = value["guid"].as_str().unwrap_or("");
+                            let url = value["url"].as_str().unwrap_or("");
+                            let local = value["local"].as_bool().unwrap_or(false);
+                            self.bookmark_context_items(guid, url, local)
+                        }
+                        _ => Vec::new(),
+                    };
+                    if !items.is_empty() {
+                        if let Some(wv) =
+                            self.active_tab().and_then(|t| t.webview.as_ref())
+                        {
+                            let items_json = Value::Array(items).to_string();
+                            let script = format!(
+                                "window.__rustChromePageMenu && window.__rustChromePageMenu({x:.1},{y:.1},{items_json})"
+                            );
+                            let _ = wv.evaluate_script(&script);
+                        }
+                    }
+                    popup_log(&format!("context-menu-request kind={kind}"));
                 }
                 "copy-text" => {
                     if let Some(t) = value["text"].as_str() {
@@ -2414,27 +2685,131 @@ mod imp {
                 return;
             }
             if value["cmd"].as_str() == Some("context-menu") {
-                debug_log(&format!(
-                    "context-menu tab={tab_id} x={} y={} href={}",
-                    value["x"].as_f64().unwrap_or(0.0),
-                    value["y"].as_f64().unwrap_or(0.0),
-                    value["href"].as_str().unwrap_or("")
-                ));
-                // Page coords -> UI coords (page viewport starts below
-                // the chrome strip).
+                // Render the menu IN the page surface (always topmost
+                // there) — the UI layer renders under page webviews in
+                // DComp order, which made UI-layer menus invisible.
                 let x = value["x"].as_f64().unwrap_or(0.0);
-                let y = value["y"].as_f64().unwrap_or(0.0) + self.chrome_height() as f64;
+                let y = value["y"].as_f64().unwrap_or(0.0);
                 let href = value["href"].as_str().unwrap_or("").to_string();
-                // Expand the UI layer full-window FIRST so the menu
-                // (rendered in the UI webview) is not clipped to the
-                // chrome strip — it gets restored on popup-closed.
-                self.set_ui_expanded(true);
-                if let Some(ui) = &self.ui {
+                let (can_back, can_forward, page_url) =
+                    match self.tabs.iter().find(|t| t.id == tab_id) {
+                        Some(t) => (
+                            t.hist_index.map(|i| i > 0).unwrap_or(false),
+                            t.hist_index
+                                .map(|i| i + 1 < t.history.len())
+                                .unwrap_or(false),
+                            t.url.clone(),
+                        ),
+                        None => (false, false, String::new()),
+                    };
+                let mut items: Vec<Value> = Vec::new();
+                if !href.is_empty() {
+                    items.push(json!({"label":"Open link in new tab","action":"open-tab-bg","arg":href}));
+                    items.push(json!({"label":"Open link in new window","action":"open-tab","arg":href}));
+                    items.push(json!({"sep":true}));
+                    items.push(json!({"label":"Copy link address","action":"copy-text","arg":href}));
+                    items.push(json!({"sep":true}));
+                }
+                items.push(json!({"label":"Back","action":"back","disabled":!can_back,"shortcut":"Alt+Left"}));
+                items.push(json!({"label":"Forward","action":"forward","disabled":!can_forward,"shortcut":"Alt+Right"}));
+                items.push(json!({"label":"Reload","action":"reload","shortcut":"Ctrl+R"}));
+                if href.is_empty() && !page_url.is_empty() {
+                    items.push(json!({"sep":true}));
+                    items.push(json!({"label":"Copy page URL","action":"copy-text","arg":page_url}));
+                }
+                let items_json = Value::Array(items).to_string();
+                if let Some(wv) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.webview.as_ref())
+                {
                     let script = format!(
-                        "window.__rustChromeContextMenu && window.__rustChromeContextMenu({x:.1},{y:.1},{})",
-                        serde_json::to_string(&href).unwrap_or_else(|_| "\"\"".to_string())
+                        "window.__rustChromePageMenu && window.__rustChromePageMenu({x:.1},{y:.1},{items_json})"
                     );
-                    let _ = ui.evaluate_script(&script);
+                    let _ = wv.evaluate_script(&script);
+                }
+                popup_log(&format!("page context menu tab={tab_id} href={href}"));
+                return;
+            }
+            if value["cmd"].as_str() == Some("context-menu-item") {
+                let action = value["action"].as_str().unwrap_or("").to_string();
+                let arg = value["arg"].clone();
+                match action.as_str() {
+                    "open-tab-bg" => {
+                        if let Some(u) = arg.as_str() {
+                            self.open_tab_background(u.to_string());
+                        }
+                    }
+                    "open-tab" => {
+                        if let Some(u) = arg.as_str() {
+                            let _ = self.create_tab(TabInit::Web(u.to_string()));
+                        }
+                    }
+                    "copy-text" => {
+                        if let Some(t) = arg.as_str() {
+                            set_clipboard_text(t);
+                        }
+                    }
+                    "back" => self.history_go(-1),
+                    "forward" => self.history_go(1),
+                    "reload" => self.reload_active(),
+                    "new-tab-page" => {
+                        let _ = self.create_tab(TabInit::Internal("newtab".into()));
+                    }
+                    "close-tab" => {
+                        if let Some(id) = arg.as_u64() {
+                            if self.close_tab(id) {
+                                self.persist_session();
+                                self.push_state();
+                            }
+                        }
+                    }
+                    "close-other-tabs" => {
+                        if let Some(id) = arg.as_u64() {
+                            self.close_other_tabs(id);
+                        }
+                    }
+                    "duplicate-tab" => {
+                        if let Some(id) = arg.as_u64() {
+                            self.duplicate_tab(id);
+                        }
+                    }
+                    "reload-tab" => {
+                        if let Some(id) = arg.as_u64() {
+                            if let Some(wv) = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .and_then(|t| t.webview.as_ref())
+                            {
+                                let _ = wv.reload();
+                            }
+                        }
+                    }
+                    "bm-open-all" => {
+                        if let Some(urls) = arg.as_array() {
+                            for u in urls {
+                                if let Some(u) = u.as_str() {
+                                    self.open_tab_background(u.to_string());
+                                }
+                            }
+                        }
+                    }
+                    "bm-delete" => {
+                        let guid = arg["guid"].as_str().map(|s| s.to_string());
+                        let url = arg["url"].as_str().unwrap_or("").to_string();
+                        let local = arg["local"].as_bool().unwrap_or(false);
+                        if local {
+                            self.local.starred.retain(|s| s.url != url);
+                        } else if let Some(g) = guid {
+                            if !self.local.hidden_bookmark_guids.contains(&g) {
+                                self.local.hidden_bookmark_guids.push(g);
+                            }
+                        }
+                        self.save_and_refresh();
+                    }
+                    _ => {}
                 }
                 return;
             }

@@ -746,6 +746,7 @@ function showDownloadsMenu(anchor) {
 
 /* popup action dispatch (event delegation, survives re-renders) */
 document.addEventListener("click", (e) => {
+  if (e.button !== 0) return; // right-click release must never activate a menu item
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const action = el.dataset.action;
@@ -1862,14 +1863,20 @@ document.addEventListener("mousedown", (e) => {
 document.addEventListener("contextmenu", (e) => {
   const tabEl = e.target.closest(".tab");
   const bmEl = e.target.closest(".bb-item");
+  const active = activeTab();
+  const onWebPage = active && !active.internal;
   if (tabEl) {
     e.preventDefault();
-    showTabContextMenu(Number(tabEl.dataset.tabId), e.clientX, e.clientY);
+    const id = Number(tabEl.dataset.tabId);
+    if (onWebPage) send({ cmd: "context-menu-request", kind: "tab", id, x: e.clientX, y: e.clientY });
+    else showTabContextMenu(id, e.clientX, e.clientY);
     return;
   }
   if (bmEl && bmEl._bmNode) {
     e.preventDefault();
-    showBookmarkContextMenu(bmEl._bmNode, e.clientX, e.clientY);
+    const node = bmEl._bmNode;
+    if (onWebPage) send({ cmd: "context-menu-request", kind: "bookmark", guid: node.guid || node.id || "", url: node.url || "", local: Boolean(node.local), x: e.clientX, y: e.clientY });
+    else showBookmarkContextMenu(node, e.clientX, e.clientY);
     return;
   }
   if (e.target.closest("input, textarea, select")) return; // keep native editing menu
