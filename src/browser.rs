@@ -1506,6 +1506,11 @@ mod imp {
                         profile_sync::SessionTab {
                             url: t.url.clone(),
                             internal: t.internal.clone(),
+                            title: if t.internal.is_none() && !t.title.is_empty() {
+                                Some(t.title.clone())
+                            } else {
+                                None
+                            },
                         },
                     )
                 })
@@ -1523,7 +1528,7 @@ mod imp {
                     .session_tabs
                     .iter()
                     .zip(new_tabs.iter())
-                    .all(|(a, b)| a.url == b.url && a.internal == b.internal);
+                    .all(|(a, b)| a.url == b.url && a.internal == b.internal && a.title == b.title);
             if unchanged {
                 // SPA navigations call this constantly; the session
                 // did not change, so skip rewriting the overlay file.
@@ -1991,6 +1996,14 @@ mod imp {
                 TabInit::Web(u) => {
                     let host = host_of(u);
                     (if host.is_empty() { u.clone() } else { host }, u.clone(), None)
+                }
+                TabInit::WebDeferred(u, saved_title) => {
+                    let host = host_of(u);
+                    let title = saved_title
+                        .clone()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| if host.is_empty() { u.clone() } else { host });
+                    (title, u.clone(), None)
                 }
                 TabInit::Internal(kind) => {
                     (internal_label(kind).to_string(), String::new(), Some(kind.clone()))
@@ -3317,6 +3330,10 @@ mod imp {
 
     enum TabInit {
         Web(String),
+        /// Restored tab whose webview is created lazily on first
+        /// activation (Chrome's discarded-session-tab behavior):
+        /// url plus the title it had when the session was saved.
+        WebDeferred(String, Option<String>),
         Internal(String),
     }
 
@@ -3629,6 +3646,7 @@ mod imp {
                             Vec::new()
                         };
                         let skip_saved = startup_mode == "newtab" || !startup_urls.is_empty();
+                        let mut created = 0usize;
                         for st in &saved_tabs {
                             if skip_saved {
                                 break;
@@ -3641,22 +3659,44 @@ mod imp {
                                     app.create_tab(TabInit::Internal(kind.clone()))
                                 }
                                 None if !st.url.is_empty() => {
-                                    app.create_tab(TabInit::Web(st.url.clone()))
+                                    // Chrome-like restore: only the
+                                    // active tab gets a webview now;
+                                    // the rest stay discarded until
+                                    // first activation so their cold
+                                    // loads (extensions included)
+                                    // don't fight the active tab's
+                                    // first paint.
+                                    if created == saved_active {
+                                        app.create_tab(TabInit::Web(st.url.clone()))
+                                    } else {
+                                        app.create_tab(TabInit::WebDeferred(
+                                            st.url.clone(),
+                                            st.title.clone(),
+                                        ))
+                                    }
                                 }
                                 None => continue,
                             };
                             if result.is_ok() {
                                 created_any = true;
+                                created += 1;
                             } else if let Err(e) = &result {
                                 debug_log(&format!("session tab restore failed: {e}"));
                             }
                         }
                         if created_any && urls.is_empty() {
-                            if let Some(tab) = app.tabs.get(saved_active) {
-                                let id = tab.id;
-                                app.active_id = id;
-                                app.layout();
-                            }
+                            // The saved-active tab may have been
+                            // deferred (index shift from skipped
+                            // entries) — make sure the active tab
+                            // actually has a webview before showing.
+                            let id = app
+                                .tabs
+                                .get(saved_active)
+                                .map(|t| t.id)
+                                .unwrap_or(app.active_id);
+                            app.active_id = id;
+                            app.revive_tab_if_discarded(id);
+                            app.layout();
                         }
                         for url in &startup_urls {
                             let result = if let Some(kind) = internal_from_chrome_url(url) {

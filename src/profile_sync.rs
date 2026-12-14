@@ -212,6 +212,10 @@ pub struct RecordedVisit {
 pub struct SessionTab {
     pub url: String,
     pub internal: Option<String>,
+    /// Title at last save, so a deferred (not-yet-loaded) restored
+    /// tab still shows its real title in the tab strip.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
