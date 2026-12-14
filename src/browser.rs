@@ -113,7 +113,33 @@ mod imp {
         // is always topmost in its own compositor, unlike the UI layer
         // which renders under page webviews in DComp order).
         e.preventDefault();
-        window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu', x: e.clientX, y: e.clientY, href: linkHref(e.target) || '' }));
+        let image = '';
+        const imgEl = e.target && e.target.closest ? e.target.closest('img') : null;
+        if (imgEl && imgEl.src) image = String(imgEl.src);
+        if (!image) {
+          // Thumbnail overlays / inline-preview <video> sit on top of
+          // the <img>: fall back to the linked image inside the anchor.
+          const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+          const tim = a ? a.querySelector('img') : null;
+          if (tim && tim.src) image = String(tim.src);
+        }
+        if (!image) {
+          const vid = e.target && e.target.closest ? e.target.closest('video') : null;
+          if (vid) {
+            // Inline-preview <video> covering a thumbnail: look for
+            // the thumbnail <img> nearby in the ancestor chain.
+            let n = vid.parentElement;
+            for (let i = 0; i < 5 && n && !image; i++) {
+              const im = n.querySelector ? n.querySelector('img[src]') : null;
+              if (im && im.src) image = String(im.src);
+              n = n.parentElement;
+            }
+            if (!image && vid.poster) image = String(vid.poster);
+          }
+        }
+        let sel = '';
+        try { sel = window.getSelection ? String(window.getSelection()) : ''; } catch (err) {}
+        window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu', x: e.clientX, y: e.clientY, href: linkHref(e.target) || '', image, text: sel.slice(0, 4000) }));
       }, true);
       window.__rustChromePageMenu = (x, y, items) => {
         const MENU_ID = 'rc-ctx-menu';
@@ -122,13 +148,32 @@ mod imp {
         const menu = document.createElement('div');
         menu.id = MENU_ID;
         menu.style.cssText = 'position:fixed;z-index:2147483647;background:#2b2b2e;color:#e8eaed;border:1px solid rgba(255,255,255,0.14);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,0.5);padding:6px 0;font:13px/1.4 system-ui,Segoe UI,sans-serif;min-width:230px;user-select:none;';
+        const swallowClick = (e) => {
+          // The click that dismissed the menu must never also activate
+          // whatever sits under the cursor (link/navigation/tab).
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          document.removeEventListener('click', swallowClick, true);
+        };
         const close = () => {
           menu.remove();
           document.removeEventListener('mousedown', onDown, true);
           document.removeEventListener('keydown', onKey, true);
+          document.removeEventListener('click', swallowClick, true);
         };
-        const onDown = (e) => { if (!menu.contains(e.target)) close(); };
-        const onKey = (e) => { if (e.key === 'Escape') close(); };
+        const onDown = (e) => {
+          if (menu.contains(e.target)) return;
+          const leftClick = e.button === 0;
+          close();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu-dismiss', swallow: leftClick }));
+          if (leftClick) document.addEventListener('click', swallowClick, true);
+        };
+        const onKey = (e) => {
+          if (e.key !== 'Escape') return;
+          close();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu-dismiss', swallow: false }));
+        };
         for (const it of items) {
           if (it.sep) {
             const s = document.createElement('div');
@@ -229,15 +274,42 @@ mod imp {
       // buttons do nothing. Report push/replace/pop so the host stack
       // mirrors the browser's.
       (() => {
+        // Report the TOP document's URL (this script also runs in
+        // about:blank realms — the initial document and YouTube's
+        // hidden about:blank iframe — whose location is useless).
         const notify = (kind) => {
           try {
-            window.ipc.postMessage(JSON.stringify({ cmd: 'url-change', kind, url: location.href }));
+            let u = location.href;
+            try { if (u === 'about:blank' && window.top) u = window.top.location.href; } catch (e) {}
+            if (!u || u === 'about:blank') return;
+            const ipc = (window.top && window.top.ipc) || window.ipc;
+            if (ipc && ipc.postMessage) ipc.postMessage(JSON.stringify({ cmd: 'url-change', kind, url: u }));
           } catch (e) {}
         };
-        const origPush = history.pushState.bind(history);
-        const origReplace = history.replaceState.bind(history);
-        history.pushState = (...a) => { const r = origPush(...a); notify('push'); return r; };
-        history.replaceState = (...a) => { const r = origReplace(...a); notify('replace'); return r; };
+        // YouTube's router captures history.pushState at boot — in
+        // WebView2 that captured wrapper can belong to an about:blank
+        // realm (initial document / hidden iframe), where ANY native
+        // pushState of an absolute URL throws SecurityError. That
+        // silently broke every SPA left-click (History, sidebar,
+        // thumbnails) while right-click "open in new tab" worked.
+        // Fix: when called from an about:blank realm, forward the
+        // call to the top document's history (same-origin required;
+        // failures fall through to this realm's history). Normal
+        // realms use their own history via the prototype native —
+        // never a bind() captured at init time.
+        if (window.__rcHistoryWrapped) return;
+        window.__rcHistoryWrapped = true;
+        const nativePush = History.prototype.pushState;
+        const nativeReplace = History.prototype.replaceState;
+        const callNative = (native, a) => {
+          let receiver = history;
+          try {
+            if (document.URL === 'about:blank' && window.top && window.top.history) receiver = window.top.history;
+          } catch (e) {}
+          return native.apply(receiver, a);
+        };
+        history.pushState = (...a) => { const r = callNative(nativePush, a); notify('push'); return r; };
+        history.replaceState = (...a) => { const r = callNative(nativeReplace, a); notify('replace'); return r; };
         addEventListener('popstate', () => notify('pop'));
       })();
     "#;
@@ -310,6 +382,13 @@ mod imp {
         /// enter/exit (the race behind Netflix fullscreen flakiness).
         fs_js_state: Option<bool>,
         fs_js_unix: u64,
+        /// Last bounds/visibility actually applied by layout(); used
+        /// to skip redundant set_bounds calls (each one repaints and
+        /// was a visible flicker source). Reset whenever the webview
+        /// object is replaced.
+        applied_rect: Option<(i32, i32, i32, i32)>,
+        applied_visible: Option<bool>,
+        applied_dsf: f64,
     }
 
     #[derive(Clone)]
@@ -342,6 +421,19 @@ mod imp {
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
+        /// Last bounds/visibility applied to the UI surface (see Tab).
+        ui_applied_rect: Option<(i32, i32, i32, i32)>,
+        ui_applied_visible: Option<bool>,
+        ui_applied_dsf: f64,
+        /// A page context menu is currently rendered in the active
+        /// page surface.
+        page_menu_open: bool,
+        /// The last page-menu dismissal was an outside left-click:
+        /// swallow the next page navigation IPC so the dismissing
+        /// click cannot also activate the link under the cursor
+        /// (the page-side swallow listener is the first layer; this
+        /// is the host-side backstop).
+        swallow_next_page_click: bool,
         local: LocalState,
         profile_dir: Option<PathBuf>,
         extensions_path: Option<PathBuf>,
@@ -594,6 +686,12 @@ mod imp {
                     };
                     seen.push(format!("{class}@{rel_left},{rel_top} {cw}x{ch}"));
                     if rel_left == 0 && rel_top == 0 && cw == client_w && ch > 10 {
+                        // Already the topmost child: nothing to do
+                        // (avoids a needless SetWindowPos repaint on
+                        // every layout while a popup is open).
+                        if GetWindow(parent_h, GW_CHILD) == child {
+                            return true;
+                        }
                         // HWND_TOP (null) = top of the z-order.
                         SetWindowPos(
                             child,
@@ -676,6 +774,111 @@ mod imp {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+    }
+
+    /// Apply a physical-pixel rect to a surface: controller bounds
+    /// in device-independent units, child HWND in physical pixels
+    /// (see App::apply_surface for why both are needed).
+    fn apply_surface_rect(
+        wv: &WebView,
+        hwnd: Option<isize>,
+        rect: (i32, i32, i32, i32),
+        dsf: f64,
+    ) {
+        let (x, y, w, h) = rect;
+        let dsf = dsf.max(0.01);
+        if let Some(hwnd) = hwnd {
+            set_child_rect(hwnd, x, y, w, h);
+        }
+        let _ = wv.set_bounds(Rect {
+            position: LogicalPosition::new(x as f64 / dsf, y as f64 / dsf).into(),
+            size: LogicalSize::new((w as f64 / dsf).max(1.0), (h as f64 / dsf).max(1.0)).into(),
+        });
+        if let Some(hwnd) = hwnd {
+            set_child_rect(hwnd, x, y, w, h);
+        }
+    }
+
+    /// True when layout() must re-apply this surface: the desired
+    /// rect/DPI changed since the last apply, or wry's parent
+    /// subclass moved the child window behind our back. Skipping
+    /// no-op applies is what removes most layout flicker — every
+    /// set_bounds repaints the WebView2 surface.
+    fn surface_needs_apply(
+        hwnd: Option<isize>,
+        parent: isize,
+        desired: (i32, i32, i32, i32),
+        last: Option<(i32, i32, i32, i32)>,
+        last_dsf: f64,
+        dsf: f64,
+    ) -> bool {
+        if last != Some(desired) || (last_dsf - dsf).abs() > 0.001 {
+            return true;
+        }
+        if let Some(hwnd) = hwnd {
+            if let Some((x, y, w, h)) = child_client_rect(hwnd, parent) {
+                return (x - desired.0).abs() > 2
+                    || (y - desired.1).abs() > 2
+                    || (w - desired.2).abs() > 2
+                    || (h - desired.3).abs() > 2;
+            }
+        }
+        false
+    }
+
+    fn percent_decode_bytes(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                let h = (b[i + 1] as char).to_digit(16);
+                let l = (b[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (h, l) {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn decode_base64(s: &str) -> Vec<u8> {
+        let mut table = [255u8; 256];
+        for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().enumerate() {
+            table[*c as usize] = i as u8;
+        }
+        let bytes: Vec<u8> = s.bytes().filter(|b| table[*b as usize] != 255).collect();
+        let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+        for chunk in bytes.chunks(4) {
+            if chunk.len() >= 2 {
+                out.push((table[chunk[0] as usize] << 2) | (table[chunk[1] as usize] >> 4));
+            }
+            if chunk.len() >= 3 {
+                out.push((table[chunk[1] as usize] << 4) | (table[chunk[2] as usize] >> 2));
+            }
+            if chunk.len() == 4 {
+                out.push((table[chunk[2] as usize] << 6) | table[chunk[3] as usize]);
+            }
+        }
+        out
+    }
+
+    /// Best-effort file name for a "Save image/link as" download,
+    /// taken from the URL's last path segment.
+    fn download_filename_for(url: &str) -> String {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let seg = path.rsplit('/').next().unwrap_or("");
+        let decoded = String::from_utf8_lossy(&percent_decode_bytes(seg)).into_owned();
+        let clean: String = decoded
+            .chars()
+            .map(|c| if c.is_alphanumeric() || ".-_".contains(c) { c } else { '_' })
+            .collect();
+        let clean = clean.trim_matches('.').to_string();
+        if clean.is_empty() { "download".to_string() } else { clean }
     }
 
     /// A WebView2 child window's rect relative to its parent's client
@@ -1039,21 +1242,6 @@ mod imp {
         /// which is what makes Chrome show the same layout on every
         /// monitor — and the child window is put back to the full
         /// physical size afterwards.
-        fn apply_surface(&self, wv: &WebView, hwnd: Option<isize>, rect: (i32, i32, i32, i32)) {
-            let (x, y, w, h) = rect;
-            // Put the child window at its physical size first so
-            // WebView2 never has to clip the controller bounds.
-            if let Some(hwnd) = hwnd {
-                set_child_rect(hwnd, x, y, w, h);
-            }
-            let _ = wv.set_bounds(self.phys_rect_to_wry(rect));
-            // wry resized the child window to the controller size with
-            // the call above; restore the physical size.
-            if let Some(hwnd) = hwnd {
-                set_child_rect(hwnd, x, y, w, h);
-            }
-        }
-
         /// The bounds to hand wry for a physical pixel rectangle.
         ///
         /// wry multiplies what it gets with the child window's DPI, so
@@ -1276,10 +1464,22 @@ mod imp {
                 // wry's set_bounds uses SWP_NOZORDER so it stays on top.
                 let raised = raise_ui_child_to_top(self.window_hwnd());
                 popup_log(&format!("expand: raised_ui={raised}"));
+                let full = self.surface_layout().2;
+                let dsf = self.bound_factor();
                 if let Some(ui) = &self.ui {
                     let _ = ui.set_visible(true);
-                    let full = self.surface_layout().2;
-                    self.apply_surface(ui, self.ui_hwnd, full);
+                    apply_surface_rect(ui, self.ui_hwnd, full, dsf);
+                }
+                self.ui_applied_rect = Some(full);
+                self.ui_applied_visible = Some(true);
+                self.ui_applied_dsf = dsf;
+                // Tell the UI the full-window viewport is live so it
+                // can position the popup once, at final coordinates,
+                // instead of flashing it in the strip then jumping.
+                if let Some(ui) = &self.ui {
+                    let _ = ui.evaluate_script(
+                        "window.__chromeUi && window.__chromeUi.onPopupExpanded && window.__chromeUi.onPopupExpanded()",
+                    );
                 }
             } else {
                 self.ui_expanded = false;
@@ -1314,45 +1514,73 @@ mod imp {
                 .active_tab()
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
+            let parent = self.window_hwnd();
+            let dsf = self.bound_factor().max(0.01);
             if let Some(ui) = &self.ui {
                 if fs_active {
                     // True fullscreen: hide the Chrome UI strip entirely
                     // and shrink it to nothing so the hidden surface can
                     // never intercept clicks meant for the page.
                     self.ui_expanded = false;
-                    let _ = ui.set_visible(false);
-                    self.apply_surface(ui, self.ui_hwnd, (0, 0, 1, 1));
+                    if self.ui_applied_visible != Some(false) {
+                        let _ = ui.set_visible(false);
+                        self.ui_applied_visible = Some(false);
+                    }
+                    let desired = (0, 0, 1, 1);
+                    if surface_needs_apply(self.ui_hwnd, parent, desired, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
+                        apply_surface_rect(ui, self.ui_hwnd, desired, dsf);
+                        self.ui_applied_rect = Some(desired);
+                        self.ui_applied_dsf = dsf;
+                    }
                 } else if self.ui_expanded {
-                    // A popup/context menu is open: leave the expanded
-                    // UI bounds alone (layout() must not collapse the
-                    // menu out from under the user), and keep the UI
-                    // layer above any page surfaces.
-                    raise_ui_child_to_top(self.window_hwnd());
-                    debug_log("layout: UI bounds kept (popup expanded)");
+                    // A popup/context menu is open: keep the UI layer
+                    // full-window (never collapse out from under the
+                    // menu) and on top, but still follow window
+                    // resizes/DPI changes. No-op when nothing drifted.
+                    if self.ui_applied_visible != Some(true) {
+                        let _ = ui.set_visible(true);
+                        self.ui_applied_visible = Some(true);
+                    }
+                    raise_ui_child_to_top(parent);
+                    if surface_needs_apply(self.ui_hwnd, parent, full_rect, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
+                        apply_surface_rect(ui, self.ui_hwnd, full_rect, dsf);
+                        self.ui_applied_rect = Some(full_rect);
+                        self.ui_applied_dsf = dsf;
+                    }
                 } else {
-                    let _ = ui.set_visible(true);
+                    if self.ui_applied_visible != Some(true) {
+                        let _ = ui.set_visible(true);
+                        self.ui_applied_visible = Some(true);
+                    }
                     let bounds = if active_internal { full_rect } else { ui_rect };
-                    self.apply_surface(ui, self.ui_hwnd, bounds);
+                    if surface_needs_apply(self.ui_hwnd, parent, bounds, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
+                        apply_surface_rect(ui, self.ui_hwnd, bounds, dsf);
+                        self.ui_applied_rect = Some(bounds);
+                        self.ui_applied_dsf = dsf;
+                    }
                 }
             }
-            for tab in self.tabs.iter() {
+            for tab in self.tabs.iter_mut() {
                 if let Some(wv) = &tab.webview {
                     let visible = tab.id == self.active_id && tab.internal.is_none();
-                    if visible {
-                        let _ = wv.set_visible(true);
-                        if fs_active {
-                            self.apply_surface(wv, tab.hwnd, full_rect);
-                        } else {
-                            self.apply_surface(wv, tab.hwnd, page_rect);
-                        }
+                    // Hidden tabs must never intercept input meant for
+                    // the visible surface: hide AND collapse bounds
+                    // (a hidden HWND at full bounds can still win
+                    // hit-testing during visibility transitions,
+                    // causing phantom clicks in background tabs).
+                    let desired = if visible {
+                        if fs_active { full_rect } else { page_rect }
                     } else {
-                        // Hidden tabs must never intercept input meant for
-                        // the visible surface: hide AND collapse bounds
-                        // (a hidden HWND at full bounds can still win
-                        // hit-testing during visibility transitions,
-                        // causing phantom clicks in background tabs).
-                        let _ = wv.set_visible(false);
-                        self.apply_surface(wv, tab.hwnd, (0, 0, 1, 1));
+                        (0, 0, 1, 1)
+                    };
+                    if tab.applied_visible != Some(visible) {
+                        let _ = wv.set_visible(visible);
+                        tab.applied_visible = Some(visible);
+                    }
+                    if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
+                        apply_surface_rect(wv, tab.hwnd, desired, dsf);
+                        tab.applied_rect = Some(desired);
+                        tab.applied_dsf = dsf;
                     }
                 }
             }
@@ -1712,6 +1940,10 @@ mod imp {
             for tab in self.tabs.iter_mut() {
                 if tab.webview.is_some() {
                     tab.webview = None;
+                    tab.hwnd = None;
+                    tab.applied_rect = None;
+                    tab.applied_visible = None;
+                    tab.applied_dsf = 0.0;
                     tab.fs_core = None;
                     tab.fs_token = None;
                     let y = self.ext_scroll_y.remove(&tab.id).unwrap_or(0);
@@ -1744,12 +1976,16 @@ mod imp {
                 if self.tab_mut(id).is_none() {
                     continue;
                 }
-                match self.make_page_webview(id, &url) {
-                    Ok((wv, fs)) => {
+                match self.make_tracked_page_webview(id, &url) {
+                    Ok((wv, fs, hwnd)) => {
                         let zoom = self.page_zoom(self.tabs.iter().find(|t| t.id == id).map(|t| t.zoom).unwrap_or(1.0));
                         let _ = wv.zoom(zoom);
                         if let Some(tab) = self.tab_mut(id) {
                             tab.webview = Some(wv);
+                            tab.hwnd = hwnd;
+                            tab.applied_rect = None;
+                            tab.applied_visible = None;
+                            tab.applied_dsf = 0.0;
                             if let Some((core, token)) = fs {
                                 tab.fs_core = Some(core);
                                 tab.fs_token = Some(token);
@@ -1801,6 +2037,28 @@ mod imp {
             builder
                 .build(&self.window)
                 .map_err(|e| format!("failed to create UI webview (is WebView2 installed?): {e}"))
+        }
+
+        /// Build a page webview and capture its child HWND.
+        ///
+        /// EVERY page-webview creation path must go through here:
+        /// revive/navigate/ext-recreate previously skipped the HWND
+        /// capture, leaving tab.hwnd=None — layout() then could not
+        /// restore the physical child rect after wry resized it and
+        /// the geometry watchdog could not see the drift, so a
+        /// revived tab's surface stretched over the whole window
+        /// (covering the Chrome UI) after minimize/restore.
+        fn make_tracked_page_webview(
+            &self,
+            tab_id: u64,
+            url: &str,
+        ) -> Result<(WebView, Option<(ICoreWebView2, i64)>, Option<isize>), String> {
+            let before = webview_child_handles(self.window_hwnd());
+            let (wv, fs) = self.make_page_webview(tab_id, url)?;
+            let hwnd = webview_child_handles(self.window_hwnd())
+                .into_iter()
+                .find(|h| !before.contains(h));
+            Ok((wv, fs, hwnd))
         }
 
         fn make_page_webview(
@@ -2027,6 +2285,9 @@ mod imp {
                 last_active_unix: unix_now(),
                 fs_js_state: None,
                 fs_js_unix: 0,
+                applied_rect: None,
+                applied_visible: None,
+                applied_dsf: 0.0,
             };
             if let TabInit::Web(u) = &init {
                 if let Some(jobs) = self.ext_recreate_pending.as_mut() {
@@ -2037,11 +2298,7 @@ mod imp {
                     jobs.push((id, u.clone(), 0));
                     tab.loading = true;
                 } else {
-                    let before_children = webview_child_handles(self.window_hwnd());
-                    let (wv, fs) = self.make_page_webview(id, u)?;
-                    let hwnd = webview_child_handles(self.window_hwnd())
-                        .into_iter()
-                        .find(|h| !before_children.contains(h));
+                    let (wv, fs, hwnd) = self.make_tracked_page_webview(id, u)?;
                     tab.hwnd = hwnd;
                     tab.webview = Some(wv);
                     if let Some((core, token)) = fs {
@@ -2203,10 +2460,14 @@ mod imp {
                 }
                 return;
             }
-            match self.make_page_webview(id, &url) {
-                Ok((wv, fs)) => {
+            match self.make_tracked_page_webview(id, &url) {
+                Ok((wv, fs, hwnd)) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                         t.webview = Some(wv);
+                        t.hwnd = hwnd;
+                        t.applied_rect = None;
+                        t.applied_visible = None;
+                        t.applied_dsf = 0.0;
                         t.loading = true;
                         if let Some((core, token)) = fs {
                             t.fs_core = Some(core);
@@ -2221,6 +2482,10 @@ mod imp {
         fn convert_active_to_internal(&mut self, kind: &str) {
             if let Some(tab) = self.active_tab_mut() {
                 tab.webview = None;
+                tab.hwnd = None;
+                tab.applied_rect = None;
+                tab.applied_visible = None;
+                tab.applied_dsf = 0.0;
                 tab.internal = Some(kind.to_string());
                 tab.title = internal_label(kind).to_string();
                 tab.url = String::new();
@@ -2237,6 +2502,79 @@ mod imp {
 
         /// Reload the active page tab, with a load_url fallback if the
         /// webview's reload fails, and spinner feedback in the UI.
+        /// Context-menu "Save image as" / "Save link as": prompt for
+        /// a destination (always, like Chrome), then fetch the file.
+        /// blob: goes through the page (anchor download -> the wry
+        /// download handler); data: is decoded host-side; everything
+        /// else downloads on a background thread with curl.
+        fn start_save_as(&mut self, tab_id: u64, url: &str) {
+            let url = url.trim().to_string();
+            if url.is_empty() {
+                return;
+            }
+            if url.starts_with("blob:") {
+                let url_json = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_string());
+                if let Some(wv) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.webview.as_ref())
+                {
+                    let _ = wv.evaluate_script(&format!(
+                        "(function(){{try{{const a=document.createElement('a');a.href={url_json};a.download='download';document.body.appendChild(a);a.click();a.remove();}}catch(e){{}}}})()"
+                    ));
+                }
+                return;
+            }
+            if let Some(rest) = url.strip_prefix("data:") {
+                let (meta, data) = rest.split_once(',').unwrap_or((rest, ""));
+                let (mime, is_b64) = if let Some(m) = meta.strip_suffix(";base64") {
+                    (m, true)
+                } else {
+                    (meta, false)
+                };
+                let bytes = if is_b64 { decode_base64(data) } else { percent_decode_bytes(data) };
+                let ext = match mime {
+                    "image/jpeg" => "jpg",
+                    "image/png" => "png",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    "image/svg+xml" => "svg",
+                    "image/bmp" => "bmp",
+                    "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+                    "text/plain" => "txt",
+                    "application/pdf" => "pdf",
+                    _ => "",
+                };
+                let name = if ext.is_empty() { "download".to_string() } else { format!("download.{ext}") };
+                if let Some(path) = choose_download_path(Path::new(&name), &(None, true), self.window_hwnd()) {
+                    match std::fs::write(&path, &bytes) {
+                        Ok(()) => debug_log(&format!("save-as data: wrote {} bytes to {}", bytes.len(), path.display())),
+                        Err(e) => debug_log(&format!("save-as data: write failed: {e}")),
+                    }
+                }
+                return;
+            }
+            let name = download_filename_for(&url);
+            let Some(path) = choose_download_path(Path::new(&name), &(None, true), self.window_hwnd()) else {
+                return;
+            };
+            let path_s = path.to_string_lossy().to_string();
+            std::thread::spawn(move || {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let out = std::process::Command::new("curl.exe")
+                    .args(["-L", "--fail", "--silent", "--show-error", "-o", &path_s, &url])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                match out {
+                    Ok(st) if st.success() => debug_log(&format!("save-as: saved {path_s}")),
+                    Ok(st) => debug_log(&format!("save-as: curl exited {st} for {path_s}")),
+                    Err(e) => debug_log(&format!("save-as: curl spawn failed: {e}")),
+                }
+            });
+        }
+
         fn reload_active(&mut self) {
             let Some(tab) = self.active_tab() else { return };
             let url = tab.url.clone();
@@ -2266,9 +2604,13 @@ mod imp {
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             if needs_webview {
-                let (wv, fs) = self.make_page_webview(active_id, url)?;
+                let (wv, fs, hwnd) = self.make_tracked_page_webview(active_id, url)?;
                 if let Some(tab) = self.tab_mut(active_id) {
                     tab.webview = Some(wv);
+                    tab.hwnd = hwnd;
+                    tab.applied_rect = None;
+                    tab.applied_visible = None;
+                    tab.applied_dsf = 0.0;
                     if let Some((core, token)) = fs {
                         tab.fs_core = Some(core);
                         tab.fs_token = Some(token);
@@ -2673,6 +3015,12 @@ mod imp {
                 "copy-text" => {
                     if let Some(t) = value["text"].as_str() {
                         set_clipboard_text(t);
+                    }
+                }
+                "save-image-url" => {
+                    if let Some(u) = value["url"].as_str() {
+                        let active = self.active_id;
+                        self.start_save_as(active, u);
                     }
                 }
                 "close-other-tabs" => {
@@ -3115,6 +3463,23 @@ mod imp {
                 ));
                 return;
             }
+            if value["cmd"].as_str() == Some("context-menu-dismiss") {
+                self.page_menu_open = false;
+                self.swallow_next_page_click = value["swallow"].as_bool().unwrap_or(false);
+                return;
+            }
+            // Backstop for the page-side click swallow: if the menu
+            // was dismissed by an outside left-click, drop the next
+            // page navigation IPC so that click cannot also activate
+            // the link/button under the cursor.
+            let cmd_str = value["cmd"].as_str().unwrap_or("");
+            if self.swallow_next_page_click
+                && !matches!(cmd_str, "context-menu" | "context-menu-item" | "context-menu-dismiss" | "shortcut" | "scrollpos" | "url-change" | "fs-debug")
+            {
+                self.swallow_next_page_click = false;
+                debug_log("context menu: swallowed first page click after dismiss");
+                return;
+            }
             if value["cmd"].as_str() == Some("context-menu") {
                 // Render the menu IN the page surface (always topmost
                 // there) — the UI layer renders under page webviews in
@@ -3122,6 +3487,9 @@ mod imp {
                 let x = value["x"].as_f64().unwrap_or(0.0);
                 let y = value["y"].as_f64().unwrap_or(0.0);
                 let href = value["href"].as_str().unwrap_or("").to_string();
+                let image = value["image"].as_str().unwrap_or("").trim().to_string();
+                let text_sel = value["text"].as_str().unwrap_or("").to_string();
+                self.swallow_next_page_click = false;
                 let (can_back, can_forward, page_url) =
                     match self.tabs.iter().find(|t| t.id == tab_id) {
                         Some(t) => (
@@ -3137,8 +3505,20 @@ mod imp {
                 if !href.is_empty() {
                     items.push(json!({"label":"Open link in new tab","action":"open-tab-bg","arg":href}));
                     items.push(json!({"label":"Open link in new window","action":"open-tab","arg":href}));
+                    items.push(json!({"label":"Save link as\u{2026}","action":"save-link","arg":href}));
                     items.push(json!({"sep":true}));
                     items.push(json!({"label":"Copy link address","action":"copy-text","arg":href}));
+                    items.push(json!({"sep":true}));
+                }
+                if !image.is_empty() {
+                    items.push(json!({"label":"Open image in new tab","action":"open-tab-bg","arg":image}));
+                    items.push(json!({"label":"Copy image address","action":"copy-text","arg":image}));
+                    items.push(json!({"label":"Save image as\u{2026}","action":"save-image","arg":image}));
+                    items.push(json!({"sep":true}));
+                }
+                if !text_sel.trim().is_empty() {
+                    items.push(json!({"label":"Copy selection","action":"copy-text","arg":text_sel}));
+                    items.push(json!({"label":"Search Google for selection","action":"search-selection","arg":text_sel}));
                     items.push(json!({"sep":true}));
                 }
                 items.push(json!({"label":"Back","action":"back","disabled":!can_back,"shortcut":"Alt+Left"}));
@@ -3160,10 +3540,13 @@ mod imp {
                     );
                     let _ = wv.evaluate_script(&script);
                 }
-                popup_log(&format!("page context menu tab={tab_id} href={href}"));
+                self.page_menu_open = true;
+                popup_log(&format!("page context menu tab={tab_id} href={href} image={}", !image.is_empty()));
                 return;
             }
             if value["cmd"].as_str() == Some("context-menu-item") {
+                self.page_menu_open = false;
+                self.swallow_next_page_click = false;
                 let action = value["action"].as_str().unwrap_or("").to_string();
                 let arg = value["arg"].clone();
                 match action.as_str() {
@@ -3180,6 +3563,29 @@ mod imp {
                     "copy-text" => {
                         if let Some(t) = arg.as_str() {
                             set_clipboard_text(t);
+                        }
+                    }
+                    "save-image" | "save-link" => {
+                        if let Some(u) = arg.as_str() {
+                            self.start_save_as(tab_id, u);
+                        }
+                    }
+                    "search-selection" => {
+                        if let Some(t) = arg.as_str() {
+                            let mut q = String::new();
+                            for c in t.trim().chars() {
+                                if c == ' ' {
+                                    q.push('+');
+                                } else if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
+                                    q.push(c);
+                                } else {
+                                    let mut buf = [0u8; 4];
+                                    for b in c.encode_utf8(&mut buf).bytes() {
+                                        q.push_str(&format!("%{b:02X}"));
+                                    }
+                                }
+                            }
+                            self.open_tab_background(format!("https://www.google.com/search?q={q}"));
                         }
                     }
                     "back" => self.history_go(-1),
@@ -3471,6 +3877,11 @@ mod imp {
             history_dirty: false,
             last_state_save_unix: 0,
             ui_expanded: false,
+            ui_applied_rect: None,
+            ui_applied_visible: None,
+            ui_applied_dsf: 0.0,
+            page_menu_open: false,
+            swallow_next_page_click: false,
             local,
             profile_dir: profile_dir.clone(),
             extensions_path: None,
@@ -3787,10 +4198,12 @@ mod imp {
                     let scale = app.window.scale_factor();
                     let logical = position.to_logical::<f64>(scale);
                     app.cursor_logical = Some((logical.x, logical.y));
-                    // Cheap safety net: a resize/DPI change whose event
-                    // never arrived (or arrived with stale values) is
-                    // picked up here.
-                    app.sync_geometry();
+                    // NOTE: no sync_geometry() here — CursorMoved fires
+                    // continuously while the mouse moves, and syncing
+                    // (child-window enumeration + drift checks + often
+                    // a full layout) on every move was a major source
+                    // of jank/flicker. The 500ms GeomTick watchdog
+                    // picks up any missed resize/DPI change instead.
                 }
                 Event::WindowEvent {
                     event: WindowEvent::MouseWheel { delta, .. },
@@ -4104,6 +4517,10 @@ mod imp {
                             tab.fs_core = None;
                             tab.fs_token = None;
                             tab.webview = None;
+                            tab.hwnd = None;
+                            tab.applied_rect = None;
+                            tab.applied_visible = None;
+                            tab.applied_dsf = 0.0;
                             changed = true;
                             debug_log(&format!("memory saver: discarded tab {}", tab.id));
                         }

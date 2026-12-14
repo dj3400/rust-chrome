@@ -297,7 +297,10 @@ function renderTabs() {
     S.activeTabId +
     "|" +
     S.tabs
-      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.can_back ? 1 : 0, t.can_forward ? 1 : 0, t.internal || "", t.zoom || 1, t.discarded ? 1 : 0].join(","))
+      // Only fields the tab strip actually renders: can_back/zoom
+      // flips (frequent during SPA navigation) must not rebuild the
+      // strip (favicon flicker + clicks lost mid-rebuild).
+      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.internal || "", t.discarded ? 1 : 0].join(","))
       .join(";");
   if (sig === lastTabsSig) return;
   lastTabsSig = sig;
@@ -575,12 +578,34 @@ function setStatus(text) {
 
 /* ------------------------------------------------------------- popups */
 let popupAnchorCleanup = null;
+// Popups are positioned while visibility:hidden and only revealed
+// when the host confirms the UI layer expanded full-window
+// (__chromeUi.onPopupExpanded) — previously they flashed at a
+// strip-clamped position, then jumped to the cursor position.
+let popupPosFn = null;
+let popupRevealPending = false;
+function armPopupReveal(el, apply) {
+  popupPosFn = apply;
+  popupRevealPending = true;
+  el.style.visibility = "hidden";
+  // Fallback (standalone preview / host never expands): reveal in
+  // place after a short grace period rather than staying invisible.
+  setTimeout(() => {
+    if (popupRevealPending && !el.hidden) {
+      el.style.visibility = "";
+      popupRevealPending = false;
+    }
+  }, 250);
+}
 function closePopup() {
   const p = $("#menu-popup");
   const wasOpen = !p.hidden;
   if (wasOpen) send({ cmd: "mouse-debug", msg: "closePopup from " + ((new Error().stack || "").split("\n").slice(1, 4).join(" | ")) });
   p.hidden = true;
   p.innerHTML = "";
+  popupPosFn = null;
+  popupRevealPending = false;
+  p.style.visibility = "";
   if (wasOpen) send({ cmd: "popup-closed" });
   if (popupAnchorCleanup) {
     popupAnchorCleanup();
@@ -591,12 +616,16 @@ function openPopup(html, anchorEl, alignRight) {
   const p = $("#menu-popup");
   p.innerHTML = html;
   p.hidden = false;
-  const r = anchorEl.getBoundingClientRect();
-  const pw = p.offsetWidth || 260;
-  let x = alignRight ? r.right - pw : r.left;
-  x = Math.max(4, Math.min(x, window.innerWidth - pw - 4));
-  p.style.left = x + "px";
-  p.style.top = (r.bottom + 4) + "px";
+  const apply = () => {
+    const r = anchorEl.getBoundingClientRect();
+    const pw = p.offsetWidth || 260;
+    let x = alignRight ? r.right - pw : r.left;
+    x = Math.max(4, Math.min(x, window.innerWidth - pw - 4));
+    p.style.left = x + "px";
+    p.style.top = (r.bottom + 4) + "px";
+  };
+  apply();
+  armPopupReveal(p, apply);
   send({ cmd: "popup-open" });
   const onDown = (e) => {
     if (!p.contains(e.target) && e.target !== anchorEl && !anchorEl.contains(e.target)) {
@@ -802,6 +831,7 @@ document.addEventListener("click", (e) => {
     case "ctx-open-tab-bg": send({ cmd: "open-tab-bg", url: arg }); break;
     case "ctx-open-tab": send({ cmd: "open-tab", url: arg }); break;
     case "ctx-copy": send({ cmd: "copy-text", text: arg }); break;
+    case "ctx-save-image": send({ cmd: "save-image-url", url: arg }); break;
     case "ctx-back": send({ cmd: "back" }); break;
     case "ctx-forward": send({ cmd: "forward" }); break;
     case "ctx-reload": send({ cmd: "reload" }); break;
@@ -1879,6 +1909,27 @@ document.addEventListener("contextmenu", (e) => {
     else showBookmarkContextMenu(node, e.clientX, e.clientY);
     return;
   }
+  // Internal pages render in this surface: images/selection get the
+  // same menu web pages get (open/copy/save image, copy selection).
+  const imgEl = e.target.closest ? e.target.closest("img") : null;
+  const imgSrc = imgEl && imgEl.src ? imgEl.src : "";
+  const selText = window.getSelection ? String(window.getSelection()) : "";
+  if (!e.target.closest("input, textarea, select") && (imgSrc || selText.trim())) {
+    e.preventDefault();
+    let html = "";
+    if (imgSrc) {
+      html += menuItem("plus", "Open image in new tab", "ctx-open-tab-bg", imgSrc);
+      html += `<div class="menu-separator"></div>`;
+      html += menuItem("external", "Copy image address", "ctx-copy", imgSrc);
+      html += menuItem("download", "Save image as\u2026", "ctx-save-image", imgSrc);
+    }
+    if (selText.trim()) {
+      if (imgSrc) html += `<div class="menu-separator"></div>`;
+      html += menuItem("external", "Copy selection", "ctx-copy", selText);
+    }
+    openContextPopup(html, e.clientX, e.clientY);
+    return;
+  }
   if (e.target.closest("input, textarea, select")) return; // keep native editing menu
   e.preventDefault(); // Chrome UI has no default menu; don't let WebView2's show
 }, true);
@@ -1892,7 +1943,6 @@ function openContextPopup(html, x, y) {
   p.innerHTML = "";
   p.innerHTML = html;
   p.hidden = false;
-  send({ cmd: "popup-open" });
   const applyPos = () => {
     const pw = p.offsetWidth || 260;
     const ph = p.offsetHeight || 200;
@@ -1900,11 +1950,10 @@ function openContextPopup(html, x, y) {
     p.style.top = Math.max(4, Math.min(y, window.innerHeight - ph - 4)) + "px";
   };
   applyPos();
-  // The host expands the UI webview to full-window height for menus;
-  // once that lands the viewport height is correct — re-clamp so the
-  // menu sits at the cursor instead of the top of the chrome strip.
-  setTimeout(() => { if (!p.hidden) applyPos(); }, 40);
-  setTimeout(() => { if (!p.hidden) applyPos(); }, 180);
+  // Stay hidden until the host confirms the full-window expand
+  // (onPopupExpanded re-applies position at final coordinates).
+  armPopupReveal(p, applyPos);
+  send({ cmd: "popup-open" });
   const onDown = (ev) => {
     if (!p.contains(ev.target)) closePopup();
   };
@@ -2132,6 +2181,13 @@ window.__chromeUi = {
   },
   showFind() {
     showFindBar(true);
+  },
+  onPopupExpanded() {
+    const p = $("#menu-popup");
+    if (p.hidden) return;
+    if (popupPosFn) popupPosFn();
+    p.style.visibility = "";
+    popupRevealPending = false;
   },
 };
 
