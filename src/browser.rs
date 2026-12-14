@@ -256,6 +256,10 @@ mod imp {
             url: String,
         },
         OpenTab(String),
+        /// Periodic geometry watchdog: re-applies the surface layout
+        /// when the window's physical size or DPI scale changed without
+        /// a matching window event reaching us.
+        GeomTick,
         DownloadStarted {
             url: String,
             path: PathBuf,
@@ -284,6 +288,8 @@ mod imp {
     struct Tab {
         id: u64,
         webview: Option<WebView>,
+        /// HWND of this tab's WebView2 child window.
+        hwnd: Option<isize>,
         title: String,
         url: String,
         loading: bool,
@@ -315,6 +321,10 @@ mod imp {
     struct App {
         window: Window,
         ui: Option<WebView>,
+        /// HWND of the UI surface's WebView2 child window (the surface
+        /// itself has to be resized in physical pixels, which wry
+        /// cannot do).
+        ui_hwnd: Option<isize>,
         tabs: Vec<Tab>,
         active_id: u64,
         next_id: u64,
@@ -355,6 +365,20 @@ mod imp {
         ui_zoom_applied: f64,
         width: u32,
         height: u32,
+        /// Physical client size of the browser window (px) and the DPI
+        /// scale factor of the monitor it currently lives on. The
+        /// WebView2 surfaces are sized in *physical* pixels (wry
+        /// converts the logical bounds we hand it with the child
+        /// window's DPI), so the geometry has to be re-derived from
+        /// these whenever the window is resized, maximised or dragged
+        /// to a monitor with a different DPI.
+        phys_w: u32,
+        phys_h: u32,
+        scale: f64,
+        /// Scale factor (child DPI / 96) the surfaces were last laid
+        /// out with; a change means the window moved to a monitor
+        /// with a different scale and the surfaces need new bounds.
+        bound_scale: f64,
         bookmark_bar_visible: bool,
         proxy: EventLoopProxy<UserEvent>,
         initialized: bool,
@@ -433,6 +457,13 @@ mod imp {
             h_mem: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
         fn CloseClipboard() -> i32;
+        fn GetDpiForWindow(hwnd: *mut std::ffi::c_void) -> u32;
+        fn SendMessageW(
+            hwnd: *mut std::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
     }
 
     /// Put text on the Windows clipboard (CF_UNICODETEXT) for the
@@ -581,6 +612,126 @@ mod imp {
             popup_log(&format!("raise: UI child NOT found; children=[{}]", seen.join("; ")));
         }
         false
+    }
+
+    /// DPI of the WebView2 host windows (the children wry creates).
+    /// wry converts the logical bounds we hand it into physical pixels
+    /// with the *child window's* DPI, so this is the factor our layout
+    /// maths has to match — and it is the DPI the child window itself
+    /// reports, which changes when the browser window moves to a
+    /// monitor with a different scale.
+    fn webview_child_dpi(parent: isize) -> Option<u32> {
+        const GW_CHILD: u32 = 5;
+        const GW_HWNDNEXT: u32 = 2;
+        unsafe {
+            let parent_h = parent as *mut std::ffi::c_void;
+            let mut child = GetWindow(parent_h, GW_CHILD);
+            while !child.is_null() {
+                let mut cls = [0u16; 40];
+                let n = GetClassNameW(child, cls.as_mut_ptr(), 40);
+                if n > 0 && String::from_utf16_lossy(&cls[..n as usize]).starts_with("WRY_WEBVIEW") {
+                    let dpi = GetDpiForWindow(child);
+                    if dpi > 0 {
+                        return Some(dpi);
+                    }
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+        None
+    }
+
+    /// All WebView2 child windows of the browser window.
+    fn webview_child_handles(parent: isize) -> Vec<isize> {
+        const GW_CHILD: u32 = 5;
+        const GW_HWNDNEXT: u32 = 2;
+        let mut out = Vec::new();
+        unsafe {
+            let parent_h = parent as *mut std::ffi::c_void;
+            let mut child = GetWindow(parent_h, GW_CHILD);
+            while !child.is_null() {
+                let mut cls = [0u16; 40];
+                let n = GetClassNameW(child, cls.as_mut_ptr(), 40);
+                if n > 0 && String::from_utf16_lossy(&cls[..n as usize]).starts_with("WRY_WEBVIEW") {
+                    out.push(child as isize);
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+        out
+    }
+
+    /// Move and resize a WebView2 child window (physical pixels).
+    fn set_child_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        unsafe {
+            SetWindowPos(
+                hwnd as *mut std::ffi::c_void,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// A WebView2 child window's rect relative to its parent's client
+    /// area (physical pixels).
+    fn child_client_rect(hwnd: isize, parent: isize) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut r = RectI { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(hwnd as *mut std::ffi::c_void, &mut r as *mut _ as *mut std::ffi::c_void) == 0 {
+                return None;
+            }
+            let mut origin = PointI { x: 0, y: 0 };
+            if ClientToScreen(parent as *mut std::ffi::c_void, &mut origin as *mut _ as *mut std::ffi::c_void) == 0 {
+                return None;
+            }
+            Some((
+                r.left - origin.x,
+                r.top - origin.y,
+                r.right - r.left,
+                r.bottom - r.top,
+            ))
+        }
+    }
+
+    /// Tell the WebView2 surfaces that the monitor DPI changed.
+    ///
+    /// Windows sends WM_DPICHANGED to the top-level window only, so
+    /// the WebView2 children never learn about the new scale and keep
+    /// rasterising with the old device scale factor: the page then
+    /// renders magnified (or shrunk) inside a surface of the wrong
+    /// size and the rest of the window stays unpainted grey. Forwarding
+    /// the message makes WebView2 re-raster at the current scale.
+    fn notify_dpi_change(parent: isize, dpi: u32) {
+        const WM_DPICHANGED: u32 = 0x02E0;
+        const GW_CHILD: u32 = 5;
+        const GW_HWNDNEXT: u32 = 2;
+        unsafe {
+            let parent_h = parent as *mut std::ffi::c_void;
+            let mut child = GetWindow(parent_h, GW_CHILD);
+            while !child.is_null() {
+                let mut cls = [0u16; 40];
+                let n = GetClassNameW(child, cls.as_mut_ptr(), 40);
+                if n > 0 && String::from_utf16_lossy(&cls[..n as usize]).starts_with("WRY_WEBVIEW") {
+                    let mut r = RectI { left: 0, top: 0, right: 0, bottom: 0 };
+                    if GetWindowRect(child, &mut r as *mut _ as *mut std::ffi::c_void) != 0 {
+                        let mut suggest = r;
+                        SendMessageW(
+                            child,
+                            WM_DPICHANGED,
+                            dpi as usize,
+                            &mut suggest as *mut _ as isize,
+                        );
+                    }
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
     }
 
     fn debug_log(msg: &str) {
@@ -872,11 +1023,247 @@ mod imp {
             92 + if self.bookmark_bar_visible { 30 } else { 0 }
         }
 
-        fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
-            Rect {
-                position: LogicalPosition::new(x as f64, y as f64).into(),
-                size: LogicalSize::new(w as f64, h as f64).into(),
+        /// Give a WebView2 surface its physical pixel rectangle.
+        ///
+        /// wry hands the *same* number to the WebView2 controller and
+        /// to the child window, but the two live in different units:
+        /// the controller rect is CSS pixels (WebView2 multiplies it
+        /// by the device scale factor when it rasterises), while the
+        /// child window is sized in physical pixels. Passing the
+        /// physical size to both makes a 200% display lay the page out
+        /// at twice its size and crop it (the rest of the window stays
+        /// unpainted grey), while passing the device-independent size
+        /// to both leaves the surface too small.
+        ///
+        /// So: the controller gets the device-independent (CSS) size —
+        /// which is what makes Chrome show the same layout on every
+        /// monitor — and the child window is put back to the full
+        /// physical size afterwards.
+        fn apply_surface(&self, wv: &WebView, hwnd: Option<isize>, rect: (i32, i32, i32, i32)) {
+            let (x, y, w, h) = rect;
+            // Put the child window at its physical size first so
+            // WebView2 never has to clip the controller bounds.
+            if let Some(hwnd) = hwnd {
+                set_child_rect(hwnd, x, y, w, h);
             }
+            let _ = wv.set_bounds(self.phys_rect_to_wry(rect));
+            // wry resized the child window to the controller size with
+            // the call above; restore the physical size.
+            if let Some(hwnd) = hwnd {
+                set_child_rect(hwnd, x, y, w, h);
+            }
+        }
+
+        /// The bounds to hand wry for a physical pixel rectangle.
+        ///
+        /// wry multiplies what it gets with the child window's DPI, so
+        /// the controller rect (which WebView2 counts in CSS pixels)
+        /// has to be divided by the scale factor twice.
+        fn phys_rect_to_wry(&self, rect: (i32, i32, i32, i32)) -> Rect {
+            let dsf = self.bound_factor().max(0.01);
+            let (x, y, w, h) = rect;
+            Rect {
+                position: LogicalPosition::new(x as f64 / dsf, y as f64 / dsf).into(),
+                size: LogicalSize::new(
+                    (w as f64 / dsf).max(1.0),
+                    (h as f64 / dsf).max(1.0),
+                )
+                .into(),
+            }
+        }
+
+        /// Factor wry uses to turn the logical bounds we hand it into
+        /// physical pixels: the DPI of the WebView2 child windows.
+        /// They follow the monitor the browser window is on, so this is
+        /// the authoritative "how big is one CSS pixel" value for the
+        /// surfaces.
+        fn bound_factor(&self) -> f64 {
+            webview_child_dpi(self.window_hwnd())
+                .map(|d| d as f64 / 96.0)
+                .unwrap_or_else(|| self.scale.max(0.5))
+        }
+
+        /// Layout of the two surfaces in *physical* pixels:
+        /// (UI strip, page area, whole window).
+        ///
+        /// Everything is computed from the physical window size, so the
+        /// surfaces end up exactly as large as the window no matter
+        /// which monitor it is on. Chrome's chrome strip is measured in
+        /// CSS pixels of the UI surface, which are `scale` physical
+        /// pixels each.
+        fn surface_layout(&self) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+            let phys_w = self.phys_w.max(1) as i32;
+            let phys_h = self.phys_h.max(1) as i32;
+            let chrome_phys = ((self.chrome_height() as f64 * self.scale).round() as i32)
+                .min(phys_h)
+                .max(0);
+            let page_h = (phys_h - chrome_phys).max(1);
+            let ui = (0, 0, phys_w, chrome_phys.max(1));
+            let page = (0, chrome_phys, phys_w, page_h);
+            let full = (0, 0, phys_w, phys_h);
+            (ui, page, full)
+        }
+
+        /// Re-derive the surface geometry from the window's *current*
+        /// physical size and DPI scale and re-apply it to every
+        /// WebView2 surface. Returns true when something changed.
+        ///
+        /// The browser window can be resized, maximised or dragged to
+        /// another monitor at any time, and the events tao delivers for
+        /// that are not reliable: a resize can arrive carrying the
+        /// *previous* monitor's scale factor, and a DPI change is only
+        /// reported to the top-level window (never to the WebView2
+        /// children). Treating the physical window size as the source
+        /// of truth and re-applying it whenever it differs is what
+        /// keeps the page surface exactly as large as the window —
+        /// otherwise the page renders magnified inside a stale surface
+        /// and the rest of the window stays unpainted grey.
+        fn sync_geometry(&mut self) -> bool {
+            let scale = self.window.scale_factor();
+            let size = self.window.inner_size();
+            let (pw, ph) = (size.width.max(1), size.height.max(1));
+            // A minimized window reports a tiny placeholder size
+            // (288x35 at 200%); adopting it as the real size collapsed
+            // the whole browser. Ignore geometry while minimized and
+            // ignore absurd sizes outright — the next real resize
+            // event re-syncs from the true size.
+            if self.window.is_minimized() || pw < 100 || ph < 100 {
+                return false;
+            }
+            let prev_scale = self.scale;
+            let scale_changed = (scale - self.scale).abs() > 0.001;
+            let size_changed = pw != self.phys_w || ph != self.phys_h;
+            // The WebView2 children report their own DPI, and it can
+            // change (a monitor with a different scale) without the
+            // window itself reporting a resize.
+            let bound = self.bound_factor();
+            let bound_changed = (bound - self.bound_scale).abs() > 0.001;
+            if !scale_changed && !size_changed && !bound_changed && !self.surfaces_drifted() {
+                return false;
+            }
+            self.bound_scale = bound;
+            let old_logical = (self.width, self.height);
+            self.scale = scale;
+            self.phys_w = pw;
+            self.phys_h = ph;
+            self.width = ((pw as f64 / scale).round().max(1.0)) as u32;
+            self.height = ((ph as f64 / scale).round().max(1.0)) as u32;
+            if scale_changed {
+                // The WebView2 children never see WM_DPICHANGED (the
+                // system only sends it to the top-level window), so
+                // they would keep rasterising with the old device
+                // scale factor.
+                notify_dpi_change(self.window_hwnd(), (scale * 96.0).round() as u32);
+                // The surfaces are laid out in physical pixels, so the
+                // monitor scale has to be applied as a zoom to get the
+                // device-independent layout Chrome shows.
+                self.apply_ui_zoom();
+                self.apply_page_zooms();
+                // A DPI change makes the system suggest a new *physical*
+                // rect, which changes the window's logical size (the
+                // window would jump in size when dragged to a monitor
+                // with a different scale). Chrome keeps the logical
+                // size across monitors, so do the same.
+                // Only "restore" when the size change is explained by
+                // the scale change alone (new logical is old logical
+                // times old scale / new scale) and the old size is
+                // sane; a genuine user resize or a transient bogus
+                // reading must never be overwritten.
+                let expect = prev_scale / scale;
+                let ratio_ok = expect > 0.0
+                    && old_logical.0 >= 640
+                    && old_logical.1 >= 420
+                    && ((self.width as f64 / old_logical.0 as f64 - expect).abs()
+                        < 0.1 * expect)
+                    && ((self.height as f64 / old_logical.1 as f64 - expect).abs()
+                        < 0.1 * expect);
+                if ratio_ok
+                    && (self.width != old_logical.0 || self.height != old_logical.1)
+                    && !self.window.is_maximized()
+                    && self.window.fullscreen().is_none()
+                {
+                    debug_log(&format!(
+                        "restore logical size {}x{} (was {}x{})",
+                        old_logical.0, old_logical.1, self.width, self.height
+                    ));
+                    let _ = self.window.set_inner_size(LogicalSize::new(
+                        old_logical.0 as f64,
+                        old_logical.1 as f64,
+                    ));
+                    let size = self.window.inner_size();
+                    if size.width >= 100 && size.height >= 100 {
+                        self.phys_w = size.width;
+                        self.phys_h = size.height;
+                        self.width = ((self.phys_w as f64 / scale).round().max(1.0)) as u32;
+                        self.height = ((self.phys_h as f64 / scale).round().max(1.0)) as u32;
+                    }
+                }
+            }
+            debug_log(&format!(
+                "geometry physical={}x{} scale={scale} logical={}x{}",
+                self.phys_w, self.phys_h, self.width, self.height
+            ));
+            self.layout();
+            true
+        }
+
+        /// True when a visible surface's actual child-window rect
+        /// differs from what layout() would set.
+        ///
+        /// wry installs a parent-window subclass that resets a
+        /// controller to full-window bounds on WM_SIZE, and that
+        /// message can arrive *after* our own layout pass with no
+        /// further Resize event following — leaving the page surface
+        /// stretched over the whole window (chrome strip intact,
+        /// page covering it in the controller but clipped by the
+        /// strip window). Comparing the real rects is the only
+        /// reliable detector; the watchdog then re-applies layout.
+        fn surfaces_drifted(&self) -> bool {
+            fn drifted(
+                hwnd: Option<isize>,
+                parent: isize,
+                expected: (i32, i32, i32, i32),
+            ) -> bool {
+                let Some(hwnd) = hwnd else { return false };
+                let Some((x, y, w, h)) = child_client_rect(hwnd, parent) else {
+                    return false;
+                };
+                (x - expected.0).abs() > 2
+                    || (y - expected.1).abs() > 2
+                    || (w - expected.2).abs() > 2
+                    || (h - expected.3).abs() > 2
+            }
+            let (ui_rect, page_rect, full_rect) = self.surface_layout();
+            let fs_active = self.fullscreen_tab == Some(self.active_id);
+            let active_internal = self
+                .active_tab()
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
+            let parent = self.window_hwnd();
+            if fs_active {
+                if drifted(self.ui_hwnd, parent, (0, 0, 1, 1)) {
+                    return true;
+                }
+            } else if self.ui_expanded {
+                if drifted(self.ui_hwnd, parent, full_rect) {
+                    return true;
+                }
+            } else if drifted(
+                self.ui_hwnd,
+                parent,
+                if active_internal { full_rect } else { ui_rect },
+            ) {
+                return true;
+            }
+            if let Some(tab) = self.active_tab() {
+                if tab.internal.is_none() && tab.webview.is_some() {
+                    let expected = if fs_active { full_rect } else { page_rect };
+                    if drifted(tab.hwnd, parent, expected) {
+                        return true;
+                    }
+                }
+            }
+            false
         }
 
         /// Expand the UI webview to the full window (for popups/menus
@@ -891,12 +1278,8 @@ mod imp {
                 popup_log(&format!("expand: raised_ui={raised}"));
                 if let Some(ui) = &self.ui {
                     let _ = ui.set_visible(true);
-                    let _ = ui.set_bounds(Self::rect(
-                        0,
-                        0,
-                        self.width.max(1),
-                        self.height.max(1),
-                    ));
+                    let full = self.surface_layout().2;
+                    self.apply_surface(ui, self.ui_hwnd, full);
                 }
             } else {
                 self.ui_expanded = false;
@@ -919,7 +1302,7 @@ mod imp {
                 self.refresh_snapshot();
             }
             self.recompute_bookmark_bar();
-            let (w, h) = (self.width.max(1), self.height.max(1));
+            let (ui_rect, page_rect, full_rect) = self.surface_layout();
             // Fullscreen belongs to a single tab; activating or creating
             // any other tab (or closing/leaving it) exits fullscreen.
             if self.fullscreen_tab.is_some() && self.fullscreen_tab != Some(self.active_id) {
@@ -938,7 +1321,7 @@ mod imp {
                     // never intercept clicks meant for the page.
                     self.ui_expanded = false;
                     let _ = ui.set_visible(false);
-                    let _ = ui.set_bounds(Self::rect(0, 0, 1, 1));
+                    self.apply_surface(ui, self.ui_hwnd, (0, 0, 1, 1));
                 } else if self.ui_expanded {
                     // A popup/context menu is open: leave the expanded
                     // UI bounds alone (layout() must not collapse the
@@ -948,25 +1331,19 @@ mod imp {
                     debug_log("layout: UI bounds kept (popup expanded)");
                 } else {
                     let _ = ui.set_visible(true);
-                    let bounds = if active_internal {
-                        Self::rect(0, 0, w, h)
-                    } else {
-                        Self::rect(0, 0, w, self.chrome_height().min(h))
-                    };
-                    let _ = ui.set_bounds(bounds);
+                    let bounds = if active_internal { full_rect } else { ui_rect };
+                    self.apply_surface(ui, self.ui_hwnd, bounds);
                 }
             }
-            let page_y = self.chrome_height().min(h);
-            let page_h = h.saturating_sub(page_y);
             for tab in self.tabs.iter() {
                 if let Some(wv) = &tab.webview {
                     let visible = tab.id == self.active_id && tab.internal.is_none();
                     if visible {
                         let _ = wv.set_visible(true);
                         if fs_active {
-                            let _ = wv.set_bounds(Self::rect(0, 0, w, h));
+                            self.apply_surface(wv, tab.hwnd, full_rect);
                         } else {
-                            let _ = wv.set_bounds(Self::rect(0, page_y, w, page_h));
+                            self.apply_surface(wv, tab.hwnd, page_rect);
                         }
                     } else {
                         // Hidden tabs must never intercept input meant for
@@ -975,7 +1352,7 @@ mod imp {
                         // hit-testing during visibility transitions,
                         // causing phantom clicks in background tabs).
                         let _ = wv.set_visible(false);
-                        let _ = wv.set_bounds(Self::rect(0, 0, 1, 1));
+                        self.apply_surface(wv, tab.hwnd, (0, 0, 1, 1));
                     }
                 }
             }
@@ -1081,12 +1458,28 @@ mod imp {
                 "very_large" => 1.3,
                 _ => 1.0,
             };
-            if (zoom - self.ui_zoom_applied).abs() < f64::EPSILON {
+            let total = zoom;
+            if (total - self.ui_zoom_applied).abs() < f64::EPSILON {
                 return;
             }
             if let Some(ui) = &self.ui {
-                let _ = ui.zoom(zoom);
-                self.ui_zoom_applied = zoom;
+                let _ = ui.zoom(total);
+                self.ui_zoom_applied = total;
+            }
+        }
+
+        /// Effective zoom of a page surface.
+        fn page_zoom(&self, user_zoom: f64) -> f64 {
+            user_zoom
+        }
+
+        /// Re-apply the zoom to every page surface (after a zoom
+        /// change).
+        fn apply_page_zooms(&mut self) {
+            for tab in self.tabs.iter() {
+                if let Some(wv) = &tab.webview {
+                    let _ = wv.zoom(tab.zoom);
+                }
             }
         }
 
@@ -1348,6 +1741,8 @@ mod imp {
                 }
                 match self.make_page_webview(id, &url) {
                     Ok((wv, fs)) => {
+                        let zoom = self.page_zoom(self.tabs.iter().find(|t| t.id == id).map(|t| t.zoom).unwrap_or(1.0));
+                        let _ = wv.zoom(zoom);
                         if let Some(tab) = self.tab_mut(id) {
                             tab.webview = Some(wv);
                             if let Some((core, token)) = fs {
@@ -1369,7 +1764,7 @@ mod imp {
             let proxy = self.proxy.clone();
             let mut ctx = self.web_context.borrow_mut();
             let builder = WebViewBuilder::new_with_web_context(&mut ctx)
-                .with_bounds(Self::rect(0, 0, self.width, self.chrome_height()))
+                .with_bounds(self.phys_rect_to_wry(self.surface_layout().0))
                 .with_url("app://localhost/index.html")
                 .with_custom_protocol("app".to_string(), move |_id, request| {
                     serve_app_request(request, profile_dir.as_deref())
@@ -1443,8 +1838,7 @@ mod imp {
             extensions_path: Option<&Path>,
             fallback_context: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
-            let page_y = self.chrome_height();
-            let page_h = self.height.saturating_sub(page_y);
+            let page_bounds = self.surface_layout().1;
             let navigated_proxy = self.proxy.clone();
             let title_proxy = self.proxy.clone();
             let load_proxy = self.proxy.clone();
@@ -1461,7 +1855,7 @@ mod imp {
                 self.page_web_context.borrow_mut()
             };
             let builder = WebViewBuilder::new_with_web_context(&mut ctx_guard)
-                .with_bounds(Self::rect(0, page_y, self.width, page_h))
+                .with_bounds(self.phys_rect_to_wry(page_bounds))
                 .with_url(url)
                 .with_initialization_script(PAGE_KEY_SCRIPT)
                 .with_navigation_handler(move |url: String| {
@@ -1605,6 +1999,7 @@ mod imp {
             let mut tab = Tab {
                 id,
                 webview: None,
+                hwnd: None,
                 title,
                 url,
                 loading: false,
@@ -1629,7 +2024,12 @@ mod imp {
                     jobs.push((id, u.clone(), 0));
                     tab.loading = true;
                 } else {
+                    let before_children = webview_child_handles(self.window_hwnd());
                     let (wv, fs) = self.make_page_webview(id, u)?;
+                    let hwnd = webview_child_handles(self.window_hwnd())
+                        .into_iter()
+                        .find(|h| !before_children.contains(h));
+                    tab.hwnd = hwnd;
                     tab.webview = Some(wv);
                     if let Some((core, token)) = fs {
                         tab.fs_core = Some(core);
@@ -2023,8 +2423,9 @@ mod imp {
                 (tab.zoom + delta).clamp(0.25, 5.0)
             };
             let zoom = tab.zoom;
+            let effective = zoom;
             if let Some(wv) = &tab.webview {
-                let _ = wv.zoom(zoom);
+                let _ = wv.zoom(effective);
             }
             self.push_state();
         }
@@ -2034,6 +2435,9 @@ mod imp {
             let value: Value = serde_json::from_str(body)
                 .map_err(|e| format!("bad IPC message: {e}"))?;
             let cmd = value["cmd"].as_str().unwrap_or("");
+            if matches!(cmd, "minimize" | "toggle-maximize" | "drag") {
+                debug_log(&format!("ipc {cmd}"));
+            }
             match cmd {
                 "ready" => self.push_state(),
                 "debug" => {
@@ -3013,8 +3417,10 @@ mod imp {
         // requested logical size may be clamped to the work area, and
         // laying out at the requested size would overflow the window.
         let scale = window.scale_factor();
-        let logical = window.inner_size().to_logical::<u32>(scale);
+        let physical = window.inner_size();
+        let logical = physical.to_logical::<u32>(scale);
         let (init_width, init_height) = (logical.width.max(1), logical.height.max(1));
+        let (init_phys_w, init_phys_h) = (physical.width.max(1), physical.height.max(1));
         debug_log(&format!(
             "startup scale={scale} physical={:?} logical={init_width}x{init_height}",
             window.inner_size()
@@ -3037,6 +3443,7 @@ mod imp {
         let mut app = App {
             window,
             ui: None,
+        ui_hwnd: None,
             tabs: Vec::new(),
             active_id: 0,
             next_id: 1,
@@ -3063,6 +3470,10 @@ mod imp {
             ui_zoom_applied: -1.0,
             width: init_width,
             height: init_height,
+            phys_w: init_phys_w,
+            phys_h: init_phys_h,
+            bound_scale: 0.0,
+            scale,
             bookmark_bar_visible: true,
             proxy: proxy.clone(),
             initialized: false,
@@ -3124,6 +3535,23 @@ mod imp {
             });
         }
 
+        // Geometry watchdog: window resize / DPI changes do not always
+        // reach us as window events (the system only reports DPI
+        // changes to the top-level window, and a resize can arrive
+        // with the previous monitor's scale factor). This polls the
+        // window's real size and scale twice a second and re-applies
+        // the surface layout whenever they drift, so the page always
+        // fills the window exactly.
+        {
+            let geom_proxy = proxy.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if geom_proxy.send_event(UserEvent::GeomTick).is_err() {
+                    break;
+                }
+            });
+        }
+
         // Runtime extension execution in WebView2 (via wry's
         // AddBrowserExtension) is ON by default: enabled MV3 extensions
         // are staged as real copies (see profile_sync::stage_extensions)
@@ -3160,8 +3588,12 @@ mod imp {
         ));
 
         debug_log("before make_ui_webview");
+        let before_children = webview_child_handles(app.window_hwnd());
         app.ui = Some(app.make_ui_webview(profile_dir)?);
-        debug_log("ui webview created");
+        app.ui_hwnd = webview_child_handles(app.window_hwnd())
+            .into_iter()
+            .find(|h| !before_children.contains(h));
+        debug_log(&format!("ui webview created hwnd={:?}", app.ui_hwnd));
 
         // NOTE: initial tabs are created inside the event loop (on the
         // Init event below), not here. Creating a second WebView before
@@ -3277,29 +3709,36 @@ mod imp {
                     event: WindowEvent::Resized(size),
                     ..
                 } => {
+                    // The payload can carry the *previous* monitor's
+                    // scale factor while the window is moving between
+                    // DPI contexts, so never trust it for the layout:
+                    // re-derive everything from the window itself.
                     let scale = app.window.scale_factor();
                     let logical = size.to_logical::<u32>(scale);
-                    app.width = logical.width.max(1);
-                    app.height = logical.height.max(1);
                     debug_log(&format!(
                         "resized physical={size:?} scale={scale} logical={}x{}",
-                        app.width, app.height
+                        logical.width, logical.height
                     ));
-                    app.layout();
+                    app.sync_geometry();
                     app.push_state();
                 }
                 Event::WindowEvent {
                     event: WindowEvent::ScaleFactorChanged { .. },
                     ..
                 } => {
-                    // Window moved to a monitor with a different DPI scale:
-                    // re-derive logical size and re-layout all surfaces.
-                    let scale = app.window.scale_factor();
-                    let logical = app.window.inner_size().to_logical::<u32>(scale);
-                    app.width = logical.width.max(1);
-                    app.height = logical.height.max(1);
-                    app.layout();
+                    // Window moved to a monitor with a different DPI
+                    // scale: re-derive the logical size and re-layout
+                    // every surface.
+                    app.sync_geometry();
                     app.push_state();
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::Moved(_),
+                    ..
+                } => {
+                    // Dragging the window to another monitor changes the
+                    // DPI scale even when the size stays the same.
+                    app.sync_geometry();
                 }
                 Event::WindowEvent {
                     event: WindowEvent::CursorMoved { position, .. },
@@ -3308,6 +3747,10 @@ mod imp {
                     let scale = app.window.scale_factor();
                     let logical = position.to_logical::<f64>(scale);
                     app.cursor_logical = Some((logical.x, logical.y));
+                    // Cheap safety net: a resize/DPI change whose event
+                    // never arrived (or arrived with stale values) is
+                    // picked up here.
+                    app.sync_geometry();
                 }
                 Event::WindowEvent {
                     event: WindowEvent::MouseWheel { delta, .. },
@@ -3589,6 +4032,9 @@ mod imp {
                         app.begin_ext_recreate();
                     }
                     app.push_state();
+                }
+                Event::UserEvent(UserEvent::GeomTick) => {
+                    app.sync_geometry();
                 }
                 Event::UserEvent(UserEvent::IdleTick) => {
                     if app.local.memory_saver.unwrap_or(true)
