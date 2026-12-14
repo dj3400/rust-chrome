@@ -106,6 +106,16 @@ mod imp {
         const a = t && t.closest ? t.closest('a[href]') : null;
         return a && a.href && !a.href.startsWith('javascript:') ? a.href : null;
       };
+      document.addEventListener('contextmenu', (e) => {
+        // Replace WebView2's default menu (unreliable here: it could
+        // swallow the right-click / activate its first item) with the
+        // UI's own Chrome-style context menu.
+        e.preventDefault();
+        window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu', x: e.clientX, y: e.clientY, href: linkHref(e.target) || '' }));
+      }, true);
+      document.addEventListener('mousedown', (e) => {
+        if (e.button >= 1) window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'mousedown button=' + e.button + ' href=' + (linkHref(e.target) || '') }));
+      }, true);
       document.addEventListener('click', (e) => {
         if (!e.ctrlKey && !e.metaKey) return;
         const href = linkHref(e.target);
@@ -261,6 +271,11 @@ mod imp {
         base_snapshot: SyncSnapshot,
         snapshot_version: u64,
         last_push_sig: std::cell::RefCell<String>,
+        /// Recorded-history edits await a throttled save + lazy
+        /// snapshot refresh (merging/saving/repushing the whole
+        /// overlay on every navigation made long sessions crawl).
+        history_dirty: bool,
+        last_state_save_unix: i64,
         local: LocalState,
         profile_dir: Option<PathBuf>,
         extensions_path: Option<PathBuf>,
@@ -330,6 +345,53 @@ mod imp {
         fn SetEvent(h_event: *const std::ffi::c_void) -> i32;
         fn WaitForSingleObject(h_handle: *const std::ffi::c_void, dw_milliseconds: u32) -> u32;
         fn GetLastError() -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+        fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(
+            u_format: u32,
+            h_mem: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    /// Put text on the Windows clipboard (CF_UNICODETEXT) for the
+    /// context-menu Copy actions.
+    fn set_clipboard_text(text: &str) {
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return;
+            }
+            let _ = EmptyClipboard();
+            let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+            if !mem.is_null() {
+                let dst = GlobalLock(mem) as *mut u16;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    GlobalUnlock(mem);
+                    // On success the clipboard owns the memory.
+                    if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                        GlobalFree(mem);
+                    }
+                } else {
+                    GlobalFree(mem);
+                }
+            }
+            CloseClipboard();
+        }
     }
 
     /// Claim single-instance ownership. Some(event) = primary instance
@@ -654,7 +716,36 @@ mod imp {
             }
         }
 
+        /// Expand the UI webview to the full window (for popups/menus
+        /// that extend below the chrome strip) or restore via layout().
+        fn set_ui_expanded(&mut self, expanded: bool) {
+            if expanded {
+                if let Some(ui) = &self.ui {
+                    let _ = ui.set_visible(true);
+                    let _ = ui.set_bounds(Self::rect(
+                        0,
+                        0,
+                        self.width.max(1),
+                        self.height.max(1),
+                    ));
+                }
+            } else {
+                self.layout();
+            }
+        }
+
         fn layout(&mut self) {
+            // Lazy history refresh: navigation only marks the overlay
+            // dirty now; merge the snapshot when the History page is
+            // actually on screen (was: full merge+save per navigation).
+            if self.history_dirty
+                && self
+                    .active_tab()
+                    .map(|t| t.internal.as_deref() == Some("history"))
+                    .unwrap_or(false)
+            {
+                self.refresh_snapshot();
+            }
             self.recompute_bookmark_bar();
             let (w, h) = (self.width.max(1), self.height.max(1));
             // Fullscreen belongs to a single tab; activating or creating
@@ -779,6 +870,7 @@ mod imp {
             // preference edit, so it must stay cheap (no file I/O).
             self.snapshot =
                 profile_sync::merge_local_snapshot(&self.base_snapshot, &self.local);
+            self.history_dirty = false;
             self.snapshot_version += 1;
             self.recompute_bookmark_bar();
         }
@@ -845,13 +937,50 @@ mod imp {
                     )
                 })
                 .collect();
-            self.local.session_active = kept
+            let active_pos = kept
                 .iter()
                 .position(|(id, _)| *id == self.active_id)
                 .unwrap_or(0);
-            self.local.session_tabs = kept.into_iter().map(|(_, tab)| tab).collect();
+            let new_tabs: Vec<profile_sync::SessionTab> =
+                kept.into_iter().map(|(_, tab)| tab).collect();
+            let unchanged = self.local.session_active == active_pos
+                && self.local.session_tabs.len() == new_tabs.len()
+                && self
+                    .local
+                    .session_tabs
+                    .iter()
+                    .zip(new_tabs.iter())
+                    .all(|(a, b)| a.url == b.url && a.internal == b.internal);
+            if unchanged {
+                // SPA navigations call this constantly; the session
+                // did not change, so skip rewriting the overlay file.
+                return;
+            }
+            self.local.session_active = active_pos;
+            self.local.session_tabs = new_tabs;
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("session persist failed: {e}"));
+            } else {
+                self.last_state_save_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(self.last_state_save_unix);
+            }
+        }
+
+        /// Save the overlay at most every ~20 seconds (used by the
+        /// per-navigation history recording path).
+        fn maybe_save_state_throttled(&mut self) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if now - self.last_state_save_unix >= 20 {
+                if let Err(e) = profile_sync::save_local_state(&self.local) {
+                    debug_log(&format!("throttled state save failed: {e}"));
+                } else {
+                    self.last_state_save_unix = now;
+                }
             }
         }
 
@@ -878,8 +1007,8 @@ mod imp {
                         last.title = title.to_string();
                     }
                     last.unix = now;
-                    let _ = profile_sync::save_local_state(&self.local);
-                    self.refresh_snapshot();
+                    self.history_dirty = true;
+                    self.maybe_save_state_throttled();
                     return;
                 }
             }
@@ -893,13 +1022,14 @@ mod imp {
                 let excess = self.local.recorded_history.len() - MAX_VISITS;
                 self.local.recorded_history.drain(0..excess);
             }
-            if let Err(e) = profile_sync::save_local_state(&self.local) {
-                debug_log(&format!("visit record failed: {e}"));
-            }
-            // Cheap merge-only refresh (no History DB copy — that
-            // lives in the cached base snapshot): keeps the History
-            // page current without freezing the UI on navigation.
-            self.refresh_snapshot();
+            // Deferred (was: full merge + state-file rewrite + full
+            // snapshot push to JS on EVERY navigation, incl. SPA
+            // pushState — cost grew with recorded_history, so long
+            // sessions progressively crawled). The History page
+            // refreshes lazily in layout(); the file saves at most
+            // every ~20s here (persist_session also saves it).
+            self.history_dirty = true;
+            self.maybe_save_state_throttled();
         }
 
         /// Update the title of the most recently recorded visit (page
@@ -911,8 +1041,8 @@ mod imp {
             if let Some(last) = self.local.recorded_history.last_mut() {
                 if last.url == url && last.title != title {
                     last.title = title.to_string();
-                    let _ = profile_sync::save_local_state(&self.local);
-                    self.refresh_snapshot();
+                    self.history_dirty = true;
+                    self.maybe_save_state_throttled();
                 }
             }
         }
@@ -1322,6 +1452,33 @@ mod imp {
         }
 
         /// Close a tab; returns true when it was the last one (exit app).
+        fn close_other_tabs(&mut self, keep_id: u64) {
+            let ids: Vec<u64> = self
+                .tabs
+                .iter()
+                .map(|t| t.id)
+                .filter(|id| *id != keep_id)
+                .collect();
+            for id in ids {
+                self.close_tab(id);
+            }
+            self.persist_session();
+            self.push_state();
+        }
+
+        fn duplicate_tab(&mut self, id: u64) {
+            let init = self.tabs.iter().find(|t| t.id == id).map(|tab| {
+                if let Some(kind) = &tab.internal {
+                    TabInit::Internal(kind.clone())
+                } else {
+                    TabInit::Web(tab.url.clone())
+                }
+            });
+            if let Some(init) = init {
+                let _ = self.create_tab(init);
+            }
+        }
+
         fn close_tab(&mut self, id: u64) -> bool {
             let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
                 return false;
@@ -1582,6 +1739,13 @@ mod imp {
                                 tab.history.truncate(keep);
                                 tab.history.push(url.to_string());
                                 tab.hist_index = Some(tab.history.len() - 1);
+                                // Cap per-tab stacks (sites that pushState
+                                // on scroll otherwise grow them unbounded).
+                                while tab.history.len() > 300 {
+                                    tab.history.remove(0);
+                                    tab.hist_index =
+                                        tab.hist_index.map(|i| i.saturating_sub(1));
+                                }
                             }
                         }
                     }
@@ -1705,6 +1869,17 @@ mod imp {
                         self.set_tab_fullscreen(id, true);
                     }
                 }
+                "popup-open" => {
+                    self.set_ui_expanded(true);
+                }
+                "popup-closed" => {
+                    self.set_ui_expanded(false);
+                }
+                "mouse-debug" => {
+                    if let Some(m) = value["msg"].as_str() {
+                        debug_log(&format!("ui-mouse {m}"));
+                    }
+                }
                 "stop" => {
                     if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.evaluate_script("window.stop()");
@@ -1778,6 +1953,33 @@ mod imp {
                     let title = value["title"].as_str().unwrap_or("").to_string();
                     if !url.is_empty() {
                         self.toggle_bookmark(&url, &title);
+                    }
+                }
+                "copy-text" => {
+                    if let Some(t) = value["text"].as_str() {
+                        set_clipboard_text(t);
+                    }
+                }
+                "close-other-tabs" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        self.close_other_tabs(id);
+                    }
+                }
+                "duplicate-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        self.duplicate_tab(id);
+                    }
+                }
+                "reload-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        if let Some(wv) = self
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == id)
+                            .and_then(|t| t.webview.as_ref())
+                        {
+                            let _ = wv.reload();
+                        }
                     }
                 }
                 "delete-bookmark" => {
@@ -2198,6 +2400,31 @@ mod imp {
                 ));
                 return;
             }
+            if value["cmd"].as_str() == Some("context-menu") {
+                debug_log(&format!(
+                    "context-menu tab={tab_id} x={} y={} href={}",
+                    value["x"].as_f64().unwrap_or(0.0),
+                    value["y"].as_f64().unwrap_or(0.0),
+                    value["href"].as_str().unwrap_or("")
+                ));
+                // Page coords -> UI coords (page viewport starts below
+                // the chrome strip).
+                let x = value["x"].as_f64().unwrap_or(0.0);
+                let y = value["y"].as_f64().unwrap_or(0.0) + self.chrome_height() as f64;
+                let href = value["href"].as_str().unwrap_or("").to_string();
+                // Expand the UI layer full-window FIRST so the menu
+                // (rendered in the UI webview) is not clipped to the
+                // chrome strip — it gets restored on popup-closed.
+                self.set_ui_expanded(true);
+                if let Some(ui) = &self.ui {
+                    let script = format!(
+                        "window.__rustChromeContextMenu && window.__rustChromeContextMenu({x:.1},{y:.1},{})",
+                        serde_json::to_string(&href).unwrap_or_else(|_| "\"\"".to_string())
+                    );
+                    let _ = ui.evaluate_script(&script);
+                }
+                return;
+            }
             if value["cmd"].as_str() == Some("fullscreen") {
                 let active = value["active"].as_bool().unwrap_or(false);
                 if let Some(t) = self.tab_mut(tab_id) {
@@ -2415,6 +2642,8 @@ mod imp {
             base_snapshot,
             snapshot_version: 1,
             last_push_sig: std::cell::RefCell::new(String::new()),
+            history_dirty: false,
+            last_state_save_unix: 0,
             local,
             profile_dir: profile_dir.clone(),
             extensions_path: None,
@@ -2452,13 +2681,22 @@ mod imp {
             let sync_proxy = proxy.clone();
             std::thread::spawn(move || {
                 let mut last_sig = String::new();
+                let mut candidate_sig = String::new();
+                let mut stable_polls = 0u32;
                 loop {
-                    // Cheap signature first (file stats + overlay
-                    // fingerprint): only pay for a full snapshot build
-                    // (History DB copy + parse) when something that the
-                    // snapshot depends on actually changed.
+                    // Cheap signature first (file stats): only pay for
+                    // a full snapshot build (History DB copy + parse)
+                    // once Chrome's files have SETTLED — real Chrome
+                    // touches Preferences/History mtimes in bursts,
+                    // and rebuilding on every burst spiked CPU jank.
                     let sig = profile_sync::chrome_signature();
-                    if sig != last_sig {
+                    if sig == candidate_sig {
+                        stable_polls += 1;
+                    } else {
+                        candidate_sig = sig.clone();
+                        stable_polls = 1;
+                    }
+                    if stable_polls >= 2 && sig != last_sig {
                         last_sig = sig;
                         let snapshot = profile_sync::collect_base_snapshot();
                         if sync_proxy.send_event(UserEvent::ProfileSync(
@@ -2833,6 +3071,11 @@ mod imp {
                                     tab.history.truncate(keep);
                                     tab.history.push(url.clone());
                                     tab.hist_index = Some(tab.history.len() - 1);
+                                    while tab.history.len() > 300 {
+                                        tab.history.remove(0);
+                                        tab.hist_index =
+                                            tab.hist_index.map(|i| i.saturating_sub(1));
+                                    }
                                 }
                             }
                         }
@@ -2891,6 +3134,11 @@ mod imp {
                         path: Some(path.display().to_string()),
                         status: "downloading".to_string(),
                     });
+                    // Cap the list (oldest first) so long sessions do
+                    // not grow it — and every push_state payload — forever.
+                    while app.downloads.len() > 50 {
+                        app.downloads.remove(0);
+                    }
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::DownloadDone {

@@ -274,7 +274,10 @@ pub fn save_local_state(state: &LocalState) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let text = serde_json::to_string_pretty(state)
+    // Compact (not pretty): this file is rewritten on session/history
+    // changes, and thousands of recorded visits made pretty-printing
+    // a measurable per-navigation cost.
+    let text = serde_json::to_string(state)
         .map_err(|e| format!("cannot serialise local sync state: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)

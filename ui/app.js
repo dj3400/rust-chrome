@@ -324,6 +324,7 @@ function renderTabs() {
       <button class="tab-close" title="Close tab" aria-label="Close tab">${icon("close", 14)}</button>`;
     let justDragged = false;
     el.addEventListener("click", (e) => {
+      if (e.button !== 0) return; // right/middle clicks must never activate a tab
       if (justDragged) return; // drop from a drag is not an activation click
       if (e.target.closest(".tab-close")) return;
       send({ cmd: "activate-tab", id: tab.id });
@@ -502,6 +503,7 @@ function bookmarkBarItem(node) {
   const el = document.createElement("button");
   el.className = "bb-item";
   el.dataset.bbNode = "1";
+  el._bmNode = node;
   if (node.type === "folder") {
     el.innerHTML = `<span class="bb-label">${esc(node.name)}</span><svg class="caret" viewBox="0 0 24 24"><path d="${PATHS.chevronDown}"/></svg>`;
     el.addEventListener("click", (e) => showFolderMenu([node], e.currentTarget));
@@ -509,6 +511,7 @@ function bookmarkBarItem(node) {
     el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(node.name))}</span>`;
     el.title = node.name;
     el.addEventListener("click", (e) => {
+      if (e.button !== 0) return; // right/middle clicks must never navigate
       if (e.ctrlKey || e.metaKey) send({ cmd: "open-tab-bg", url: node.url });
       else send({ cmd: "navigate", url: node.url });
     });
@@ -574,8 +577,10 @@ function setStatus(text) {
 let popupAnchorCleanup = null;
 function closePopup() {
   const p = $("#menu-popup");
+  const wasOpen = !p.hidden;
   p.hidden = true;
   p.innerHTML = "";
+  if (wasOpen) send({ cmd: "popup-closed" });
   if (popupAnchorCleanup) {
     popupAnchorCleanup();
     popupAnchorCleanup = null;
@@ -591,13 +596,15 @@ function openPopup(html, anchorEl, alignRight) {
   x = Math.max(4, Math.min(x, window.innerWidth - pw - 4));
   p.style.left = x + "px";
   p.style.top = (r.bottom + 4) + "px";
+  send({ cmd: "popup-open" });
   const onDown = (e) => {
     if (!p.contains(e.target) && e.target !== anchorEl && !anchorEl.contains(e.target)) {
       closePopup();
     }
   };
   const onKey = (e) => { if (e.key === "Escape") closePopup(); };
-  const onResize = () => closePopup();
+  const openedAt = Date.now();
+  const onResize = () => { if (Date.now() - openedAt > 600) closePopup(); };
   setTimeout(() => {
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
@@ -790,6 +797,25 @@ document.addEventListener("click", (e) => {
       break;
     case "download-open-folder":
       if (arg) send({ cmd: "open-path", path: arg });
+      break;
+    case "ctx-open-tab-bg": send({ cmd: "open-tab-bg", url: arg }); break;
+    case "ctx-open-tab": send({ cmd: "open-tab", url: arg }); break;
+    case "ctx-copy": send({ cmd: "copy-text", text: arg }); break;
+    case "ctx-back": send({ cmd: "back" }); break;
+    case "ctx-forward": send({ cmd: "forward" }); break;
+    case "ctx-reload": send({ cmd: "reload" }); break;
+    case "ctx-close-tab": send({ cmd: "close-tab", id: arg }); break;
+    case "ctx-close-others": send({ cmd: "close-other-tabs", id: arg }); break;
+    case "ctx-duplicate-tab": send({ cmd: "duplicate-tab", id: arg }); break;
+    case "ctx-reload-tab": send({ cmd: "reload-tab", id: arg }); break;
+    case "ctx-bm-open-all": {
+      for (const child of flattenBookmarks(arg.children || [])) {
+        if (child.url) send({ cmd: "open-tab-bg", url: child.url });
+      }
+      break;
+    }
+    case "ctx-bm-delete":
+      send({ cmd: "delete-bookmark", guid: arg.guid, url: arg.url, local: false });
       break;
   }
 });
@@ -1821,6 +1847,7 @@ document.addEventListener("mousemove", (e) => {
   send({ cmd: "hit-test", kind: "move", x: e.clientX, y: e.clientY });
 });
 document.addEventListener("mousedown", (e) => {
+  if (e.button >= 1) send({ cmd: "mouse-debug", msg: "ui mousedown button=" + e.button + " target=" + (e.target.className || e.target.id || e.target.tagName) });
   if (e.button !== 0) return;
   if (e.target.closest("button, input, .tab, #menu-popup, #omnibox, select, .switch, a")) return;
   const x = e.clientX, y = e.clientY;
@@ -1830,6 +1857,120 @@ document.addEventListener("mousedown", (e) => {
     e.stopPropagation();
     send({ cmd: "hit-test", kind: "down", x, y });
   }
+}, true);
+
+document.addEventListener("contextmenu", (e) => {
+  const tabEl = e.target.closest(".tab");
+  const bmEl = e.target.closest(".bb-item");
+  if (tabEl) {
+    e.preventDefault();
+    showTabContextMenu(Number(tabEl.dataset.tabId), e.clientX, e.clientY);
+    return;
+  }
+  if (bmEl && bmEl._bmNode) {
+    e.preventDefault();
+    showBookmarkContextMenu(bmEl._bmNode, e.clientX, e.clientY);
+    return;
+  }
+  if (e.target.closest("input, textarea, select")) return; // keep native editing menu
+  e.preventDefault(); // Chrome UI has no default menu; don't let WebView2's show
+}, true);
+
+function openContextPopup(html, x, y) {
+  closePopup();
+  const p = $("#menu-popup");
+  p.innerHTML = html;
+  p.hidden = false;
+  send({ cmd: "popup-open" });
+  const applyPos = () => {
+    const pw = p.offsetWidth || 260;
+    const ph = p.offsetHeight || 200;
+    p.style.left = Math.max(4, Math.min(x, window.innerWidth - pw - 4)) + "px";
+    p.style.top = Math.max(4, Math.min(y, window.innerHeight - ph - 4)) + "px";
+  };
+  applyPos();
+  // The host expands the UI webview to full-window height for menus;
+  // once that lands the viewport height is correct — re-clamp so the
+  // menu sits at the cursor instead of the top of the chrome strip.
+  setTimeout(() => { if (!p.hidden) applyPos(); }, 40);
+  setTimeout(() => { if (!p.hidden) applyPos(); }, 180);
+  const onDown = (ev) => {
+    if (!p.contains(ev.target)) closePopup();
+  };
+  const onKey = (ev) => { if (ev.key === "Escape") closePopup(); };
+  const openedAt = Date.now();
+  const onResize = () => { if (Date.now() - openedAt > 600) closePopup(); };
+  setTimeout(() => {
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
+  }, 0);
+  popupAnchorCleanup = () => {
+    document.removeEventListener("mousedown", onDown, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", onResize);
+  };
+  return p;
+}
+
+function ctxDisabledItem(iconName, label) {
+  return `<div class="menu-item disabled">${iconName ? icon(iconName, 18) : ""}<span class="menu-label">${esc(label)}</span></div>`;
+}
+
+function showTabContextMenu(id, x, y) {
+  if (!id) return;
+  const many = (S.tabs || []).length > 1;
+  const html = `
+    ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
+    <div class="menu-separator"></div>
+    ${menuItem("restoreIcon", "Duplicate tab", "ctx-duplicate-tab", id)}
+    ${menuItem("reload", "Reload tab", "ctx-reload-tab", id)}
+    <div class="menu-separator"></div>
+    ${menuItem("close", "Close tab", "ctx-close-tab", id, "Ctrl+W")}
+    ${many ? menuItem("close", "Close other tabs", "ctx-close-others", id) : ctxDisabledItem("close", "Close other tabs")}`;
+  openContextPopup(html, x, y);
+}
+
+function showBookmarkContextMenu(node, x, y) {
+  const guid = node.guid || node.id || "";
+  let html = "";
+  if (node.type === "folder") {
+    html += menuItem("folder", "Open all bookmarks", "ctx-bm-open-all", node);
+    html += `<div class="menu-separator"></div>`;
+  } else {
+    html += menuItem("plus", "Open in new tab", "ctx-open-tab-bg", node.url);
+    html += menuItem("restoreIcon", "Open in new window", "ctx-open-tab", node.url);
+    html += `<div class="menu-separator"></div>`;
+    html += menuItem("external", "Copy link address", "ctx-copy", node.url);
+    html += `<div class="menu-separator"></div>`;
+  }
+  html += menuItem("trash", "Delete bookmark", "ctx-bm-delete", { guid, url: node.url || "" });
+  openContextPopup(html, x, y);
+}
+
+window.__rustChromeContextMenu = (x, y, href) => {
+  send({ cmd: "mouse-debug", msg: "ctxmenu fn x=" + x + " y=" + y + " href=" + href });
+  const tab = activeTab();
+  if (!tab) return;
+  let html = "";
+  if (href) {
+    html += menuItem("plus", "Open link in new tab", "ctx-open-tab-bg", href);
+    html += menuItem("restoreIcon", "Open link in new window", "ctx-open-tab", href);
+    html += `<div class="menu-separator"></div>`;
+    html += menuItem("external", "Copy link address", "ctx-copy", href);
+    html += `<div class="menu-separator"></div>`;
+  }
+  html += tab.can_back ? menuItem("back", "Back", "ctx-back", null, "Alt+Left") : ctxDisabledItem("back", "Back");
+  html += tab.can_forward ? menuItem("fwd", "Forward", "ctx-forward", null, "Alt+Right") : ctxDisabledItem("fwd", "Forward");
+  html += menuItem("reload", "Reload", "ctx-reload", null, "Ctrl+R");
+  if (!href && tab.url) {
+    html += `<div class="menu-separator"></div>`;
+    html += menuItem("globe", "Copy page URL", "ctx-copy", tab.url);
+  }
+  openContextPopup(html, x, y);
+};
+document.addEventListener("click", (e) => {
+  if (e.button !== 0) send({ cmd: "mouse-debug", msg: "ui click button=" + e.button + " target=" + (e.target.className || e.target.id || e.target.tagName) });
 }, true);
 
 /* ------------------------------------------------------------- keyboard */
