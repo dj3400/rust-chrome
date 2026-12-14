@@ -137,7 +137,24 @@ creation — and staged extensions are real **copies**, not junctions
 into Chrome's locked profile (loads through junctions silently fail).
 Copies are reused while their manifest is unchanged, so only the first
 launch (or an extension update) pays the copy cost (~270 MB here).
-`CHROME_RUST_NO_EXTENSIONS=1` (or `CHROME_RUST_EXT_RUNTIME=0`) disables
+
+**Site access.** Chrome remembers the *optional* host permissions the
+user granted an extension (e.g. Teleparty was granted `*://*/*` so it can
+script video pages) in the profile's `Secure Preferences`. WebView2
+installs each staged extension from scratch and knows nothing about
+those grants, so an extension like Teleparty loaded without site access
+and silently did nothing — no chat, no playback sync. The staging step
+therefore mirrors Chrome's granted host permissions into the staged
+manifest as required `host_permissions` (and drops them from
+`optional_host_permissions`, since a pattern may not be both), so
+WebView2 grants them at install time. With that in place Teleparty
+detects the browser, injects its content script into Netflix/YouTube
+pages and completes the "Join the Party" flow.
+
+`CHROME_RUST_CDP_PORT=<port>` exposes the page webviews through the
+DevTools protocol (Chrome DevTools/`.json/list` on that port) — used to
+verify extension behaviour (content scripts running, service-worker
+errors). `CHROME_RUST_NO_EXTENSIONS=1` (or `CHROME_RUST_EXT_RUNTIME=0`) disables
 runtime loading while keeping the synced UI management;
 `CHROME_RUST_EXT_TEST_ID=<id>` loads only one extension,
 `CHROME_RUST_EXT_PATH=<dir>` loads a specific folder.

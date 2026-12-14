@@ -666,6 +666,94 @@ fn extension_states(profile_dir: &Path) -> HashMap<String, bool> {
     map
 }
 
+/// Optional *host* permissions the user granted to extensions in Chrome
+/// (e.g. Teleparty was granted "*://*/*" so it can script video pages).
+///
+/// Chrome remembers those grants in the profile, but WebView2 installs
+/// each staged extension from scratch and knows nothing about them, so
+/// an extension that relies on a granted host permission (Teleparty,
+/// ad blockers, "site access" extensions) silently loses the ability to
+/// inject its scripts into pages. Reading the grants here lets us mirror
+/// them into the staged manifest as required `host_permissions`.
+fn extension_granted_hosts(profile_dir: &Path) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let Some(sp) = read_json_file(&profile_dir.join("Secure Preferences")) else {
+        return map;
+    };
+    let Some(settings) = sp["extensions"]["settings"].as_object() else {
+        return map;
+    };
+    for (id, value) in settings {
+        let mut hosts: Vec<String> = Vec::new();
+        for key in ["granted_permissions", "active_permissions"] {
+            if let Some(arr) = value[key]["explicit_host"].as_array() {
+                for h in arr.iter().filter_map(|v| v.as_str()) {
+                    if !hosts.iter().any(|x| x == h) {
+                        hosts.push(h.to_string());
+                    }
+                }
+            }
+        }
+        if !hosts.is_empty() {
+            map.insert(id.clone(), hosts);
+        }
+    }
+    map
+}
+
+/// The manifest bytes the staged copy of an extension should have.
+///
+/// Identical to the source manifest unless the user granted the
+/// extension optional host permissions in Chrome: those grants are
+/// promoted to required `host_permissions` (and dropped from
+/// `optional_host_permissions`, since a pattern may not be both), so
+/// WebView2 grants them when it installs the staged extension.
+fn expected_manifest_bytes(src: &Path, granted: &[String]) -> Option<Vec<u8>> {
+    let raw = std::fs::read(src.join("manifest.json")).ok()?;
+    if granted.is_empty() {
+        return Some(raw);
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+
+    let existing: Vec<String> = value
+        .get("host_permissions")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut hosts = existing.clone();
+    let mut changed = false;
+    for g in granted {
+        if !hosts.iter().any(|x| x == g) {
+            hosts.push(g.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Some(raw);
+    }
+    hosts.sort();
+    hosts.dedup();
+    value["host_permissions"] = serde_json::Value::Array(
+        hosts
+            .iter()
+            .map(|h| serde_json::Value::String(h.clone()))
+            .collect(),
+    );
+    // A pattern must not be listed as both required and optional.
+    if let Some(arr) = value.get_mut("optional_host_permissions").and_then(|v| v.as_array_mut()) {
+        arr.retain(|v| {
+            let s = v.as_str().unwrap_or_default();
+            !granted.iter().any(|g| g == s)
+        });
+    }
+    serde_json::to_vec(&value).ok()
+}
+
 fn chrome_pinned_extensions(profile_dir: &Path) -> Vec<String> {
     if let Some(prefs) = read_json_file(&profile_dir.join("Preferences")) {
         if let Some(arr) = prefs["extensions"]["pinned_extensions"].as_array() {
@@ -770,18 +858,25 @@ pub fn stage_extensions(
             }
         }
     }
+    let granted_hosts = extension_granted_hosts(profile_dir);
     let mut staged = 0;
     for ext in &wanted {
         let Some(target) = extension_version_dir(profile_dir, &ext.id) else {
             continue;
         };
+        let granted = granted_hosts.get(&ext.id).cloned().unwrap_or_default();
         let dst = staging.join(&ext.id);
-        if staged_copy_current(&dst, &target) {
+        if staged_copy_current(&dst, &target, &granted) {
             staged += 1;
             continue;
         }
         remove_entry_safely(&dst);
         if copy_tree(&target, &dst) {
+            // Mirror Chrome's granted host permissions into the staged
+            // manifest so WebView2 grants them on install.
+            if let Some(bytes) = expected_manifest_bytes(&target, &granted) {
+                let _ = std::fs::write(dst.join("manifest.json"), bytes);
+            }
             staged += 1;
         }
     }
@@ -793,18 +888,19 @@ pub fn stage_extensions(
 }
 
 /// True when `dst` is a real (non-link) directory whose manifest.json
-/// is byte-identical to the source extension folder's manifest — i.e.
-/// the staged copy is current and can be reused as-is.
-fn staged_copy_current(dst: &Path, src: &Path) -> bool {
+/// matches what the staged copy should contain (the source manifest,
+/// with granted host permissions promoted) — i.e. the staged copy is
+/// current and can be reused as-is.
+fn staged_copy_current(dst: &Path, src: &Path, granted: &[String]) -> bool {
     let Ok(md) = std::fs::symlink_metadata(dst) else {
         return false;
     };
     if !md.is_dir() || md.file_type().is_symlink() {
         return false;
     }
-    let (Ok(a), Ok(b)) = (
+    let (Ok(a), Some(b)) = (
         std::fs::read(dst.join("manifest.json")),
-        std::fs::read(src.join("manifest.json")),
+        expected_manifest_bytes(src, granted),
     ) else {
         return false;
     };

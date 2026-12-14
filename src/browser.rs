@@ -1527,12 +1527,26 @@ mod imp {
                     .with_extensions_path(path.to_path_buf()),
                 None => builder,
             };
-            let builder = if self.local.hw_accel.unwrap_or(true) {
+            // Extra WebView2 process args. `--remote-debugging-port` (opt-in
+            // via CHROME_RUST_CDP_PORT) exposes the page webview through the
+            // DevTools protocol, which is how extension behaviour (content
+            // scripts running, errors from an extension's service worker) is
+            // inspected.
+            let mut extra_args: Vec<String> = Vec::new();
+            if !self.local.hw_accel.unwrap_or(true) {
+                extra_args.push("--use-angle=swiftshader".to_string());
+                extra_args.push("--autoplay-policy=no-user-gesture-required".to_string());
+            }
+            if let Some(port) = std::env::var_os("CHROME_RUST_CDP_PORT") {
+                extra_args.push(format!(
+                    "--remote-debugging-port={}",
+                    port.to_string_lossy()
+                ));
+            }
+            let builder = if extra_args.is_empty() {
                 builder
             } else {
-                builder.with_additional_browser_args(
-                    "--use-angle=swiftshader --autoplay-policy=no-user-gesture-required",
-                )
+                builder.with_additional_browser_args(extra_args.join(" "))
             };
             let webview = builder
                 .build(&self.window)
