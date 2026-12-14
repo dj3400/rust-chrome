@@ -276,6 +276,9 @@ mod imp {
         /// overlay on every navigation made long sessions crawl).
         history_dirty: bool,
         last_state_save_unix: i64,
+        /// True while a popup/context menu holds the UI layer expanded
+        /// full-window; layout() must not collapse it meanwhile.
+        ui_expanded: bool,
         local: LocalState,
         profile_dir: Option<PathBuf>,
         extensions_path: Option<PathBuf>,
@@ -720,6 +723,8 @@ mod imp {
         /// that extend below the chrome strip) or restore via layout().
         fn set_ui_expanded(&mut self, expanded: bool) {
             if expanded {
+                self.ui_expanded = true;
+                debug_log("popup-open: UI expanded full-window");
                 if let Some(ui) = &self.ui {
                     let _ = ui.set_visible(true);
                     let _ = ui.set_bounds(Self::rect(
@@ -730,6 +735,8 @@ mod imp {
                     ));
                 }
             } else {
+                self.ui_expanded = false;
+                debug_log("popup-closed: UI restored to strip");
                 self.layout();
             }
         }
@@ -764,8 +771,14 @@ mod imp {
                     // True fullscreen: hide the Chrome UI strip entirely
                     // and shrink it to nothing so the hidden surface can
                     // never intercept clicks meant for the page.
+                    self.ui_expanded = false;
                     let _ = ui.set_visible(false);
                     let _ = ui.set_bounds(Self::rect(0, 0, 1, 1));
+                } else if self.ui_expanded {
+                    // A popup/context menu is open: leave the expanded
+                    // UI bounds alone (layout() must not collapse the
+                    // menu out from under the user).
+                    debug_log("layout: UI bounds kept (popup expanded)");
                 } else {
                     let _ = ui.set_visible(true);
                     let bounds = if active_internal {
@@ -2644,6 +2657,7 @@ mod imp {
             last_push_sig: std::cell::RefCell::new(String::new()),
             history_dirty: false,
             last_state_save_unix: 0,
+            ui_expanded: false,
             local,
             profile_dir: profile_dir.clone(),
             extensions_path: None,

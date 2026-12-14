@@ -578,6 +578,7 @@ let popupAnchorCleanup = null;
 function closePopup() {
   const p = $("#menu-popup");
   const wasOpen = !p.hidden;
+  if (wasOpen) send({ cmd: "mouse-debug", msg: "closePopup from " + ((new Error().stack || "").split("\n").slice(1, 4).join(" | ")) });
   p.hidden = true;
   p.innerHTML = "";
   if (wasOpen) send({ cmd: "popup-closed" });
@@ -603,17 +604,16 @@ function openPopup(html, anchorEl, alignRight) {
     }
   };
   const onKey = (e) => { if (e.key === "Escape") closePopup(); };
-  const openedAt = Date.now();
-  const onResize = () => { if (Date.now() - openedAt > 600) closePopup(); };
+  // NOTE: no resize closer — expanding the UI layer for the popup
+  // fires a resize in this webview, which used to instantly close
+  // (and flicker-reopen) the very menu that caused it.
   setTimeout(() => {
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", onResize);
   }, 0);
   popupAnchorCleanup = () => {
     document.removeEventListener("mousedown", onDown, true);
     document.removeEventListener("keydown", onKey, true);
-    window.removeEventListener("resize", onResize);
   };
   return p;
 }
@@ -1877,8 +1877,12 @@ document.addEventListener("contextmenu", (e) => {
 }, true);
 
 function openContextPopup(html, x, y) {
-  closePopup();
   const p = $("#menu-popup");
+  // Silently clear any previous popup WITHOUT notifying the host
+  // (a popup-closed -> collapse -> popup-open cycle flickered).
+  if (popupAnchorCleanup) { popupAnchorCleanup(); popupAnchorCleanup = null; }
+  p.hidden = true;
+  p.innerHTML = "";
   p.innerHTML = html;
   p.hidden = false;
   send({ cmd: "popup-open" });
@@ -1898,17 +1902,13 @@ function openContextPopup(html, x, y) {
     if (!p.contains(ev.target)) closePopup();
   };
   const onKey = (ev) => { if (ev.key === "Escape") closePopup(); };
-  const openedAt = Date.now();
-  const onResize = () => { if (Date.now() - openedAt > 600) closePopup(); };
   setTimeout(() => {
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", onResize);
   }, 0);
   popupAnchorCleanup = () => {
     document.removeEventListener("mousedown", onDown, true);
     document.removeEventListener("keydown", onKey, true);
-    window.removeEventListener("resize", onResize);
   };
   return p;
 }
