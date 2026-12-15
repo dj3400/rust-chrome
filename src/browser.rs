@@ -3190,21 +3190,26 @@ mod imp {
                                 .find(|t| t.id == id)
                                 .map(|t| t.pinned)
                                 .unwrap_or(false);
+                            // Chrome's tab menu order (no "New tab"
+                            // item here — that lives on the empty
+                            // tab strip / + button).
                             vec![
-                                json!({"label":"New tab","action":"new-tab-page","shortcut":"Ctrl+T"}),
+                                json!({"label":"Close tab","action":"close-tab","arg":id,"shortcut":"Ctrl+W"}),
+                                json!({"label":"Close other tabs","action":"close-other-tabs","arg":id,"disabled":!many}),
                                 json!({"sep":true}),
+                                json!({"label":"Duplicate tab","action":"duplicate-tab","arg":id}),
                                 if pinned {
                                     json!({"label":"Unpin tab","action":"unpin-tab","arg":id})
                                 } else {
                                     json!({"label":"Pin tab","action":"pin-tab","arg":id})
                                 },
-                                json!({"label":"Duplicate tab","action":"duplicate-tab","arg":id}),
-                                json!({"label":"Reload tab","action":"reload-tab","arg":id}),
                                 json!({"sep":true}),
-                                json!({"label":"Close tab","action":"close-tab","arg":id,"shortcut":"Ctrl+W"}),
-                                json!({"label":"Close other tabs","action":"close-other-tabs","arg":id,"disabled":!many}),
+                                json!({"label":"Reload tab","action":"reload-tab","arg":id}),
                             ]
                         }
+                        "tabstrip" => vec![
+                            json!({"label":"New tab","action":"new-tab-page","shortcut":"Ctrl+T"}),
+                        ],
                         "bookmark" => {
                             let guid = value["guid"].as_str().unwrap_or("");
                             let url = value["url"].as_str().unwrap_or("");

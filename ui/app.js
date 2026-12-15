@@ -1911,6 +1911,14 @@ document.addEventListener("contextmenu", (e) => {
     else showBookmarkContextMenu(node, e.clientX, e.clientY);
     return;
   }
+  // Chrome: right-clicking the empty tab strip (or the + button)
+  // shows a one-item "New tab" menu.
+  if (!e.target.closest("#window-controls") && e.target.closest("#tabstrip-spacer, #newtab-btn")) {
+    e.preventDefault();
+    if (onWebPage) send({ cmd: "context-menu-request", kind: "tabstrip", x: e.clientX, y: e.clientY });
+    else openContextPopup(menuItem("plus", "New tab", "new-tab", null, "Ctrl+T"), e.clientX, e.clientY);
+    return;
+  }
   // Internal pages render in this surface: images/selection get the
   // same menu web pages get (open/copy/save image, copy selection).
   const imgEl = e.target.closest ? e.target.closest("img") : null;
@@ -1980,15 +1988,16 @@ function showTabContextMenu(id, x, y) {
   if (!id) return;
   const many = (S.tabs || []).length > 1;
   const tab = (S.tabs || []).find((t) => t.id === id);
+  // Chrome's tab menu order (no "New tab" item there — that's on
+  // the empty strip / + button).
   const html = `
-    ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
-    <div class="menu-separator"></div>
-    ${menuItem("pin", tab && tab.pinned ? "Unpin tab" : "Pin tab", "ctx-pin-tab", id)}
-    ${menuItem("restoreIcon", "Duplicate tab", "ctx-duplicate-tab", id)}
-    ${menuItem("reload", "Reload tab", "ctx-reload-tab", id)}
-    <div class="menu-separator"></div>
     ${menuItem("close", "Close tab", "ctx-close-tab", id, "Ctrl+W")}
-    ${many ? menuItem("close", "Close other tabs", "ctx-close-others", id) : ctxDisabledItem("close", "Close other tabs")}`;
+    ${many ? menuItem("close", "Close other tabs", "ctx-close-others", id) : ctxDisabledItem("close", "Close other tabs")}
+    <div class="menu-separator"></div>
+    ${menuItem("restoreIcon", "Duplicate tab", "ctx-duplicate-tab", id)}
+    ${menuItem("pin", tab && tab.pinned ? "Unpin tab" : "Pin tab", "ctx-pin-tab", id)}
+    <div class="menu-separator"></div>
+    ${menuItem("reload", "Reload tab", "ctx-reload-tab", id)}`;
   openContextPopup(html, x, y);
 }
 
