@@ -1552,7 +1552,7 @@ function renderSettings() {
     return (gi ? `<div class="set-nav-div"></div>` : "") + items;
   }).join("");
 
-  return `<div class="set-shell${p.color_mode === "light" ? " light" : ""}">
+  return `<div class="set-shell${document.body.dataset.theme === "light" ? " light" : ""}">
     <aside class="set-nav">
       <div class="set-brand">${chromeLogoSvg(26)}<span>Settings</span></div>
       ${navHtml}
@@ -1806,6 +1806,7 @@ function hideSuggestions() {
   omniDrop.hidden = true;
   omniSelected = -1;
   syncPopupExpanded();
+  setStatus("");
 }
 function navigateTo(url) {
   hideSuggestions();

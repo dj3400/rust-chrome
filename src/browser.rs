@@ -1565,6 +1565,7 @@ mod imp {
                 debug_log("popup-open: UI expanded full-window");
                 let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
                 let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
+                let expand_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Raise BEFORE expanding (rect still strip-sized);
                 // wry's set_bounds uses SWP_NOZORDER so it stays on top.
                 let raised = raise_ui_child_to_top(self.window_hwnd());
@@ -1586,8 +1587,12 @@ mod imp {
                         "window.__chromeUi && window.__chromeUi.onPopupExpanded && window.__chromeUi.onPopupExpanded()",
                     );
                 }
+                }));
                 if locked {
                     unsafe { LockWindowUpdate(std::ptr::null_mut()) };
+                }
+                if let Err(e) = expand_result {
+                    std::panic::resume_unwind(e);
                 }
             } else {
                 self.ui_expanded = false;
@@ -1633,6 +1638,21 @@ mod imp {
             // at the end always runs.
             let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
             let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
+            // The unlock is guaranteed even if the body panics: a
+            // skipped unlock leaves painting locked forever (window
+            // looks frozen). catch_unwind, unlock, then resume.
+            let layout_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.layout_body();
+            }));
+            if locked {
+                unsafe { LockWindowUpdate(std::ptr::null_mut()) };
+            }
+            if let Err(e) = layout_result {
+                std::panic::resume_unwind(e);
+            }
+        }
+
+        fn layout_body(&mut self) {
             // Lazy history refresh: navigation only marks the overlay
             // dirty now; merge the snapshot when the History page is
             // actually on screen (was: full merge+save per navigation).
@@ -1726,9 +1746,6 @@ mod imp {
                         tab.applied_dsf = dsf;
                     }
                 }
-            }
-            if locked {
-                unsafe { LockWindowUpdate(std::ptr::null_mut()) };
             }
         }
 
@@ -2231,6 +2248,12 @@ mod imp {
             let mut ctx = self.web_context.borrow_mut();
             let builder = WebViewBuilder::new_with_web_context(&mut ctx)
                 .with_bounds(self.phys_rect_to_wry(self.surface_layout().0))
+                // Transparent overlay surface: when expanded for a
+                // popup, only the popup (and the strip) paint; the
+                // page shows through everywhere else. With an opaque
+                // default background the expanded UI surface covered
+                // the page with a blank frame.
+                .with_transparent(true)
                 .with_url("app://localhost/index.html")
                 .with_custom_protocol("app".to_string(), move |_id, request| {
                     serve_app_request(request, profile_dir.as_deref())

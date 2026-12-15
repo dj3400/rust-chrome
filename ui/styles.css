@@ -32,7 +32,11 @@ html, body {
   font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 13px;
   color: var(--text);
-  background: var(--frame);
+  /* Transparent: the chrome containers (#tabstrip/#toolbar/
+     #bookmark-bar) and #internal-page paint their own opaque
+     backgrounds. An opaque body background here covered the page
+     whenever the UI layer expanded full-window for a popup. */
+  background: transparent;
   -webkit-user-select: none;
   user-select: none;
 }
