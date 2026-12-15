@@ -379,7 +379,7 @@ svg { pointer-events: none; }
 /* ---------- Find bar ---------- */
 #find-bar {
   position: absolute;
-  top: 92px; right: 12px;
+  top: var(--chrome-offset, 92px); right: 12px;
   z-index: 80;
   display: flex;
   align-items: center;

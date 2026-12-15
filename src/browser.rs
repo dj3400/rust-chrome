@@ -443,6 +443,9 @@ mod imp {
         base_snapshot: SyncSnapshot,
         snapshot_version: u64,
         last_push_sig: std::cell::RefCell<String>,
+        /// Snapshot version last sent FULL to the UI; pushes at the
+        /// same version are sent light (volatile fields only).
+        last_sent_snap_ver: std::cell::Cell<u64>,
         /// Recorded-history edits await a throttled save + lazy
         /// snapshot refresh (merging/saving/repushing the whole
         /// overlay on every navigation made long sessions crawl).
@@ -1571,11 +1574,20 @@ mod imp {
             // invisible instead of a white flash on dark Chrome.
             let dark = self.snapshot.profile.dark_theme;
             if dark != self.bg_dark_applied {
-                self.window.set_background_color(Some(if dark {
+                let bg = if dark {
                     (32, 33, 36, 255)
                 } else {
                     (255, 255, 255, 255)
-                }));
+                };
+                self.window.set_background_color(Some(bg));
+                // Existing page webviews: their pre-navigation paint
+                // (the in-between frame during a navigation) must
+                // follow the theme too, not stay at creation color.
+                for tab in &self.tabs {
+                    if let Some(wv) = &tab.webview {
+                        let _ = wv.set_background_color(bg);
+                    }
+                }
                 self.bg_dark_applied = dark;
             }
         }
@@ -1736,29 +1748,55 @@ mod imp {
                 }
                 *last = sig;
             }
-            let mut value = serde_json::to_value(&self.snapshot).unwrap_or_else(|_| json!({}));
-            let Some(obj) = value.as_object_mut() else { return };
-            obj.insert(
-                "tabs".into(),
-                serde_json::from_str(&tabs_json).unwrap_or_else(|_| json!([])),
-            );
-            obj.insert("activeTabId".into(), json!(self.active_id));
-            obj.insert("maximized".into(), json!(self.window.is_maximized()));
-            obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
-            obj.insert("downloads".into(), json!(self.downloads));
-            // Cap the history shipped to the UI: serializing the full
-            // merged history (potentially 10k+ entries) into every
-            // state push made each navigation/tab change cost MBs of
-            // JSON churn in the UI webview. The History page works
-            // from the most recent 1500 (history_total when capped).
-            if let Some(Value::Array(h)) = obj.get_mut("history") {
-                let total = h.len();
-                if total > 1500 {
-                    h.truncate(1500);
-                    obj.insert("history_total".into(), json!(total));
+            // Light vs full pushes: the heavy snapshot fields
+            // (history/bookmarks/extensions — up to ~1500 history
+            // entries) only change when snapshot_version bumps, but
+            // navigation/title/loading ticks push many times per
+            // page load. Re-serializing + re-parsing the full
+            // snapshot on every tick janked the UI thread (visible
+            // stutter during loads). Light pushes carry only the
+            // volatile fields; the UI merges them into its existing
+            // state (see onState in app.js).
+            let value: Value = if self.snapshot_version != self.last_sent_snap_ver.get() {
+                let mut value =
+                    serde_json::to_value(&self.snapshot).unwrap_or_else(|_| json!({}));
+                let Some(obj) = value.as_object_mut() else { return };
+                obj.insert(
+                    "tabs".into(),
+                    serde_json::from_str(&tabs_json).unwrap_or_else(|_| json!([])),
+                );
+                obj.insert("activeTabId".into(), json!(self.active_id));
+                obj.insert("maximized".into(), json!(self.window.is_maximized()));
+                obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
+                obj.insert("downloads".into(), json!(self.downloads));
+                // Cap the history shipped to the UI: serializing the full
+                // merged history (potentially 10k+ entries) into every
+                // state push made each navigation/tab change cost MBs of
+                // JSON churn in the UI webview. The History page works
+                // from the most recent 1500 (history_total when capped).
+                if let Some(Value::Array(h)) = obj.get_mut("history") {
+                    let total = h.len();
+                    if total > 1500 {
+                        h.truncate(1500);
+                        obj.insert("history_total".into(), json!(total));
+                    }
                 }
-            }
-            obj.insert("appVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+                obj.insert("appVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+                obj.insert("snapVer".into(), json!(self.snapshot_version));
+                value
+            } else {
+                json!({
+                    "tabs": serde_json::from_str::<Value>(&tabs_json).unwrap_or_else(|_| json!([])),
+                    "activeTabId": self.active_id,
+                    "maximized": self.window.is_maximized(),
+                    "bookmarkBarVisible": self.bookmark_bar_visible,
+                    "downloads": self.downloads,
+                    "appVersion": env!("CARGO_PKG_VERSION"),
+                    "_light": true,
+                    "snapVer": self.snapshot_version,
+                })
+            };
+            self.last_sent_snap_ver.set(self.snapshot_version);
             let script = format!(
                 "window.__chrome && window.__chrome.onState({});",
                 value.to_string()
@@ -2284,6 +2322,15 @@ mod imp {
             } else {
                 self.page_web_context.borrow_mut()
             };
+            // Theme-matched default background: WebView2 paints this
+            // color before a navigation's first content paint — with
+            // the default (white) it flashed a full white frame on
+            // every navigation in dark mode.
+            let page_bg = if self.snapshot.profile.dark_theme {
+                (32, 33, 36, 255)
+            } else {
+                (255, 255, 255, 255)
+            };
             let builder = WebViewBuilder::new_with_web_context(&mut ctx_guard)
                 .with_bounds(self.phys_rect_to_wry(page_bounds))
                 .with_url(url)
@@ -2344,7 +2391,8 @@ mod imp {
                 .with_ipc_handler(move |req: Request<String>| {
                     let _ = ipc_proxy.send_event(UserEvent::PageShortcut(tab_id, req.body().clone()));
                 })
-                .with_hotkeys_zoom(false);
+                .with_hotkeys_zoom(false)
+                .with_background_color(page_bg);
             let builder = match extensions_path {
                 Some(path) => builder
                     .with_browser_extensions_enabled(true)
@@ -4198,6 +4246,7 @@ mod imp {
             base_snapshot,
             snapshot_version: 1,
             last_push_sig: std::cell::RefCell::new(String::new()),
+            last_sent_snap_ver: std::cell::Cell::new(0),
             history_dirty: false,
             last_state_save_unix: 0,
             ui_expanded: false,
@@ -4627,6 +4676,7 @@ mod imp {
                     // leaving the UI on its mock fallback state.
                     // Force this one through.
                     *app.last_push_sig.borrow_mut() = String::new();
+                    app.last_sent_snap_ver.set(0);
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::Ipc(body)) => {

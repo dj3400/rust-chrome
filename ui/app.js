@@ -97,7 +97,20 @@ let internalState = {
 window.__chrome = {
   onState(state) {
     nativeReceived = true;
-    S = state;
+    // Light pushes (same snapVer) carry only volatile fields;
+    // merge them into the existing state so the heavy arrays
+    // (history/bookmarks/extensions) keep their identity and
+    // downstream renderers can skip re-rendering unchanged data.
+    if (state._light && S && state.snapVer === S.snapVer) {
+      S.tabs = state.tabs;
+      S.activeTabId = state.activeTabId;
+      S.maximized = state.maximized;
+      S.bookmarkBarVisible = state.bookmarkBarVisible;
+      S.downloads = state.downloads;
+      S.appVersion = state.appVersion;
+    } else {
+      S = state;
+    }
     renderAll();
   },
 };
@@ -294,16 +307,37 @@ function renderWindowControls() {
 
 let lastTabsSig = "";
 function renderTabs() {
+  // Structural sig only (no title/url): title ticks during a load
+  // and SPA route changes must not rebuild the strip — rebuilding
+  // recreated the favicon <img> (decode flash), restarted the
+  // loading spinner animation on every tick, and dropped clicks
+  // mid-rebuild. Title/favicon-only changes patch in place below.
+  // (can_back/zoom flips already excluded: not rendered here.)
   const sig =
     S.activeTabId +
     "|" +
     S.tabs
-      // Only fields the tab strip actually renders: can_back/zoom
-      // flips (frequent during SPA navigation) must not rebuild the
-      // strip (favicon flicker + clicks lost mid-rebuild).
-      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.internal || "", t.discarded ? 1 : 0, t.pinned ? 1 : 0, t.audible ? 1 : 0].join(","))
+      .map((t) => [t.id, t.loading ? 1 : 0, t.internal || "", t.discarded ? 1 : 0, t.pinned ? 1 : 0, t.audible ? 1 : 0].join(","))
       .join(";");
-  if (sig === lastTabsSig) return;
+  if (sig === lastTabsSig) {
+    const wrap0 = $("#tabs");
+    let ok = true;
+    for (const tab of S.tabs) {
+      const el = wrap0.querySelector(`[data-tab-id="${tab.id}"]`);
+      if (!el) { ok = false; break; }
+      const wantTitle = tab.title || "New Tab";
+      const titleEl = el.querySelector(".tab-title");
+      if (titleEl && titleEl.textContent !== wantTitle) titleEl.textContent = wantTitle;
+      const wantTip = tab.title || "";
+      if (el.title !== wantTip) el.title = wantTip;
+      const img = el.querySelector(".tab-favicon img");
+      if (img && tab.url) {
+        const wantFav = faviconUrl(tab.url);
+        if (el.dataset.fav !== wantFav) { el.dataset.fav = wantFav; img.src = wantFav; }
+      }
+    }
+    if (ok) return;
+  }
   lastTabsSig = sig;
   const wrap = $("#tabs");
   wrap.innerHTML = "";
@@ -372,6 +406,7 @@ function renderTabs() {
     });
     const favImg = el.querySelector(".tab-favicon img");
     if (favImg) {
+      el.dataset.fav = faviconUrl(tab.url);
       favImg.addEventListener("error", () => {
         favImg.parentNode.innerHTML = icon("globe", 16);
       });
@@ -408,7 +443,8 @@ function renderToolbar() {
 
   const input = $("#omni-input");
   if (!omniEditing) {
-    input.value = tab.internal ? "" : displayUrl(tab.url || "");
+    const wantUrl = tab.internal ? "" : displayUrl(tab.url || "");
+    if (input.value !== wantUrl) input.value = wantUrl;
   }
   const isSearch = tab.internal || !tab.url || !looksLikeUrl(input.value) && !tab.url;
   const showLock = Boolean(tab.url && tab.url.startsWith("https://") && !tab.internal);
@@ -483,17 +519,23 @@ function bookmarkBarRoot() {
 }
 
 let lastBookmarkBarSig = "";
+let lastBbRef = null;
 function renderBookmarkBar() {
   const bar = $("#bookmark-bar");
   const visible = Boolean(S.bookmarkBarVisible);
   bar.classList.toggle("shown", visible);
   if (!visible) {
     lastBookmarkBarSig = "";
+    lastBbRef = null;
     return;
   }
+  // Fast path: same bookmarks array identity as last render (light
+  // state pushes preserve it) — skip the JSON.stringify entirely.
+  if (S.bookmarks === lastBbRef && lastBookmarkBarSig) return;
   const bbSig = JSON.stringify(S.bookmarks || []);
-  if (bbSig === lastBookmarkBarSig) return;
+  if (bbSig === lastBookmarkBarSig) { lastBbRef = S.bookmarks; return; }
   lastBookmarkBarSig = bbSig;
+  lastBbRef = S.bookmarks;
   const wrap = $("#bb-items");
   wrap.querySelectorAll(".bb-item").forEach((n) => n.remove());
   const root = bookmarkBarRoot();
