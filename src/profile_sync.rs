@@ -199,6 +199,12 @@ pub struct LocalState {
     pub memory_saver: Option<bool>,
     #[serde(default)]
     pub memory_saver_minutes: Option<u32>,
+    /// Last window placement (physical outer rect x,y,w,h), restored
+    /// on next launch like Chrome restores its window.
+    #[serde(default)]
+    pub window_rect: Option<[i32; 4]>,
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +212,10 @@ pub struct RecordedVisit {
     pub url: String,
     pub title: String,
     pub unix: i64,
+}
+
+fn default_zoom() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +226,12 @@ pub struct SessionTab {
     /// tab still shows its real title in the tab strip.
     #[serde(default)]
     pub title: Option<String>,
+    /// Pinned tabs restore pinned (Chrome behavior).
+    #[serde(default)]
+    pub pinned: bool,
+    /// Per-tab zoom at last save.
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -823,6 +839,11 @@ pub fn read_extensions(
             homepage_url: parsed.homepage_url,
         });
     }
+    sync_debug_log(&format!(
+        "read_extensions: dir_entries={} parsed={}",
+        std::fs::read_dir(&ext_root).map(|d| d.count()).unwrap_or(0),
+        out.len()
+    ));
     out.retain(|e| !local.removed_extensions.contains(&e.id));
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
@@ -986,6 +1007,19 @@ pub fn avatar_bytes(profile_dir: &Path) -> Option<Vec<u8>> {
 // History (copied out from under Chrome, queried read-only)
 // ---------------------------------------------------------------------------
 
+fn sync_debug_log(msg: &str) {
+    if let Ok(path) = std::env::var("CHROME_RUST_LOG") {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
 fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
     let history_path = profile_dir.join("History");
     if !history_path.is_file() {
@@ -997,18 +1031,31 @@ fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return Vec::new();
     }
-    let copy_db = tmp_dir.join("History.db");
+    // Pid-unique copy name: a fixed name raced when two browser
+    // processes (live session + isolated test instance) synced at
+    // the same moment — one instance's fs::copy truncating the
+    // file mid-read by the other yielded a torn DB with 2 rows.
+    let stem = format!("History-{}.db", std::process::id());
+    let copy_db = tmp_dir.join(&stem);
     for (src_name, dst_name) in [
-        ("History", "History.db"),
-        ("History-wal", "History.db-wal"),
-        ("History-shm", "History.db-shm"),
+        ("History", &stem),
+        ("History-wal", &format!("{stem}-wal")),
+        ("History-shm", &format!("{stem}-shm")),
     ] {
         let src = profile_dir.join(src_name);
         if src.exists() {
             let _ = std::fs::copy(&src, tmp_dir.join(dst_name));
         }
     }
+    let copy_size = std::fs::metadata(&copy_db).map(|m| m.len()).unwrap_or(0);
+    sync_debug_log(&format!(
+        "read_history: src_size={} copy_size={} copy={}",
+        std::fs::metadata(&history_path).map(|m| m.len()).unwrap_or(0),
+        copy_size,
+        copy_db.display()
+    ));
     let Ok(conn) = rusqlite::Connection::open(&copy_db) else {
+        sync_debug_log("read_history: open failed");
         return Vec::new();
     };
     let query = |sql: &str| -> Vec<HistoryItem> {
@@ -1032,6 +1079,7 @@ fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
         "SELECT url, title, visit_count, last_visit_time FROM urls \
          ORDER BY last_visit_time DESC LIMIT 300",
     );
+    sync_debug_log(&format!("read_history: recent_rows={}", items.len()));
     // Merge in the most-visited entries (top-sites material) too.
     let mut seen: std::collections::HashSet<String> =
         items.iter().map(|i| i.url.clone()).collect();
@@ -1043,6 +1091,11 @@ fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
             items.push(item);
         }
     }
+    // Best-effort cleanup of the pid-unique temp copy.
+    drop(conn);
+    let _ = std::fs::remove_file(&copy_db);
+    let _ = std::fs::remove_file(format!("{}-wal", copy_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", copy_db.display()));
     items
 }
 

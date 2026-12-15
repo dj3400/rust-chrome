@@ -47,6 +47,7 @@ const PATHS = {
   zoomIn: "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14zm2.5-4h-2v2H8v-2H6v-2h2V6h2v2h2v2z",
   sync: "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z",
   pin: "M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4v2h6v6l1.5 1.5L13 20v-6h6v-2h-1c-1.66 0-3-1.34-3-3z",
+  speaker: "M3 9v6h4l5 5V4L3 9zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z",
   globe: "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zm6.93 6h-2.95a15.65 15.65 0 0 0-1.38-3.56A8.03 8.03 0 0 1 18.92 8zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14C4.1 13.36 4 12.69 4 12s.1-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2 0 .68.06 1.34.14 2H4.26zm.82 2h2.95c.32 1.25.78 2.45 1.38 3.56A7.987 7.987 0 0 1 5.08 16zm2.95-8H5.08a7.987 7.987 0 0 1 4.33-3.56A15.65 15.65 0 0 0 8.03 8zM12 19.96c-.83-1.2-1.48-2.53-1.91-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zm2.34-4.96c.08-.66.14-1.32.14-2 0-.68-.06-1.34-.14-2h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38zm.24 4.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56z",
   info: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z",
   external: "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z",
@@ -300,7 +301,7 @@ function renderTabs() {
       // Only fields the tab strip actually renders: can_back/zoom
       // flips (frequent during SPA navigation) must not rebuild the
       // strip (favicon flicker + clicks lost mid-rebuild).
-      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.internal || "", t.discarded ? 1 : 0].join(","))
+      .map((t) => [t.id, t.title, t.url, t.loading ? 1 : 0, t.internal || "", t.discarded ? 1 : 0, t.pinned ? 1 : 0, t.audible ? 1 : 0].join(","))
       .join(";");
   if (sig === lastTabsSig) return;
   lastTabsSig = sig;
@@ -308,7 +309,7 @@ function renderTabs() {
   wrap.innerHTML = "";
   for (const tab of S.tabs) {
     const el = document.createElement("div");
-    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "");
+    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "") + (tab.pinned ? " pinned" : "") + (tab.audible ? " audible" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === S.activeTabId ? "true" : "false");
     el.dataset.tabId = tab.id;
@@ -323,7 +324,7 @@ function renderTabs() {
     } else {
       fav = `<span class="tab-favicon">${icon("globe", 16)}</span>`;
     }
-    el.innerHTML = `${fav}<span class="tab-title">${esc(tab.title || "New Tab")}</span>
+    el.innerHTML = `${fav}<span class="tab-title">${esc(tab.title || "New Tab")}</span><span class="tab-audio" title="Audio is playing">${icon("speaker", 14)}</span>
       <button class="tab-close" title="Close tab" aria-label="Close tab">${icon("close", 14)}</button>`;
     let justDragged = false;
     el.addEventListener("click", (e) => {
@@ -337,7 +338,7 @@ function renderTabs() {
     });
     // Drag to reorder (Chrome tab dragging).
     el.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest(".tab-close")) return;
+      if (e.button !== 0 || tab.pinned || e.target.closest(".tab-close")) return;
       const startX = e.clientX;
       let dragging = false;
       const move = (ev) => {
@@ -556,7 +557,6 @@ function measureBookmarkBar() {
       item.style.display = "none";
     }
   }
-  send({ cmd: "debug", msg: `bb avail=${avail} barW=${bar.clientWidth} wrapLeft=${wrap.offsetLeft} items=${items.length} overflowing=${overflowing} visible=${items.filter((i) => i.style.display !== "none").length}` });
   $("#bb-overflow").hidden = !overflowing;
   if (overflowing) {
     const root = bookmarkBarRoot();
@@ -600,7 +600,6 @@ function armPopupReveal(el, apply) {
 function closePopup() {
   const p = $("#menu-popup");
   const wasOpen = !p.hidden;
-  if (wasOpen) send({ cmd: "mouse-debug", msg: "closePopup from " + ((new Error().stack || "").split("\n").slice(1, 4).join(" | ")) });
   p.hidden = true;
   p.innerHTML = "";
   popupPosFn = null;
@@ -613,6 +612,7 @@ function closePopup() {
   }
 }
 function openPopup(html, anchorEl, alignRight) {
+  hideSuggestions();
   const p = $("#menu-popup");
   p.innerHTML = html;
   p.hidden = false;
@@ -836,6 +836,7 @@ document.addEventListener("click", (e) => {
     case "ctx-forward": send({ cmd: "forward" }); break;
     case "ctx-reload": send({ cmd: "reload" }); break;
     case "ctx-close-tab": send({ cmd: "close-tab", id: arg }); break;
+    case "ctx-pin-tab": send({ cmd: "toggle-pin-tab", id: arg }); break;
     case "ctx-close-others": send({ cmd: "close-other-tabs", id: arg }); break;
     case "ctx-duplicate-tab": send({ cmd: "duplicate-tab", id: arg }); break;
     case "ctx-reload-tab": send({ cmd: "reload-tab", id: arg }); break;
@@ -972,7 +973,9 @@ function renderHistory() {
   const items = (S.history || []).filter(
     (h) => !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q)
   );
-  const rows = items
+  // Cap DOM rows: rendering thousands of entries froze the page.
+  const shown = items.slice(0, 250);
+  const rows = shown
     .map((h) => `<div class="list-row" data-history-url="${esc(h.url)}">
         <img class="fav" src="${esc(faviconUrl(h.url))}" alt="" onerror="this.remove()">
         <div class="row-main"><div class="row-title">${esc(h.title || h.url)}</div>
@@ -981,10 +984,10 @@ function renderHistory() {
     .join("");
   return `<div class="page-wrap">
     <div class="page-title">History</div>
-    <div class="page-sub">Synced from your Chrome profile history. Clearing here hides entries in this browser's synced view; real Chrome keeps its own history.</div>
+    <div class="page-sub">Synced from your Chrome profile history. Clearing here hides entries in this browser's synced view; real Chrome keeps its own history.${S.history_total > (S.history || []).length ? ` Only the most recent ${(S.history || []).length} of ${S.history_total} visits are kept in this view.` : ""}</div>
     <div class="search-box">${icon("search", 18)}<input id="history-search" type="text" placeholder="Search history" value="${esc(internalState.historyQuery)}"></div>
     <div style="margin-bottom:16px"><button class="btn" id="clear-history-btn">${icon("trash", 16)} Clear synced history view</button></div>
-    <div class="card">${rows || `<div class="empty-state">No history found.<br>Pages you visit in Chrome will appear here.</div>`}</div>
+    <div class="card">${rows || `<div class="empty-state">No history found.<br>Pages you visit in Chrome will appear here.</div>`}${items.length > shown.length ? `<div class="empty-state">Showing latest ${shown.length} of ${items.length} matching entries — refine your search to find older pages.</div>` : ""}</div>
   </div>`;
 }
 function wireHistory() {
@@ -1878,7 +1881,6 @@ document.addEventListener("mousemove", (e) => {
   send({ cmd: "hit-test", kind: "move", x: e.clientX, y: e.clientY });
 });
 document.addEventListener("mousedown", (e) => {
-  if (e.button >= 1) send({ cmd: "mouse-debug", msg: "ui mousedown button=" + e.button + " target=" + (e.target.className || e.target.id || e.target.tagName) });
   if (e.button !== 0) return;
   if (e.target.closest("button, input, .tab, #menu-popup, #omnibox, select, .switch, a")) return;
   const x = e.clientX, y = e.clientY;
@@ -1935,6 +1937,7 @@ document.addEventListener("contextmenu", (e) => {
 }, true);
 
 function openContextPopup(html, x, y) {
+  hideSuggestions();
   const p = $("#menu-popup");
   // Silently clear any previous popup WITHOUT notifying the host
   // (a popup-closed -> collapse -> popup-open cycle flickered).
@@ -1976,9 +1979,11 @@ function ctxDisabledItem(iconName, label) {
 function showTabContextMenu(id, x, y) {
   if (!id) return;
   const many = (S.tabs || []).length > 1;
+  const tab = (S.tabs || []).find((t) => t.id === id);
   const html = `
     ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
     <div class="menu-separator"></div>
+    ${menuItem("pin", tab && tab.pinned ? "Unpin tab" : "Pin tab", "ctx-pin-tab", id)}
     ${menuItem("restoreIcon", "Duplicate tab", "ctx-duplicate-tab", id)}
     ${menuItem("reload", "Reload tab", "ctx-reload-tab", id)}
     <div class="menu-separator"></div>
@@ -2005,7 +2010,6 @@ function showBookmarkContextMenu(node, x, y) {
 }
 
 window.__rustChromeContextMenu = (x, y, href) => {
-  send({ cmd: "mouse-debug", msg: "ctxmenu fn x=" + x + " y=" + y + " href=" + href });
   const tab = activeTab();
   if (!tab) return;
   let html = "";
@@ -2026,14 +2030,21 @@ window.__rustChromeContextMenu = (x, y, href) => {
   openContextPopup(html, x, y);
 };
 document.addEventListener("click", (e) => {
-  if (e.button !== 0) send({ cmd: "mouse-debug", msg: "ui click button=" + e.button + " target=" + (e.target.className || e.target.id || e.target.tagName) });
 }, true);
 
 /* ------------------------------------------------------------- keyboard */
+function cycleTab(delta) {
+  if (!S || !S.tabs.length) return;
+  const idx = S.tabs.findIndex((t) => t.id === S.activeTabId);
+  const next = S.tabs[(idx + delta + S.tabs.length) % S.tabs.length];
+  if (next) send({ cmd: "activate-tab", id: next.id });
+}
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
-  if (mod && key === "t") { e.preventDefault(); send({ cmd: "new-tab" }); }
+  if (mod && e.shiftKey && key === "t") { e.preventDefault(); send({ cmd: "reopen-closed" }); }
+  else if (mod && e.shiftKey && key === "o") { e.preventDefault(); send({ cmd: "open-internal", page: "bookmarks" }); }
+  else if (mod && key === "t") { e.preventDefault(); send({ cmd: "new-tab" }); }
   else if (mod && key === "w") { e.preventDefault(); const t = activeTab(); if (t) send({ cmd: "close-tab", id: t.id }); }
   else if (mod && e.key === "Tab") {
     e.preventDefault();
@@ -2043,7 +2054,9 @@ document.addEventListener("keydown", (e) => {
       ? S.tabs[(idx - 1 + S.tabs.length) % S.tabs.length]
       : S.tabs[(idx + 1) % S.tabs.length];
     if (next) send({ cmd: "activate-tab", id: next.id });
-  } else if (mod && /^[1-9]$/.test(key)) {
+  } else if (mod && e.key === "PageDown") { e.preventDefault(); cycleTab(1); }
+  else if (mod && e.key === "PageUp") { e.preventDefault(); cycleTab(-1); }
+  else if (mod && /^[1-9]$/.test(key)) {
     e.preventDefault();
     const t = (S && S.tabs[Number(key) - 1]) || (key === "9" && S && S.tabs[S.tabs.length - 1]);
     if (t) send({ cmd: "activate-tab", id: t.id });
@@ -2062,7 +2075,6 @@ document.addEventListener("keydown", (e) => {
   else if (mod && (key === "=" || key === "+")) { e.preventDefault(); send({ cmd: "zoom", delta: 0.1 }); }
   else if (mod && key === "-") { e.preventDefault(); send({ cmd: "zoom", delta: -0.1 }); }
   else if (mod && key === "0") { e.preventDefault(); send({ cmd: "zoom", reset: true }); }
-  else if (mod && e.shiftKey && key === "t") { e.preventDefault(); send({ cmd: "reopen-closed" }); }
   else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); send({ cmd: "back" }); }
   else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); send({ cmd: "forward" }); }
   else if (e.key === "F11") { e.preventDefault(); send({ cmd: "toggle-fullscreen" }); }
@@ -2193,9 +2205,13 @@ window.__chromeUi = {
 
 /* ------------------------------------------------------------- boot */
 send({ cmd: "ready" });
+// Mock fallback is only for standalone preview of the UI files. In
+// the real app the first native push can legitimately take a few
+// seconds on a cold WebView2 first run (page load + sync thread),
+// so give it a generous window before showing demo data.
 setTimeout(() => {
   if (!nativeReceived && !S) {
     S = mockState();
     renderAll();
   }
-}, 1500);
+}, 5000);

@@ -82,7 +82,12 @@ mod imp {
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'reload' }));
           return;
         }
-        if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+        if (e.altKey && !e.ctrlKey && !e.metaKey) {
+          if (e.key === 'ArrowLeft') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'back' })); }
+          else if (e.key === 'ArrowRight') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'forward' })); }
+          return;
+        }
+        if (!(e.ctrlKey || e.metaKey)) return;
         const k = e.key.toLowerCase();
         const map = {
           t: 'new-tab', w: 'close-tab', l: 'focus-omnibox', f: 'find',
@@ -90,11 +95,12 @@ mod imp {
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
+        if (e.shiftKey && k === 'o') action = 'bookmarks';
+        if (e.key === 'PageDown') action = 'next-tab';
+        if (e.key === 'PageUp') action = 'prev-tab';
         if ((k === '=' || k === '+')) action = 'zoom-in';
         if (k === '-') action = 'zoom-out';
         if (k === '0') action = 'zoom-reset';
-        if (e.altKey && e.key === 'ArrowLeft') action = 'back';
-        if (e.altKey && e.key === 'ArrowRight') action = 'forward';
         if (action) {
           e.preventDefault();
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action }));
@@ -312,6 +318,26 @@ mod imp {
         history.replaceState = (...a) => { const r = callNative(nativeReplace, a); notify('replace'); return r; };
         addEventListener('popstate', () => notify('pop'));
       })();
+      // Audible-media indicator (Chrome's speaker icon): report only
+      // on change, polled cheaply once a second.
+      (() => {
+        let last = false;
+        const check = () => {
+          let audible = false;
+          try {
+            const els = document.querySelectorAll('video, audio');
+            for (const el of els) {
+              if (!el.paused && !el.muted && el.volume > 0 && el.readyState > 2) { audible = true; break; }
+            }
+          } catch (e) {}
+          if (audible !== last) {
+            last = audible;
+            try { window.ipc.postMessage(JSON.stringify({ cmd: 'tab-audio', audible })); } catch (e) {}
+          }
+        };
+        setInterval(check, 1000);
+        document.addEventListener('visibilitychange', check);
+      })();
     "#;
 
     #[derive(Debug)]
@@ -389,6 +415,10 @@ mod imp {
         applied_rect: Option<(i32, i32, i32, i32)>,
         applied_visible: Option<bool>,
         applied_dsf: f64,
+        /// Pinned tab (icon-only, kept at the left, unclosable).
+        pinned: bool,
+        /// Page currently plays audible media (speaker indicator).
+        audible: bool,
     }
 
     #[derive(Clone)]
@@ -427,6 +457,12 @@ mod imp {
         ui_applied_dsf: f64,
         /// A page context menu is currently rendered in the active
         /// page surface.
+        /// Last normal (non-maximized) window placement, physical
+        /// outer rect; persisted so the next launch reopens where
+        /// the window was closed, like Chrome.
+        win_rect_phys: Option<(i32, i32, i32, i32)>,
+        win_maximized_cached: bool,
+        win_dirty: bool,
         page_menu_open: bool,
         /// The last page-menu dismissal was an outside left-click:
         /// swallow the next page navigation IPC so the dismissing
@@ -587,20 +623,52 @@ mod imp {
         }
     }
 
+    /// File a second launch uses to hand its URL arguments to the
+    /// primary instance (picked up by the waiter thread on signal).
+    fn second_launch_path() -> std::path::PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        base.join(r"RustChrome\second-launch.txt")
+    }
+
     /// Claim single-instance ownership. Some(event) = primary instance
     /// (spawn the waiter thread with it); None = another instance was
     /// signalled to unhide, this process should exit right away.
-    fn claim_single_instance() -> Option<usize> {
+    fn claim_single_instance(initial_urls: &[String]) -> Option<usize> {
         fn wide(s: &str) -> Vec<u16> {
             s.encode_utf16().chain(std::iter::once(0)).collect()
         }
-        let mutex_name = wide("RustChromeSingleInstanceMutex-v1");
-        let event_name = wide("RustChromeSingleInstanceEvent-v1");
+        // Optional suffix isolates a test instance (separate
+        // LOCALAPPDATA profile) from the user's live browser.
+        let suffix = std::env::var("CHROME_RUST_MUTEX_SUFFIX").unwrap_or_default();
+        let mutex_name = wide(&format!("RustChromeSingleInstanceMutex-v1{suffix}"));
+        let event_name = wide(&format!("RustChromeSingleInstanceEvent-v1{suffix}"));
         // The mutex handle intentionally lives for the process lifetime
         // (never closed), which is what makes ownership meaningful.
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
         let already_exists = !mutex.is_null() && unsafe { GetLastError() } == 183;
         if already_exists {
+            // Hand any URL arguments to the running instance so
+            // `google-chrome https://example.com` opens a tab there
+            // instead of just unhiding (Chrome behavior).
+            let urls: Vec<&String> = initial_urls.iter().filter(|u| !u.is_empty()).collect();
+            if !urls.is_empty() {
+                use std::io::Write as _;
+                let path = second_launch_path();
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    for u in urls.iter().take(20) {
+                        let _ = writeln!(f, "{u}");
+                    }
+                }
+            }
             let ev = unsafe { OpenEventW(2, 0, event_name.as_ptr()) };
             if !ev.is_null() {
                 unsafe { SetEvent(ev) };
@@ -1601,6 +1669,8 @@ mod imp {
                         "can_forward": t.hist_index.map(|i| i + 1 < t.history.len()).unwrap_or(false),
                         "internal": t.internal,
                         "zoom": t.zoom,
+                        "pinned": t.pinned,
+                        "audible": t.audible,
                         "discarded": t.webview.is_none()
                             && t.internal.is_none()
                             && !t.url.is_empty()
@@ -1640,6 +1710,18 @@ mod imp {
             obj.insert("maximized".into(), json!(self.window.is_maximized()));
             obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
             obj.insert("downloads".into(), json!(self.downloads));
+            // Cap the history shipped to the UI: serializing the full
+            // merged history (potentially 10k+ entries) into every
+            // state push made each navigation/tab change cost MBs of
+            // JSON churn in the UI webview. The History page works
+            // from the most recent 1500 (history_total when capped).
+            if let Some(Value::Array(h)) = obj.get_mut("history") {
+                let total = h.len();
+                if total > 1500 {
+                    h.truncate(1500);
+                    obj.insert("history_total".into(), json!(total));
+                }
+            }
             obj.insert("appVersion".into(), json!(env!("CARGO_PKG_VERSION")));
             let script = format!(
                 "window.__chrome && window.__chrome.onState({});",
@@ -1723,6 +1805,39 @@ mod imp {
 
         /// Persist the current tab list into the local overlay state so
         /// the next launch restores the session (Chrome-like).
+        fn capture_window_placement(&mut self) {
+            if self.window.is_minimized() {
+                return;
+            }
+            let maximized = self.window.is_maximized();
+            if maximized != self.win_maximized_cached {
+                self.win_maximized_cached = maximized;
+                self.win_dirty = true;
+            }
+            if !maximized {
+                if let Ok(pos) = self.window.outer_position() {
+                    let size = self.window.inner_size();
+                    let rect = (pos.x, pos.y, size.width as i32, size.height as i32);
+                    if rect.2 >= 400 && rect.3 >= 300 && self.win_rect_phys != Some(rect) {
+                        self.win_rect_phys = Some(rect);
+                        self.win_dirty = true;
+                    }
+                }
+            }
+        }
+
+        fn save_window_placement(&mut self) {
+            if !self.win_dirty {
+                return;
+            }
+            self.win_dirty = false;
+            self.local.window_rect = self.win_rect_phys.map(|r| [r.0, r.1, r.2, r.3]);
+            self.local.window_maximized = self.win_maximized_cached;
+            if let Err(e) = profile_sync::save_local_state(&self.local) {
+                debug_log(&format!("window placement save failed: {e}"));
+            }
+        }
+
         fn persist_session(&mut self) {
             let kept: Vec<(u64, profile_sync::SessionTab)> = self
                 .tabs
@@ -1739,6 +1854,8 @@ mod imp {
                             } else {
                                 None
                             },
+                            pinned: t.pinned,
+                            zoom: if t.zoom > 0.0 { t.zoom } else { 1.0 },
                         },
                     )
                 })
@@ -1751,12 +1868,13 @@ mod imp {
                 kept.into_iter().map(|(_, tab)| tab).collect();
             let unchanged = self.local.session_active == active_pos
                 && self.local.session_tabs.len() == new_tabs.len()
-                && self
-                    .local
-                    .session_tabs
-                    .iter()
-                    .zip(new_tabs.iter())
-                    .all(|(a, b)| a.url == b.url && a.internal == b.internal && a.title == b.title);
+                && self.local.session_tabs.iter().zip(new_tabs.iter()).all(|(a, b)| {
+                    a.url == b.url
+                        && a.internal == b.internal
+                        && a.title == b.title
+                        && a.pinned == b.pinned
+                        && (a.zoom - b.zoom).abs() < 0.001
+                });
             if unchanged {
                 // SPA navigations call this constantly; the session
                 // did not change, so skip rewriting the overlay file.
@@ -1944,6 +2062,7 @@ mod imp {
                     tab.applied_rect = None;
                     tab.applied_visible = None;
                     tab.applied_dsf = 0.0;
+                    tab.audible = false;
                     tab.fs_core = None;
                     tab.fs_token = None;
                     let y = self.ext_scroll_y.remove(&tab.id).unwrap_or(0);
@@ -1986,6 +2105,7 @@ mod imp {
                             tab.applied_rect = None;
                             tab.applied_visible = None;
                             tab.applied_dsf = 0.0;
+                            tab.audible = false;
                             if let Some((core, token)) = fs {
                                 tab.fs_core = Some(core);
                                 tab.fs_token = Some(token);
@@ -2033,6 +2153,16 @@ mod imp {
                 builder.with_additional_browser_args(
                     "--use-angle=swiftshader --autoplay-policy=no-user-gesture-required",
                 )
+            };
+            // Optional separate CDP port for the UI webview (test
+            // harness drives the chrome UI via DevTools without
+            // stealing the real foreground from the user session).
+            let builder = match std::env::var_os("CHROME_RUST_UI_CDP_PORT") {
+                Some(port) => builder.with_additional_browser_args(format!(
+                    "--remote-debugging-port={}",
+                    port.to_string_lossy()
+                )),
+                None => builder,
             };
             builder
                 .build(&self.window)
@@ -2288,6 +2418,8 @@ mod imp {
                 applied_rect: None,
                 applied_visible: None,
                 applied_dsf: 0.0,
+                pinned: false,
+                audible: false,
             };
             if let TabInit::Web(u) = &init {
                 if let Some(jobs) = self.ext_recreate_pending.as_mut() {
@@ -2399,10 +2531,37 @@ mod imp {
             }
         }
 
+        /// Pin/unpin a tab (Chrome behavior): pinned tabs move to
+        /// the left pinned section, render icon-only, and cannot be
+        /// closed until unpinned.
+        fn toggle_pin_tab(&mut self, id: u64) {
+            let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+                return;
+            };
+            let mut tab = self.tabs.remove(pos);
+            tab.pinned = !tab.pinned;
+            // Keep the pinned section first: pinning inserts after
+            // the last pinned tab, unpinning inserts right after the
+            // pinned section.
+            let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+            let insert_at = if tab.pinned {
+                pinned_count
+            } else {
+                pinned_count.min(self.tabs.len())
+            };
+            self.tabs.insert(insert_at, tab);
+            self.layout();
+            self.push_state();
+            self.persist_session();
+        }
+
         fn close_tab(&mut self, id: u64) -> bool {
             let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
                 return false;
             };
+            if self.tabs[pos].pinned {
+                return false; // pinned tabs close only after unpinning
+            }
             let tab = self.tabs.remove(pos);
             if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
                 let _ = unsafe { core.remove_ContainsFullScreenElementChanged(token) };
@@ -2442,6 +2601,30 @@ mod imp {
             }
         }
 
+        /// Cycle the active tab by one (Ctrl+PageUp/PageDown).
+        fn activate_neighbor(&mut self, delta: i64) {
+            if self.tabs.is_empty() {
+                return;
+            }
+            let idx = self
+                .tabs
+                .iter()
+                .position(|t| t.id == self.active_id)
+                .unwrap_or(0) as i64;
+            let n = self.tabs.len() as i64;
+            let next = ((idx + delta) % n + n) % n;
+            let id = self.tabs[next as usize].id;
+            self.active_id = id;
+            self.revive_tab_if_discarded(id);
+            self.touch_tab_activity(id);
+            self.layout();
+            self.push_state();
+            self.persist_session();
+            if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                let _ = wv.focus();
+            }
+        }
+
         /// Memory Saver: rebuild a discarded tab's webview on demand.
         fn revive_tab_if_discarded(&mut self, id: u64) {
             let url = {
@@ -2468,6 +2651,7 @@ mod imp {
                         t.applied_rect = None;
                         t.applied_visible = None;
                         t.applied_dsf = 0.0;
+                        t.audible = false;
                         t.loading = true;
                         if let Some((core, token)) = fs {
                             t.fs_core = Some(core);
@@ -2486,6 +2670,7 @@ mod imp {
                 tab.applied_rect = None;
                 tab.applied_visible = None;
                 tab.applied_dsf = 0.0;
+                tab.audible = false;
                 tab.internal = Some(kind.to_string());
                 tab.title = internal_label(kind).to_string();
                 tab.url = String::new();
@@ -2611,6 +2796,7 @@ mod imp {
                     tab.applied_rect = None;
                     tab.applied_visible = None;
                     tab.applied_dsf = 0.0;
+                    tab.audible = false;
                     if let Some((core, token)) = fs {
                         tab.fs_core = Some(core);
                         tab.fs_token = Some(token);
@@ -2840,12 +3026,29 @@ mod imp {
                             if insert > from {
                                 insert -= 1;
                             }
-                            let insert = insert.min(self.tabs.len());
-                            self.tabs.insert(insert, tab);
+                            let mut insert = insert.min(self.tabs.len());
+                            // Pinned tabs occupy the front section and
+                            // never move; unpinned tabs can't be
+                            // dropped into it.
+                            if tab.pinned {
+                                self.tabs.insert(from.min(self.tabs.len()), tab);
+                            } else {
+                                let pinned_count =
+                                    self.tabs.iter().filter(|t| t.pinned).count();
+                                if insert < pinned_count {
+                                    insert = pinned_count;
+                                }
+                                self.tabs.insert(insert, tab);
+                            }
                             self.layout();
                             self.push_state();
                             self.persist_session();
                         }
+                    }
+                }
+                "toggle-pin-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        self.toggle_pin_tab(id);
                     }
                 }
                 "close-tab" => {
@@ -2981,9 +3184,20 @@ mod imp {
                         "tab" => {
                             let id = value["id"].as_u64().unwrap_or(0);
                             let many = self.tabs.len() > 1;
+                            let pinned = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| t.pinned)
+                                .unwrap_or(false);
                             vec![
                                 json!({"label":"New tab","action":"new-tab-page","shortcut":"Ctrl+T"}),
                                 json!({"sep":true}),
+                                if pinned {
+                                    json!({"label":"Unpin tab","action":"unpin-tab","arg":id})
+                                } else {
+                                    json!({"label":"Pin tab","action":"pin-tab","arg":id})
+                                },
                                 json!({"label":"Duplicate tab","action":"duplicate-tab","arg":id}),
                                 json!({"label":"Reload tab","action":"reload-tab","arg":id}),
                                 json!({"sep":true}),
@@ -3456,6 +3670,16 @@ mod imp {
                 }
                 return;
             }
+            if value["cmd"].as_str() == Some("tab-audio") {
+                let audible = value["audible"].as_bool().unwrap_or(false);
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    if tab.audible != audible {
+                        tab.audible = audible;
+                        self.push_state();
+                    }
+                }
+                return;
+            }
             if value["cmd"].as_str() == Some("fs-debug") {
                 debug_log(&format!(
                     "fs-debug tab={tab_id} {}",
@@ -3594,6 +3818,11 @@ mod imp {
                     "new-tab-page" => {
                         let _ = self.create_tab(TabInit::Internal("newtab".into()));
                     }
+                    "pin-tab" | "unpin-tab" => {
+                        if let Some(id) = arg.as_u64() {
+                            self.toggle_pin_tab(id);
+                        }
+                    }
                     "close-tab" => {
                         if let Some(id) = arg.as_u64() {
                             if self.close_tab(id) {
@@ -3721,6 +3950,13 @@ mod imp {
                         r#"{"cmd":"open-internal","page":"downloads"}"#,
                     );
                 }
+                "bookmarks" => {
+                    let _ = self.handle_ipc(
+                        r#"{"cmd":"open-internal","page":"bookmarks"}"#,
+                    );
+                }
+                "prev-tab" => self.activate_neighbor(-1),
+                "next-tab" => self.activate_neighbor(1),
                 "reopen-closed" => {
                     let _ = self.handle_ipc(r#"{"cmd":"reopen-closed"}"#);
                 }
@@ -3799,7 +4035,7 @@ mod imp {
     }
 
     pub fn run(initial_urls: Vec<String>) -> Result<(), String> {
-        let instance_event = match claim_single_instance() {
+        let instance_event = match claim_single_instance(&initial_urls) {
             Some(ev) => ev,
             // Another instance owns the window; it has been signalled
             // to unhide (background mode). Exit quietly.
@@ -3818,6 +4054,20 @@ mod imp {
                 };
                 if rc != 0 {
                     break;
+                }
+                // URL handoff from a second launch: open each as a
+                // tab in the running window (Chrome behavior).
+                let handoff = second_launch_path();
+                if let Ok(text) = std::fs::read_to_string(&handoff) {
+                    let _ = std::fs::remove_file(&handoff);
+                    for line in text.lines().filter(|l| !l.trim().is_empty()).take(20) {
+                        if waiter_proxy
+                            .send_event(UserEvent::OpenTab(line.trim().to_string()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
                 if waiter_proxy
                     .send_event(UserEvent::ShowMainWindow)
@@ -3843,7 +4093,7 @@ mod imp {
         let physical = window.inner_size();
         let logical = physical.to_logical::<u32>(scale);
         let (init_width, init_height) = (logical.width.max(1), logical.height.max(1));
-        let (init_phys_w, init_phys_h) = (physical.width.max(1), physical.height.max(1));
+        let (_init_phys_w, _init_phys_h) = (physical.width.max(1), physical.height.max(1));
         debug_log(&format!(
             "startup scale={scale} physical={:?} logical={init_width}x{init_height}",
             window.inner_size()
@@ -3862,7 +4112,36 @@ mod imp {
             local.ask_where_download,
         )));
 
-        let base_snapshot = profile_sync::read_base_snapshot(profile_dir.as_deref());
+        // Restore last window placement (Chrome reopens where it was
+        // closed). Physical rect, validated against current monitors
+        // so a disconnected display can't strand it off-screen.
+        if local.window_maximized {
+            window.set_maximized(true);
+        } else if let Some([x, y, w, h]) = local.window_rect {
+            if w >= 400 && h >= 300 {
+                let on_screen = event_loop.available_monitors().any(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    x + w > p.x && y + h > p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
+                });
+                if on_screen {
+                    window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+                    window.set_inner_size(tao::dpi::PhysicalSize::new(w as u32, h as u32));
+                }
+            }
+        }
+        // Placement may have resized/maximized the window; refresh
+        // the init sizes so the first layout uses the real geometry.
+        let init_phys_w = window.inner_size().width.max(1);
+        let init_phys_h = window.inner_size().height.max(1);
+        let init_logical = window.inner_size().to_logical::<u32>(window.scale_factor());
+        let init_width = init_logical.width.max(1);
+        let init_height = init_logical.height.max(1);
+        // Start from the cheap empty base snapshot and let the sync
+        // thread deliver the real Chrome-profile snapshot moments
+        // later: parsing Chrome's History DB (~200ms+ on a large
+        // profile) used to block the window's first paint.
+        let base_snapshot = profile_sync::read_base_snapshot(None);
         let mut app = App {
             window,
             ui: None,
@@ -3880,6 +4159,9 @@ mod imp {
             ui_applied_rect: None,
             ui_applied_visible: None,
             ui_applied_dsf: 0.0,
+            win_rect_phys: local.window_rect.map(|r| (r[0], r[1], r[2], r[3])),
+            win_maximized_cached: local.window_maximized,
+            win_dirty: false,
             page_menu_open: false,
             swallow_next_page_click: false,
             local,
@@ -3925,7 +4207,25 @@ mod imp {
                 let mut last_sig = String::new();
                 let mut candidate_sig = String::new();
                 let mut stable_polls = 0u32;
+                let mut first = true;
                 loop {
+                    // First build goes out immediately (the window
+                    // started on the empty base snapshot); later
+                    // rebuilds keep the settle-before-build logic.
+                    if first {
+                        first = false;
+                        last_sig = profile_sync::chrome_signature();
+                        candidate_sig = last_sig.clone();
+                        let snapshot = profile_sync::collect_base_snapshot();
+                        if sync_proxy
+                            .send_event(UserEvent::ProfileSync(snapshot, String::new()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2500));
+                        continue;
+                    }
                     // Cheap signature first (file stats): only pay for
                     // a full snapshot build (History DB copy + parse)
                     // once Chrome's files have SETTLED — real Chrome
@@ -4088,11 +4388,25 @@ mod imp {
                                 }
                                 None => continue,
                             };
-                            if result.is_ok() {
-                                created_any = true;
-                                created += 1;
-                            } else if let Err(e) = &result {
-                                debug_log(&format!("session tab restore failed: {e}"));
+                            match result {
+                                Ok(new_id) => {
+                                    created_any = true;
+                                    created += 1;
+                                    if let Some(t) =
+                                        app.tabs.iter_mut().find(|t| t.id == new_id)
+                                    {
+                                        t.pinned = st.pinned;
+                                        if st.zoom > 0.0 {
+                                            t.zoom = st.zoom;
+                                        }
+                                        if let Some(wv) = &t.webview {
+                                            let _ = wv.zoom(t.zoom);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    debug_log(&format!("session tab restore failed: {e}"));
+                                }
                             }
                         }
                         if created_any && urls.is_empty() {
@@ -4145,6 +4459,8 @@ mod imp {
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
+                    app.capture_window_placement();
+                    app.save_window_placement();
                     app.persist_session();
                     if app.local.background_mode.unwrap_or(false) {
                         // Keep running in the background (like Chrome's
@@ -4170,6 +4486,7 @@ mod imp {
                         "resized physical={size:?} scale={scale} logical={}x{}",
                         logical.width, logical.height
                     ));
+                    app.capture_window_placement();
                     app.sync_geometry();
                     app.push_state();
                 }
@@ -4189,6 +4506,7 @@ mod imp {
                 } => {
                     // Dragging the window to another monitor changes the
                     // DPI scale even when the size stays the same.
+                    app.capture_window_placement();
                     app.sync_geometry();
                 }
                 Event::WindowEvent {
@@ -4256,6 +4574,13 @@ mod imp {
                     }
                 }
                 Event::UserEvent(UserEvent::UiLoaded) => {
+                    // The UI page just finished loading: pushes sent
+                    // before app.js defined window.__chrome were
+                    // silently dropped by the evaluate guard, and the
+                    // sig dedupe would then suppress the re-send —
+                    // leaving the UI on its mock fallback state.
+                    // Force this one through.
+                    *app.last_push_sig.borrow_mut() = String::new();
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::Ipc(body)) => {
@@ -4464,6 +4789,13 @@ mod imp {
                 }
                 Event::UserEvent(UserEvent::ProfileSync(snapshot, _sig)) => {
                     let was_bar_visible = app.bookmark_bar_visible;
+                    debug_log(&format!(
+                        "ProfileSync: base_hist={} base_ext={} base_bm={} sync_ok={}",
+                        snapshot.history.len(),
+                        snapshot.extensions.len(),
+                        snapshot.bookmarks.len(),
+                        snapshot.sync_ok
+                    ));
                     app.base_snapshot = snapshot;
                     app.local = profile_sync::load_local_state();
                     app.refresh_snapshot();
@@ -4490,6 +4822,7 @@ mod imp {
                     app.sync_geometry();
                 }
                 Event::UserEvent(UserEvent::IdleTick) => {
+                    app.save_window_placement();
                     if app.local.memory_saver.unwrap_or(true)
                         && app.ext_recreate_pending.is_none()
                     {
@@ -4521,6 +4854,7 @@ mod imp {
                             tab.applied_rect = None;
                             tab.applied_visible = None;
                             tab.applied_dsf = 0.0;
+                            tab.audible = false;
                             changed = true;
                             debug_log(&format!("memory saver: discarded tab {}", tab.id));
                         }

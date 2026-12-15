@@ -91,6 +91,34 @@ svg { pointer-events: none; }
 
 .tab:not(.active):hover { background: var(--tab-inactive-hover); color: var(--text); }
 
+/* Pinned tabs: icon-only, fixed narrow width (Chrome behavior) */
+.tab.pinned {
+  flex: none;
+  width: 38px;
+  padding: 0;
+  justify-content: center;
+}
+.tab.pinned .tab-title,
+.tab.pinned .tab-close { display: none; }
+.tab.pinned .tab-audio {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--tab-active);
+}
+.tab.pinned.active .tab-audio { background: var(--tab-active); }
+
+/* Audible-media indicator (speaker, Chrome-style) */
+.tab-audio { display: none; flex: none; color: var(--text-dim); }
+.tab-audio svg { width: 14px; height: 14px; }
+.tab.audible .tab-audio { display: inline-flex; }
+.tab:not(.pinned).audible .tab-close { display: none; }
+.tab:not(.pinned).audible:hover .tab-close { display: inline-flex; }
+.tab:not(.pinned).audible:hover .tab-audio { display: none; }
+
 .tab.discarded{opacity:.55}
 .tab.discarded .tab-favicon{filter:grayscale(1)}
 .tab.active {
