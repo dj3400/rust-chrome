@@ -149,8 +149,18 @@ mod imp {
       }, true);
       window.__rustChromePageMenu = (x, y, items) => {
         const MENU_ID = 'rc-ctx-menu';
-        const prev = document.getElementById(MENU_ID);
-        if (prev) prev.remove();
+        // Retire any previous menu through its close() so its
+        // capture listeners are unregistered. prev.remove() alone
+        // LEAKED them: the zombie onDown then armed the
+        // click-swallow on unrelated later clicks (phantom clicks
+        // eating menu-item and page activations).
+        try { if (window.__rcPageMenuClose) window.__rcPageMenuClose(); } catch (e) {}
+        try {
+          if (window.__rcArmedSwallow) {
+            document.removeEventListener('click', window.__rcArmedSwallow, true);
+            window.__rcArmedSwallow = null;
+          }
+        } catch (e) {}
         const menu = document.createElement('div');
         menu.id = MENU_ID;
         menu.style.cssText = 'position:fixed;z-index:2147483647;background:#2b2b2e;color:#e8eaed;border:1px solid rgba(255,255,255,0.14);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,0.5);padding:6px 0;font:13px/1.4 system-ui,Segoe UI,sans-serif;min-width:230px;user-select:none;';
@@ -161,6 +171,7 @@ mod imp {
           e.stopPropagation();
           e.stopImmediatePropagation();
           document.removeEventListener('click', swallowClick, true);
+          window.__rcArmedSwallow = null;
         };
         const close = () => {
           menu.remove();
@@ -173,7 +184,7 @@ mod imp {
           const leftClick = e.button === 0;
           close();
           window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu-dismiss', swallow: leftClick }));
-          if (leftClick) document.addEventListener('click', swallowClick, true);
+          if (leftClick) { window.__rcArmedSwallow = swallowClick; document.addEventListener('click', swallowClick, true); }
         };
         const onKey = (e) => {
           if (e.key !== 'Escape') return;
@@ -210,6 +221,7 @@ mod imp {
           }
           menu.appendChild(row);
         }
+        window.__rcPageMenuClose = close;
         document.documentElement.appendChild(menu);
         const mw = menu.offsetWidth, mh = menu.offsetHeight;
         menu.style.left = Math.max(4, Math.min(x, window.innerWidth - mw - 4)) + 'px';
@@ -473,7 +485,9 @@ mod imp {
         /// click cannot also activate the link under the cursor
         /// (the page-side swallow listener is the first layer; this
         /// is the host-side backstop).
-        swallow_next_page_click: bool,
+        /// Deadline for the post-dismiss swallow backstop; a stale
+        /// swallow must never eat a later legitimate page IPC.
+        swallow_next_page_click: Option<std::time::Instant>,
         local: LocalState,
         profile_dir: Option<PathBuf>,
         extensions_path: Option<PathBuf>,
@@ -1527,6 +1541,22 @@ mod imp {
             false
         }
 
+        /// Dismiss any open chrome popup (menu/suggestions/find bar)
+        /// and collapse the expanded UI layer. Called on tab
+        /// create/activate/close: popup state must not outlive its
+        /// tab, or the transparent full-window UI surface keeps
+        /// eating page clicks (phantom clicks).
+        fn dismiss_ui_popups(&mut self) {
+            if self.ui_expanded {
+                self.set_ui_expanded(false);
+            }
+            if let Some(ui) = &self.ui {
+                let _ = ui.evaluate_script(
+                    "window.__chromeUi && window.__chromeUi.closeAllPopups && window.__chromeUi.closeAllPopups()",
+                );
+            }
+        }
+
         /// Expand the UI webview to the full window (for popups/menus
         /// that extend below the chrome strip) or restore via layout().
         fn set_ui_expanded(&mut self, expanded: bool) {
@@ -2525,6 +2555,7 @@ mod imp {
                 }
             }
             self.tabs.push(tab);
+            self.dismiss_ui_popups();
             self.active_id = id;
             self.layout();
             self.push_state();
@@ -2671,6 +2702,7 @@ mod imp {
                 self.active_id = next.id;
             }
             let nid = self.active_id;
+            self.dismiss_ui_popups();
             self.revive_tab_if_discarded(nid);
             self.touch_tab_activity(nid);
             self.layout();
@@ -2700,6 +2732,7 @@ mod imp {
             let next = ((idx + delta) % n + n) % n;
             let id = self.tabs[next as usize].id;
             self.active_id = id;
+            self.dismiss_ui_popups();
             self.revive_tab_if_discarded(id);
             self.touch_tab_activity(id);
             self.layout();
@@ -3078,6 +3111,7 @@ mod imp {
                     if let Some(id) = value["id"].as_u64() {
                         if self.tabs.iter().any(|t| t.id == id) {
                             self.active_id = id;
+                            self.dismiss_ui_popups();
                             self.revive_tab_if_discarded(id);
                             self.touch_tab_activity(id);
                             self.layout();
@@ -3779,7 +3813,11 @@ mod imp {
             }
             if value["cmd"].as_str() == Some("context-menu-dismiss") {
                 self.page_menu_open = false;
-                self.swallow_next_page_click = value["swallow"].as_bool().unwrap_or(false);
+                self.swallow_next_page_click = if value["swallow"].as_bool().unwrap_or(false) {
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(800))
+                } else {
+                    None
+                };
                 return;
             }
             // Backstop for the page-side click swallow: if the menu
@@ -3787,12 +3825,14 @@ mod imp {
             // page navigation IPC so that click cannot also activate
             // the link/button under the cursor.
             let cmd_str = value["cmd"].as_str().unwrap_or("");
-            if self.swallow_next_page_click
-                && !matches!(cmd_str, "context-menu" | "context-menu-item" | "context-menu-dismiss" | "shortcut" | "scrollpos" | "url-change" | "fs-debug")
-            {
-                self.swallow_next_page_click = false;
-                debug_log("context menu: swallowed first page click after dismiss");
-                return;
+            if let Some(until) = self.swallow_next_page_click {
+                self.swallow_next_page_click = None;
+                if std::time::Instant::now() <= until
+                    && !matches!(cmd_str, "context-menu" | "context-menu-item" | "context-menu-dismiss" | "shortcut" | "scrollpos" | "url-change" | "fs-debug")
+                {
+                    debug_log("context menu: swallowed first page click after dismiss");
+                    return;
+                }
             }
             if value["cmd"].as_str() == Some("context-menu") {
                 // Render the menu IN the page surface (always topmost
@@ -3803,7 +3843,7 @@ mod imp {
                 let href = value["href"].as_str().unwrap_or("").to_string();
                 let image = value["image"].as_str().unwrap_or("").trim().to_string();
                 let text_sel = value["text"].as_str().unwrap_or("").to_string();
-                self.swallow_next_page_click = false;
+                self.swallow_next_page_click = None;
                 let (can_back, can_forward, page_url) =
                     match self.tabs.iter().find(|t| t.id == tab_id) {
                         Some(t) => (
@@ -3861,7 +3901,7 @@ mod imp {
             if value["cmd"].as_str() == Some("context-menu-item") {
                 popup_log(&format!("ctx-item action={}", value["action"].as_str().unwrap_or("?")));
                 self.page_menu_open = false;
-                self.swallow_next_page_click = false;
+                self.swallow_next_page_click = None;
                 let action = value["action"].as_str().unwrap_or("").to_string();
                 let arg = value["arg"].clone();
                 match action.as_str() {
@@ -4258,7 +4298,7 @@ mod imp {
             win_maximized_cached: local.window_maximized,
             win_dirty: false,
             page_menu_open: false,
-            swallow_next_page_click: false,
+            swallow_next_page_click: None,
             local,
             profile_dir: profile_dir.clone(),
             extensions_path: None,

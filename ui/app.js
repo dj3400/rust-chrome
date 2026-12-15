@@ -626,6 +626,32 @@ let popupAnchorCleanup = null;
 // strip-clamped position, then jumped to the cursor position.
 let popupPosFn = null;
 let popupRevealPending = false;
+// Single source of truth for the host's expanded-UI state: the UI
+// layer is expanded iff a menu popup, the omnibox suggestions, or
+// the find bar is open. (Suggestions previously never expanded the
+// layer at all — invisible on web pages, with their clicks landing
+// on the page underneath; and any unbalanced open/close left the
+// transparent full-window UI surface eating page clicks.)
+// Coalesced through a microtask so sequences like
+// hideSuggestions()+openPopup() within one task don't emit a
+// collapse->expand flicker cycle.
+let popupExpandedDesired = false;
+let popupSyncQueued = false;
+function syncPopupExpanded() {
+  if (popupSyncQueued) return;
+  popupSyncQueued = true;
+  queueMicrotask(() => {
+    popupSyncQueued = false;
+    const want =
+      !document.getElementById("menu-popup").hidden ||
+      !document.getElementById("omni-dropdown").hidden ||
+      !document.getElementById("find-bar").hidden;
+    if (want !== popupExpandedDesired) {
+      popupExpandedDesired = want;
+      send({ cmd: want ? "popup-open" : "popup-closed" });
+    }
+  });
+}
 function armPopupReveal(el, apply) {
   popupPosFn = apply;
   popupRevealPending = true;
@@ -647,7 +673,7 @@ function closePopup() {
   popupPosFn = null;
   popupRevealPending = false;
   p.style.visibility = "";
-  if (wasOpen) send({ cmd: "popup-closed" });
+  syncPopupExpanded();
   if (popupAnchorCleanup) {
     popupAnchorCleanup();
     popupAnchorCleanup = null;
@@ -668,7 +694,7 @@ function openPopup(html, anchorEl, alignRight) {
   };
   apply();
   armPopupReveal(p, apply);
-  send({ cmd: "popup-open" });
+  syncPopupExpanded();
   const onDown = (e) => {
     if (!p.contains(e.target) && e.target !== anchorEl && !anchorEl.contains(e.target)) {
       closePopup();
@@ -1762,6 +1788,7 @@ function renderSuggestions() {
       <span class="omni-hint">${esc(sug.hint || "")}</span></div>`)
     .join("");
   omniDrop.hidden = false;
+  syncPopupExpanded();
   $$("[data-sug]", omniDrop).forEach((row) => {
     row.addEventListener("mousedown", (e) => {
       e.preventDefault();
@@ -1778,6 +1805,7 @@ function sugUrl(row) {
 function hideSuggestions() {
   omniDrop.hidden = true;
   omniSelected = -1;
+  syncPopupExpanded();
 }
 function navigateTo(url) {
   hideSuggestions();
@@ -1871,6 +1899,7 @@ $("#win-close").addEventListener("click", () => send({ cmd: "close-window" }));
 function showFindBar(focus) {
   const bar = $("#find-bar");
   bar.hidden = false;
+  syncPopupExpanded();
   const input = $("#find-input");
   if (focus) {
     input.focus();
@@ -1879,6 +1908,7 @@ function showFindBar(focus) {
 }
 function hideFindBar() {
   $("#find-bar").hidden = true;
+  syncPopupExpanded();
 }
 function doFind(dir) {
   send({ cmd: "find", query: $("#find-input").value, dir: dir || 0 });
@@ -2006,7 +2036,7 @@ function openContextPopup(html, x, y) {
   // Stay hidden until the host confirms the full-window expand
   // (onPopupExpanded re-applies position at final coordinates).
   armPopupReveal(p, applyPos);
-  send({ cmd: "popup-open" });
+  syncPopupExpanded();
   const onDown = (ev) => {
     if (!p.contains(ev.target)) closePopup();
   };
@@ -2244,6 +2274,11 @@ window.__chromeUi = {
   },
   showFind() {
     showFindBar(true);
+  },
+  closeAllPopups() {
+    closePopup();
+    hideSuggestions();
+    hideFindBar();
   },
   onPopupExpanded() {
     const p = $("#menu-popup");
