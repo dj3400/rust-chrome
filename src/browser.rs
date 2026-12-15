@@ -590,6 +590,8 @@ mod imp {
         fn GetClassNameW(hwnd: *mut std::ffi::c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetClientRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
         fn ClientToScreen(hwnd: *mut std::ffi::c_void, lp_point: *mut std::ffi::c_void) -> i32;
+        fn GetCursorPos(lp_point: *mut std::ffi::c_void) -> i32;
+        fn ScreenToClient(hwnd: *mut std::ffi::c_void, lp_point: *mut std::ffi::c_void) -> i32;
         fn SetWindowPos(
             hwnd: *mut std::ffi::c_void,
             hwnd_insert_after: *mut std::ffi::c_void,
@@ -2264,7 +2266,7 @@ mod imp {
                 if self.tab_mut(id).is_none() {
                     continue;
                 }
-                match self.make_tracked_page_webview(id, &url) {
+                match self.make_tracked_page_webview(id, &url, id != self.active_id) {
                     Ok((wv, fs, hwnd)) => {
                         let zoom = self.page_zoom(self.tabs.iter().find(|t| t.id == id).map(|t| t.zoom).unwrap_or(1.0));
                         let _ = wv.zoom(zoom);
@@ -2339,9 +2341,19 @@ mod imp {
                 )),
                 None => builder,
             };
-            builder
+            let webview = builder
                 .build(&self.window)
-                .map_err(|e| format!("failed to create UI webview (is WebView2 installed?): {e}"))
+                .map_err(|e| format!("failed to create UI webview (is WebView2 installed?): {e}"))?;
+            // Mirror Chrome: never show the native WebView2 context
+            // menu anywhere — right-clicks route to the app's own
+            // Chrome-style menus (a native menu flashing for a frame
+            // before ours painted was the right-click flicker).
+            unsafe {
+                if let Ok(settings) = webview.webview().Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                }
+            }
+            Ok(webview)
         }
 
         /// Build a page webview and capture its child HWND.
@@ -2357,9 +2369,10 @@ mod imp {
             &self,
             tab_id: u64,
             url: &str,
+            born_hidden: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>, Option<isize>), String> {
             let before = webview_child_handles(self.window_hwnd());
-            let (wv, fs) = self.make_page_webview(tab_id, url)?;
+            let (wv, fs) = self.make_page_webview(tab_id, url, born_hidden)?;
             let hwnd = webview_child_handles(self.window_hwnd())
                 .into_iter()
                 .find(|h| !before.contains(h));
@@ -2370,6 +2383,7 @@ mod imp {
             &self,
             tab_id: u64,
             url: &str,
+            born_hidden: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
             // Try with the synced Chrome extensions staged for WebView2;
             // if the runtime rejects them (error or panic inside wry's
@@ -2380,21 +2394,21 @@ mod imp {
                 self.extensions_path.as_ref().map(|p| p.display().to_string())
             ));
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.make_page_webview_with(tab_id, url, self.extensions_path.as_deref(), false)
+                self.make_page_webview_with(tab_id, url, self.extensions_path.as_deref(), false, born_hidden)
             }));
             match attempt {
                 Ok(Ok(wv)) => Ok(wv),
                 Ok(Err(e)) => {
                     if self.extensions_path.is_some() {
                         debug_log(&format!("page webview with extensions failed ({e}); retrying without"));
-                        self.make_page_webview_with(tab_id, url, None, true)
+                        self.make_page_webview_with(tab_id, url, None, true, born_hidden)
                     } else {
                         Err(e)
                     }
                 }
                 Err(_) => {
                     debug_log("page webview with extensions PANICKED; retrying without");
-                    self.make_page_webview_with(tab_id, url, None, true)
+                    self.make_page_webview_with(tab_id, url, None, true, born_hidden)
                 }
             }
         }
@@ -2405,8 +2419,17 @@ mod imp {
             url: &str,
             extensions_path: Option<&Path>,
             fallback_context: bool,
+            born_hidden: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
-            let page_bounds = self.surface_layout().1;
+            // Background tabs are born hidden at 1x1: a full-size
+            // visible newborn surface paints one blank frame over
+            // the current page before layout() hides it (the
+            // open-in-new-tab flicker).
+            let page_bounds = if born_hidden {
+                (0, 0, 1, 1)
+            } else {
+                self.surface_layout().1
+            };
             let navigated_proxy = self.proxy.clone();
             let title_proxy = self.proxy.clone();
             let load_proxy = self.proxy.clone();
@@ -2433,6 +2456,7 @@ mod imp {
             };
             let builder = WebViewBuilder::new_with_web_context(&mut ctx_guard)
                 .with_bounds(self.phys_rect_to_wry(page_bounds))
+                .with_visible(!born_hidden)
                 .with_url(url)
                 .with_initialization_script(PAGE_KEY_SCRIPT)
                 .with_navigation_handler(move |url: String| {
@@ -2529,6 +2553,14 @@ mod imp {
             // reports state changes so we can go borderless-fullscreen
             // with the Chrome UI hidden; Esc/button exits automatically.
             let core = webview.webview();
+            // Mirror Chrome: suppress WebView2's native context
+            // menu — right-clicks always render our own page menu
+            // (the native one could flash for a frame first).
+            unsafe {
+                if let Ok(settings) = core.Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                }
+            }
             let handler_core = core.clone();
             let fs_proxy = self.proxy.clone();
             let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
@@ -2563,6 +2595,14 @@ mod imp {
 
         /// Create a tab and make it active. Returns Err on webview failure.
         fn create_tab(&mut self, init: TabInit) -> Result<u64, String> {
+            self.create_tab_inner(init, false)
+        }
+
+        /// Create a tab; with `background` it is born hidden at 1x1
+        /// and never becomes active (Chrome open-in-new-tab: no
+        /// active flip-flop, no newborn surface painting over the
+        /// current page for a frame).
+        fn create_tab_inner(&mut self, init: TabInit, background: bool) -> Result<u64, String> {
             let id = self.next_id;
             self.next_id += 1;
             let (title, url, internal) = match &init {
@@ -2615,7 +2655,7 @@ mod imp {
                     jobs.push((id, u.clone(), 0));
                     tab.loading = true;
                 } else {
-                    let (wv, fs, hwnd) = self.make_tracked_page_webview(id, u)?;
+                    let (wv, fs, hwnd) = self.make_tracked_page_webview(id, u, background)?;
                     tab.hwnd = hwnd;
                     tab.webview = Some(wv);
                     if let Some((core, token)) = fs {
@@ -2626,7 +2666,9 @@ mod imp {
             }
             self.tabs.push(tab);
             self.dismiss_ui_popups();
-            self.active_id = id;
+            if !background {
+                self.active_id = id;
+            }
             self.layout();
             self.push_state();
             self.persist_session();
@@ -2831,7 +2873,7 @@ mod imp {
                 }
                 return;
             }
-            match self.make_tracked_page_webview(id, &url) {
+            match self.make_tracked_page_webview(id, &url, id != self.active_id) {
                 Ok((wv, fs, hwnd)) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                         t.webview = Some(wv);
@@ -2977,7 +3019,7 @@ mod imp {
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             if needs_webview {
-                let (wv, fs, hwnd) = self.make_tracked_page_webview(active_id, url)?;
+                let (wv, fs, hwnd) = self.make_tracked_page_webview(active_id, url, false)?;
                 if let Some(tab) = self.tab_mut(active_id) {
                     tab.webview = Some(wv);
                     tab.hwnd = hwnd;
@@ -3816,13 +3858,12 @@ mod imp {
         /// Open a URL in a new background tab (Chrome Ctrl+click /
         /// middle-click behaviour), keeping the current tab active.
         fn open_tab_background(&mut self, url: String) {
-            let prev_active = self.active_id;
-            if self.create_tab(TabInit::Web(url)).is_ok() {
-                self.active_id = prev_active;
-                self.layout();
-                self.push_state();
-                self.persist_session();
-            }
+            // Born hidden, never activated — the old path created
+            // the tab active (full-size visible surface painting
+            // one frame over the current page) then flipped active
+            // back: the white flash on right-click "Open link in
+            // new tab".
+            let _ = self.create_tab_inner(TabInit::Web(url), true);
         }
 
         /// Enter/leave true fullscreen for a tab (borderless window with
@@ -4779,27 +4820,68 @@ mod imp {
                     // page area — wheeling over the toolbar/bookmark bar
                     // must not scroll the page behind them (phantom
                     // scroll). Unknown position keeps legacy forwarding.
-                    let over_page = match app.cursor_logical {
-                        None => true,
-                        Some((_, y)) => {
+                    // Authoritative cursor position (GetCursorPos):
+                    // tao's CursorMoved does not fire while the
+                    // pointer is over a page child surface, so
+                    // cursor_logical went stale and the gate could
+                    // block forwarding — pages that then would not
+                    // scroll at all (YouTube comments unreachable).
+                    let over_page = {
+                        let mut pt = [0i32; 2];
+                        let got = unsafe {
+                            GetCursorPos(pt.as_mut_ptr() as *mut std::ffi::c_void) != 0
+                                && ScreenToClient(
+                                    app.window_hwnd() as *mut std::ffi::c_void,
+                                    pt.as_mut_ptr() as *mut std::ffi::c_void,
+                                ) != 0
+                        };
+                        if got {
+                            let logical_y = pt[1] as f64 / app.window.scale_factor();
                             app.fullscreen_tab.is_some()
-                                || y >= app.chrome_height() as f64
+                                || (logical_y >= 0.0
+                                    && logical_y >= app.chrome_height() as f64)
+                        } else {
+                            match app.cursor_logical {
+                                None => true,
+                                Some((_, y)) => {
+                                    app.fullscreen_tab.is_some()
+                                        || y >= app.chrome_height() as f64
+                                }
+                            }
                         }
                     };
                     if over_page && (dy != 0.0 || dx != 0.0) {
                         if let Some(wv) = app.active_tab().and_then(|t| t.webview.as_ref()) {
+                            // Mirror Chrome's wheel hit-testing:
+                            // only real scroll containers (computed
+                            // overflow auto/scroll/overlay) consume
+                            // the wheel — overflow:hidden ancestors
+                            // scrolled invisibly and ate every tick
+                            // (the YouTube comments dead zone) — with
+                            // scroll chaining: whatever a container
+                            // could not absorb continues outward to
+                            // the root scroller.
                             let script = format!(
                                 "(() => {{ const dy={dy:.2}, dx={dx:.2}; \
                                  const pt = window.__rustChromeMouse || {{x: innerWidth/2, y: innerHeight/2}}; \
                                  let n = document.elementFromPoint(pt.x, pt.y); \
-                                 while (n && n !== document.body) {{ \
-                                   if (n.scrollHeight > n.clientHeight + 1) {{ \
-                                     const before = n.scrollTop; n.scrollTop = before + dy; \
-                                     if (n.scrollTop !== before) return; \
+                                 let remX = dx, remY = dy; \
+                                 while (n && n !== document.documentElement) {{ \
+                                   if (n instanceof Element) {{ \
+                                     const cs = getComputedStyle(n); \
+                                     const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && n.scrollHeight > n.clientHeight; \
+                                     const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && n.scrollWidth > n.clientWidth; \
+                                     if ((canY && remY) || (canX && remX)) {{ \
+                                       const st = n.scrollTop, sl = n.scrollLeft; \
+                                       if (canY) n.scrollTop = st + remY; \
+                                       if (canX) n.scrollLeft = sl + remX; \
+                                       remY -= (n.scrollTop - st); remX -= (n.scrollLeft - sl); \
+                                       if (!remY && !remX) return; \
+                                     }} \
                                    }} \
                                    n = n.parentElement; \
                                  }} \
-                                 window.scrollBy(dx, dy); }})()"
+                                 if (remX || remY) window.scrollBy(remX, remY); }})()"
                             );
                             let _ = wv.evaluate_script(&script);
                         }
