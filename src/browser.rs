@@ -451,6 +451,7 @@ mod imp {
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
+        bg_dark_applied: bool,
         /// Last bounds/visibility applied to the UI surface (see Tab).
         ui_applied_rect: Option<(i32, i32, i32, i32)>,
         ui_applied_visible: Option<bool>,
@@ -565,6 +566,7 @@ mod imp {
     #[link(name = "user32")]
     extern "system" {
         fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn LockWindowUpdate(hwnd: *mut std::ffi::c_void) -> i32;
         fn GetWindow(hwnd: *mut std::ffi::c_void, u_cmd: u32) -> *mut std::ffi::c_void;
         fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
         fn GetClassNameW(hwnd: *mut std::ffi::c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
@@ -1528,6 +1530,8 @@ mod imp {
             if expanded {
                 self.ui_expanded = true;
                 debug_log("popup-open: UI expanded full-window");
+                let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
+                let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
                 // Raise BEFORE expanding (rect still strip-sized);
                 // wry's set_bounds uses SWP_NOZORDER so it stays on top.
                 let raised = raise_ui_child_to_top(self.window_hwnd());
@@ -1549,6 +1553,9 @@ mod imp {
                         "window.__chromeUi && window.__chromeUi.onPopupExpanded && window.__chromeUi.onPopupExpanded()",
                     );
                 }
+                if locked {
+                    unsafe { LockWindowUpdate(std::ptr::null_mut()) };
+                }
             } else {
                 self.ui_expanded = false;
                 debug_log("popup-closed: UI restored to strip");
@@ -1557,7 +1564,33 @@ mod imp {
             }
         }
 
+        fn sync_window_bg(&mut self) {
+            // The top-level window background is what shows through
+            // for a frame while surfaces swap during transitions;
+            // keep it matched to the theme so that frame is
+            // invisible instead of a white flash on dark Chrome.
+            let dark = self.snapshot.profile.dark_theme;
+            if dark != self.bg_dark_applied {
+                self.window.set_background_color(Some(if dark {
+                    (32, 33, 36, 255)
+                } else {
+                    (255, 255, 255, 255)
+                }));
+                self.bg_dark_applied = dark;
+            }
+        }
+
         fn layout(&mut self) {
+            self.sync_window_bg();
+            // Freeze painting while surfaces resize/hide in this
+            // pass: the area momentarily uncovered between the UI
+            // surface resizing and the old page hiding otherwise
+            // repaints as a white flash (opening a new tab from a
+            // web page). Final states present in one repaint on
+            // unlock. layout() has no early returns, so the unlock
+            // at the end always runs.
+            let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
+            let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
             // Lazy history refresh: navigation only marks the overlay
             // dirty now; merge the snapshot when the History page is
             // actually on screen (was: full merge+save per navigation).
@@ -1652,6 +1685,9 @@ mod imp {
                     }
                 }
             }
+            if locked {
+                unsafe { LockWindowUpdate(std::ptr::null_mut()) };
+            }
         }
 
         fn push_state(&self) {
@@ -1731,6 +1767,7 @@ mod imp {
         }
 
         fn refresh_snapshot(&mut self) {
+            self.sync_window_bg();
             // Merge-only: the expensive Chrome-side build (History DB
             // copy/parse) lives in the cached base snapshot, refreshed
             // by the sync thread. This runs on the UI thread for every
@@ -3774,6 +3811,7 @@ mod imp {
                 return;
             }
             if value["cmd"].as_str() == Some("context-menu-item") {
+                popup_log(&format!("ctx-item action={}", value["action"].as_str().unwrap_or("?")));
                 self.page_menu_open = false;
                 self.swallow_next_page_click = false;
                 let action = value["action"].as_str().unwrap_or("").to_string();
@@ -3821,7 +3859,8 @@ mod imp {
                     "forward" => self.history_go(1),
                     "reload" => self.reload_active(),
                     "new-tab-page" => {
-                        let _ = self.create_tab(TabInit::Internal("newtab".into()));
+                        let r = self.create_tab(TabInit::Internal("newtab".into()));
+                        popup_log(&format!("new-tab-page create_tab -> {r:?}"));
                     }
                     "pin-tab" | "unpin-tab" => {
                         if let Some(id) = arg.as_u64() {
@@ -4085,6 +4124,7 @@ mod imp {
 
         let window = WindowBuilder::new()
             .with_title("Google Chrome")
+            .with_background_color((32, 33, 36, 255))
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1366.0, 840.0))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0))
@@ -4161,6 +4201,7 @@ mod imp {
             history_dirty: false,
             last_state_save_unix: 0,
             ui_expanded: false,
+            bg_dark_applied: true,
             ui_applied_rect: None,
             ui_applied_visible: None,
             ui_applied_dsf: 0.0,
