@@ -2164,7 +2164,13 @@ document.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("resize", () => {
-  closePopup();
+  // Do NOT close the popup here: opening one makes the host expand
+  // this webview from strip to full-window, which fires a resize
+  // in this document — closing on resize instantly killed every
+  // menu (open -> expand -> resize -> close). Reposition the open
+  // popup against its anchor instead (real window resizes keep it
+  // attached; positions are clamped to the viewport).
+  if (popupPosFn) requestAnimationFrame(popupPosFn);
   requestAnimationFrame(measureBookmarkBar);
 });
 
@@ -2280,6 +2286,12 @@ window.__chromeUi = {
     closePopup();
     hideSuggestions();
     hideFindBar();
+  },
+  // Host calls on window reactivation (Alt-Tab back): recompute the
+  // expanded-UI state from the live DOM so any open/close issued
+  // while deactivated is reconciled with the host surface state.
+  resyncPopups() {
+    syncPopupExpanded();
   },
   onPopupExpanded() {
     const p = $("#menu-popup");

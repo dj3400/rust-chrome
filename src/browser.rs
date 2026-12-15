@@ -584,6 +584,7 @@ mod imp {
     extern "system" {
         fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
         fn LockWindowUpdate(hwnd: *mut std::ffi::c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
         fn GetWindow(hwnd: *mut std::ffi::c_void, u_cmd: u32) -> *mut std::ffi::c_void;
         fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
         fn GetClassNameW(hwnd: *mut std::ffi::c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
@@ -1515,6 +1516,26 @@ mod imp {
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             let parent = self.window_hwnd();
+            // Visibility is part of drift: rects can be perfect
+            // while a surface is invisibly parked (failed
+            // set_visible during activation churn). The GeomTick
+            // watchdog must treat that as drift so layout retries.
+            if !fs_active {
+                if let Some(h) = self.ui_hwnd {
+                    if unsafe { IsWindowVisible(h as *mut std::ffi::c_void) } == 0 {
+                        return true;
+                    }
+                }
+            }
+            if let Some(tab) = self.active_tab() {
+                if tab.internal.is_none() && tab.webview.is_some() {
+                    if let Some(h) = tab.hwnd {
+                        if unsafe { IsWindowVisible(h as *mut std::ffi::c_void) } == 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
             if fs_active {
                 if drifted(self.ui_hwnd, parent, (0, 0, 1, 1)) {
                     return true;
@@ -1573,11 +1594,12 @@ mod imp {
                 let full = self.surface_layout().2;
                 let dsf = self.bound_factor();
                 if let Some(ui) = &self.ui {
-                    let _ = ui.set_visible(true);
+                    if ui.set_visible(true).is_ok() {
+                        self.ui_applied_visible = Some(true);
+                    }
                     apply_surface_rect(ui, self.ui_hwnd, full, dsf);
                 }
                 self.ui_applied_rect = Some(full);
-                self.ui_applied_visible = Some(true);
                 self.ui_applied_dsf = dsf;
                 // Tell the UI the full-window viewport is live so it
                 // can position the popup once, at final coordinates,
@@ -1679,15 +1701,33 @@ mod imp {
                 .unwrap_or(false);
             let parent = self.window_hwnd();
             let dsf = self.bound_factor().max(0.01);
+            // Actual HWND visibility, for cache-vs-reality checks:
+            // the applied_visible caches only record what we ASKED
+            // the controller to do. If a set_visible was dropped
+            // (or the controller changed state on its own during
+            // activation churn), cache == desired yet the surface
+            // is really invisible — re-applying only on cache
+            // mismatch would strand it forever (dead clicks after
+            // Alt-Tab). So every visibility gate below also fires
+            // when reality disagrees with the desired state.
+            let vis_of = |h: Option<isize>| -> Option<bool> {
+                h.map(|h| unsafe { IsWindowVisible(h as *mut std::ffi::c_void) } != 0)
+            };
             if let Some(ui) = &self.ui {
                 if fs_active {
                     // True fullscreen: hide the Chrome UI strip entirely
                     // and shrink it to nothing so the hidden surface can
                     // never intercept clicks meant for the page.
                     self.ui_expanded = false;
-                    if self.ui_applied_visible != Some(false) {
-                        let _ = ui.set_visible(false);
-                        self.ui_applied_visible = Some(false);
+                    if self.ui_applied_visible != Some(false) || vis_of(self.ui_hwnd) == Some(true) {
+                        // Cache ONLY on success: a failed apply here
+                        // (activation churn) otherwise desyncs the
+                        // cache from the real visibility forever —
+                        // an invisible surface that eats no clicks
+                        // and never heals ("alt-tab back, dead UI").
+                        if ui.set_visible(false).is_ok() {
+                            self.ui_applied_visible = Some(false);
+                        }
                     }
                     let desired = (0, 0, 1, 1);
                     if surface_needs_apply(self.ui_hwnd, parent, desired, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
@@ -1700,9 +1740,10 @@ mod imp {
                     // full-window (never collapse out from under the
                     // menu) and on top, but still follow window
                     // resizes/DPI changes. No-op when nothing drifted.
-                    if self.ui_applied_visible != Some(true) {
-                        let _ = ui.set_visible(true);
-                        self.ui_applied_visible = Some(true);
+                    if self.ui_applied_visible != Some(true) || vis_of(self.ui_hwnd) == Some(false) {
+                        if ui.set_visible(true).is_ok() {
+                            self.ui_applied_visible = Some(true);
+                        }
                     }
                     raise_ui_child_to_top(parent);
                     if surface_needs_apply(self.ui_hwnd, parent, full_rect, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
@@ -1711,9 +1752,10 @@ mod imp {
                         self.ui_applied_dsf = dsf;
                     }
                 } else {
-                    if self.ui_applied_visible != Some(true) {
-                        let _ = ui.set_visible(true);
-                        self.ui_applied_visible = Some(true);
+                    if self.ui_applied_visible != Some(true) || vis_of(self.ui_hwnd) == Some(false) {
+                        if ui.set_visible(true).is_ok() {
+                            self.ui_applied_visible = Some(true);
+                        }
                     }
                     let bounds = if active_internal { full_rect } else { ui_rect };
                     if surface_needs_apply(self.ui_hwnd, parent, bounds, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
@@ -1736,9 +1778,14 @@ mod imp {
                     } else {
                         (0, 0, 1, 1)
                     };
-                    if tab.applied_visible != Some(visible) {
-                        let _ = wv.set_visible(visible);
-                        tab.applied_visible = Some(visible);
+                    if tab.applied_visible != Some(visible) || vis_of(tab.hwnd) == Some(!visible) {
+                        // Cache only on success (see UI sites above):
+                        // a dropped visibility change during window
+                        // activation churn must retry next layout,
+                        // not strand an invisible active page.
+                        if wv.set_visible(visible).is_ok() {
+                            tab.applied_visible = Some(visible);
+                        }
                     }
                     if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
                         apply_surface_rect(wv, tab.hwnd, desired, dsf);
@@ -4657,6 +4704,33 @@ mod imp {
                     // every surface.
                     app.sync_geometry();
                     app.push_state();
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::Focused(true),
+                    ..
+                } => {
+                    // Alt-Tab back in: force visibility re-apply and
+                    // refocus. Visibility/geometry changes applied
+                    // during activation churn can be dropped by the
+                    // controllers while our caches claim success,
+                    // stranding an invisible active surface that
+                    // swallows the window's clicks ("nothing clicks
+                    // after alt-tab"). Invalidating the caches makes
+                    // layout() re-assert visibility for real.
+                    app.ui_applied_visible = None;
+                    let aid = app.active_id;
+                    if let Some(t) = app.tabs.iter_mut().find(|t| t.id == aid) {
+                        t.applied_visible = None;
+                    }
+                    app.layout();
+                    if let Some(wv) = app.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.focus();
+                    }
+                    if let Some(ui) = &app.ui {
+                        let _ = ui.evaluate_script(
+                            "window.__chromeUi && window.__chromeUi.resyncPopups && window.__chromeUi.resyncPopups()",
+                        );
+                    }
                 }
                 Event::WindowEvent {
                     event: WindowEvent::Moved(_),
