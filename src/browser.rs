@@ -818,6 +818,17 @@ mod imp {
     /// of cheap callbacks keeps HEARTBEAT_MS fresh while starving
     /// the window, so block detection alone never fires).
     static CALLBACK_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Per-kind callback counters (storm-detector input): when a
+    /// flood episode fires, the log names the dominant event kind
+    /// instead of only the aggregate rate.
+    static KIND_RESIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_CURSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_WHEEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_USER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_FOCUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KIND_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const KIND_NAMES: [&str; 7] = ["resized", "moved", "cursor", "wheel", "user", "focus", "other"];
     static PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     const PHASE_IDLE: u64 = 0;
@@ -4732,6 +4743,8 @@ mod imp {
                 let mut hot_windows = 0u32;
                 let mut last_cb_count = CALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
                 let mut last_cb_ms = unix_now_ms();
+                let mut last_kind_counts = [0u64; 7];
+                let mut kind_accum = [0u64; 7];
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
                     // Stall watchdog: if the main loop heartbeat has
@@ -4763,12 +4776,38 @@ mod imp {
                     let rate = cb_now.saturating_sub(last_cb_count) as f64 / elapsed_s;
                     last_cb_count = cb_now;
                     last_cb_ms = now_ms;
+                    let kinds_now = [
+                        KIND_RESIZED.load(std::sync::atomic::Ordering::Relaxed),
+                        KIND_MOVED.load(std::sync::atomic::Ordering::Relaxed),
+                        KIND_CURSOR.load(std::sync::atomic::Ordering::Relaxed),
+                        KIND_WHEEL.load(std::sync::atomic::Ordering::Relaxed),
+                        KIND_USER.load(std::sync::atomic::Ordering::Relaxed),
+                        KIND_FOCUS.load(std::sync::atomic::Ordering::Relaxed),
+                        KIND_OTHER.load(std::sync::atomic::Ordering::Relaxed),
+                    ];
+                    for i in 0..7 {
+                        kind_accum[i] += kinds_now[i].saturating_sub(last_kind_counts[i]);
+                        last_kind_counts[i] = kinds_now[i];
+                    }
                     if rate > 250.0 {
                         hot_windows += 1;
                         if hot_windows >= 3 && !storm {
                             storm = true;
+                            let mut pairs: Vec<(u64, &str)> = kind_accum
+                                .iter()
+                                .zip(KIND_NAMES.iter())
+                                .map(|(c, n)| (*c, *n))
+                                .filter(|(c, _)| *c > 0)
+                                .collect();
+                            pairs.sort_by(|a, b| b.0.cmp(&a.0));
+                            let kinds_s = pairs
+                                .iter()
+                                .take(3)
+                                .map(|(c, n)| format!("{n}={c}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
                             popup_log(&format!(
-                                "STORM callbacks/s={rate:.0} phase={} (event loop flooded, window starved)",
+                                "STORM callbacks/s={rate:.0} phase={} kinds[{kinds_s}] (event loop flooded, window starved)",
                                 phase_name(PHASE.load(std::sync::atomic::Ordering::Relaxed))
                             ));
                         }
@@ -4776,6 +4815,7 @@ mod imp {
                         hot_windows = 0;
                         if rate < 30.0 {
                             storm = false;
+                            kind_accum = [0; 7];
                         }
                     }
                     if geom_proxy.send_event(UserEvent::GeomTick).is_err() {
@@ -4838,6 +4878,29 @@ mod imp {
             *control_flow = ControlFlow::Wait;
             heartbeat();
             CALLBACK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match &event {
+                Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                    KIND_RESIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Event::WindowEvent { event: WindowEvent::Moved(_), .. } => {
+                    KIND_MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Event::WindowEvent { event: WindowEvent::CursorMoved { .. }, .. } => {
+                    KIND_CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Event::WindowEvent { event: WindowEvent::MouseWheel { .. }, .. } => {
+                    KIND_WHEEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Event::WindowEvent { event: WindowEvent::Focused(_), .. } => {
+                    KIND_FOCUS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Event::UserEvent(_) => {
+                    KIND_USER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {
+                    KIND_OTHER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Default breadcrumb for arms that set no phase of
             // their own (window events, title/nav ticks): a stall
             // here still names something useful instead of "idle".

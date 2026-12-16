@@ -1,6 +1,6 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.34"
+version = "1.0.35"
 edition = "2021"
 description = "Google Chrome, rewritten in Rust: Chrome-identical UI syncing your real Chrome profile, launched from the Start Menu shortcut this binary replaces"
 license = "MIT"
