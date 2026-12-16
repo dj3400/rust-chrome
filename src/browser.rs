@@ -514,6 +514,8 @@ mod imp {
         /// overlay on every navigation made long sessions crawl).
         history_dirty: bool,
         last_state_save_unix: i64,
+        /// Last Resized-arm push_state time (drag-resize throttle).
+        last_resize_push_ms: u64,
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
@@ -4618,6 +4620,7 @@ mod imp {
             last_sent_snap_ver: std::cell::Cell::new(0),
             history_dirty: false,
             last_state_save_unix: 0,
+            last_resize_push_ms: 0,
             ui_expanded: false,
             bg_dark_applied: true,
             ui_applied_rect: None,
@@ -5064,8 +5067,18 @@ mod imp {
                         logical.width, logical.height
                     ));
                     app.capture_window_placement();
-                    app.sync_geometry();
-                    app.push_state();
+                    // push_state on every Resized event churned
+                    // JSON serialization + evaluate_script at input
+                    // rate during drags. Push only when geometry
+                    // actually applied, throttled to 10/s; the next
+                    // user event or GeomTick-era push catches up.
+                    if app.sync_geometry() {
+                        let now_ms = unix_now_ms();
+                        if now_ms.saturating_sub(app.last_resize_push_ms) >= 100 {
+                            app.last_resize_push_ms = now_ms;
+                            app.push_state();
+                        }
+                    }
                 }
                 Event::WindowEvent {
                     event: WindowEvent::ScaleFactorChanged { .. },
@@ -5108,10 +5121,11 @@ mod imp {
                     event: WindowEvent::Moved(_),
                     ..
                 } => {
-                    // Dragging the window to another monitor changes the
-                    // DPI scale even when the size stays the same.
+                    // Position-only: record placement, but geometry
+                    // (incl. cross-monitor DPI changes mid-drag) is
+                    // re-derived by the 500ms GeomTick. Syncing here
+                    // enumerated child windows on every drag tick.
                     app.capture_window_placement();
-                    app.sync_geometry();
                 }
                 Event::WindowEvent {
                     event: WindowEvent::CursorMoved { position, .. },
