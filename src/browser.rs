@@ -169,6 +169,18 @@ mod imp {
         const a = t && t.closest ? t.closest('a[href]') : null;
         return a && a.href && !a.href.startsWith('javascript:') ? a.href : null;
       };
+      // Chrome: hovering a link shows its target in the status
+      // bar (bottom-left). Report changes only; moving onto a
+      // non-link target reports '' and clears it.
+      let __rcHoverUrl = '';
+      document.addEventListener('mouseover', (e) => {
+        const a = e.target && e.target.closest ? e.target.closest('a[href], area[href]') : null;
+        const url = a ? a.href : '';
+        if (url !== __rcHoverUrl) {
+          __rcHoverUrl = url;
+          try { window.ipc.postMessage(JSON.stringify({ cmd: 'link-hover', url })); } catch (err) {}
+        }
+      }, true);
       document.addEventListener('contextmenu', (e) => {
         // Replace WebView2's default menu (unreliable here: it could
         // swallow the right-click / activate its first item) with our
@@ -3983,6 +3995,15 @@ mod imp {
         /// host history stack so Back/Forward stay accurate on SPAs.
         fn on_url_change(&mut self, id: u64, kind: &str, url: &str) {
             self.find_status.clear();
+            // Navigation clears the hovered-link status text (the
+            // new document's mouseover stream starts fresh).
+            if id == self.active_id {
+                if let Some(ui) = &self.ui {
+                    let _ = ui.evaluate_script(
+                        "window.__chromeUi && window.__chromeUi.setStatusText('')",
+                    );
+                }
+            }
             let mut visit: Option<(String, String)> = None;
             if let Some(tab) = self.tab_mut(id) {
                 tab.url = url.to_string();
@@ -4970,6 +4991,19 @@ mod imp {
                         tab.muted = muted;
                         self.push_state();
                     }
+                }
+                return;
+            }
+            if value["cmd"].as_str() == Some("link-hover") {
+                // Chrome status bar: the hovered link's target,
+                // bottom-left. Only the active tab's webview ever
+                // sees mouseovers, so no tab check is needed.
+                let url = value["url"].as_str().unwrap_or("");
+                let lit = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+                if let Some(ui) = &self.ui {
+                    let _ = ui.evaluate_script(&format!(
+                        "window.__chromeUi && window.__chromeUi.setStatusText({lit})"
+                    ));
                 }
                 return;
             }
@@ -6284,6 +6318,16 @@ mod imp {
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::TabNavigated(id, url)) => {
+                    // Real navigations clear the hovered-link status
+                    // text (script url-change posts cover SPA pushes;
+                    // this path covers document navigations).
+                    if id == app.active_id {
+                        if let Some(ui) = &app.ui {
+                            let _ = ui.evaluate_script(
+                                "window.__chromeUi && window.__chromeUi.setStatusText('')",
+                            );
+                        }
+                    }
                     let mut visit: Option<(String, String)> = None;
                     if let Some(tab) = app.tab_mut(id) {
                         // View-source navigations may be reported with the

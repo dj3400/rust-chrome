@@ -2569,6 +2569,10 @@ function mockApply(obj) {
 
 /* Native -> UI focus helpers (used when a shortcut fires in a page). */
 window.__chromeUi = {
+  // Host forwards page link-hover targets here (Chrome status bar).
+  setStatusText(t) {
+    setStatus(t || "");
+  },
   focusOmnibox() {
     omniInput.focus();
     omniInput.select();
