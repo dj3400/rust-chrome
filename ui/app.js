@@ -401,9 +401,22 @@ function renderTabs() {
         el.style.transform = `translateX(${dx}px)`;
         el.style.zIndex = "5";
       };
+      const cancel = () => {
+        // Gesture takeover / OS cancel mid-drag: abort without
+        // committing. Without this the document listeners leaked
+        // and kept transforming the tab on every later move
+        // (phantom drag ghost).
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointercancel", cancel);
+        el.classList.remove("tab-dragging");
+        el.style.transform = "";
+        el.style.zIndex = "";
+      };
       const up = (ev) => {
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointercancel", cancel);
         if (!dragging) return;
         justDragged = true;
         setTimeout(() => { justDragged = false; }, 80);
@@ -421,6 +434,7 @@ function renderTabs() {
       };
       document.addEventListener("pointermove", move);
       document.addEventListener("pointerup", up);
+      document.addEventListener("pointercancel", cancel);
     });
     const favImg = el.querySelector(".tab-favicon img");
     if (favImg) {
