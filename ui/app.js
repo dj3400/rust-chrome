@@ -1314,15 +1314,31 @@ function wireExtensions() {
   );
 }
 
+function fmtBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
 function renderDownloads() {
   const dls = S.downloads || [];
   const rows = dls
     .slice()
     .reverse()
-    .map((d) => `<div class="list-row" ${d.path ? `data-dl-open="${esc(encodeURIComponent(JSON.stringify(d.path)))}"` : ""}>
+    .map((d) => {
+      const active = d.status === "downloading";
+      let sub;
+      if (d.status === "complete") sub = "Completed";
+      else if (d.status === "failed") sub = "Failed";
+      else if (d.status === "cancelled") sub = "Cancelled";
+      else if (d.paused) sub = "Paused" + (d.received ? " • " + fmtBytes(d.received) + (d.total ? " of " + fmtBytes(d.total) : "") : "");
+      else sub = d.received ? fmtBytes(d.received) + (d.total ? " of " + fmtBytes(d.total) + " (" + Math.min(100, Math.round((d.received / d.total) * 100)) + "%)" : "") : "Downloading\u2026";
+      const attrs = d.path ? `data-dl-path="${esc(encodeURIComponent(JSON.stringify(d.path)))}" data-dl-url="${esc(d.url || "")}"` : "";
+      const btns = active && d.path ? `<div class="dl-actions">${d.paused ? `<button class="dl-btn" title="Resume" data-dl-resume ${attrs}>\u25B6</button>` : `<button class="dl-btn" title="Pause" data-dl-pause ${attrs}>\u275A\u275A</button>`}<button class="dl-btn" title="Cancel" data-dl-cancel ${attrs}>\u2715</button></div>` : "";
+      return `<div class="list-row" ${d.path ? `data-dl-open="${esc(encodeURIComponent(JSON.stringify(d.path)))}"` : ""}>
       ${icon("download", 20)}
       <div class="row-main"><div class="row-title">${esc(d.name)}</div>
-      <div class="row-sub">${esc(d.status)}${d.path ? " • " + esc(d.path) : ""}</div></div></div>`)
+      <div class="row-sub">${esc(sub)}${d.path ? " \u2022 " + esc(d.path) : ""}</div></div>${btns}</div>`;
+    })
     .join("");
   return `<div class="page-wrap">
     <div class="page-title">Downloads</div>
@@ -1671,6 +1687,25 @@ function renderSettings() {
 }
 
 let settingsDlWired = false;
+// Downloads click delegation lives at top level (not inside
+// wireSettings): the downloads internal page must work without
+// visiting Settings first. Pause/resume/cancel buttons and
+// click-to-open rows all route through here.
+if (!settingsDlWired) {
+  settingsDlWired = true;
+  document.addEventListener("click", (e) => {
+    const pb = e.target.closest("[data-dl-pause],[data-dl-resume],[data-dl-cancel]");
+    if (pb) {
+      const cmd = pb.hasAttribute("data-dl-pause") ? "download-pause" : pb.hasAttribute("data-dl-resume") ? "download-resume" : "download-cancel";
+      let path = "";
+      try { path = JSON.parse(decodeURIComponent(pb.dataset.dlPath || "")); } catch (err) {}
+      send({ cmd, path, url: pb.dataset.dlUrl || "" });
+      return;
+    }
+    const rowEl = e.target.closest("[data-dl-open]");
+    if (rowEl) send({ cmd: "open-path", path: JSON.parse(decodeURIComponent(rowEl.dataset.dlOpen)) });
+  });
+}
 function wireSettings() {
   const p = S.profile;
   const goto = (id) => {
@@ -1840,13 +1875,6 @@ function wireSettings() {
   const aboutBtn = $("#set-about-btn");
   if (aboutBtn) aboutBtn.addEventListener("click", () => send({ cmd: "open-tab", url: "https://github.com/dj3400/rust-chrome" }));
 
-  if (!settingsDlWired) {
-    settingsDlWired = true;
-    document.addEventListener("click", (e) => {
-      const rowEl = e.target.closest("[data-dl-open]");
-      if (rowEl) send({ cmd: "open-path", path: JSON.parse(decodeURIComponent(rowEl.dataset.dlOpen)) });
-    });
-  }
   if (settingsQuery) applySettingsFilter();
 }
 

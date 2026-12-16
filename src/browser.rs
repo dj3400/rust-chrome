@@ -41,9 +41,14 @@ mod imp {
     };
     use webview2_com::ContainsFullScreenElementChangedEventHandler;
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use webview2_com::BytesReceivedChangedEventHandler;
     use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::DownloadStartingEventHandler;
+    use webview2_com::StateChangedEventHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2Profile2, ICoreWebView2_13,
+        ICoreWebView2, ICoreWebView2DownloadOperation, ICoreWebView2Profile2, ICoreWebView2_13,
+        ICoreWebView2_4,
+        COREWEBVIEW2_DOWNLOAD_STATE,
         COREWEBVIEW2_BROWSING_DATA_KINDS,
         COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
     };
@@ -511,6 +516,15 @@ mod imp {
             path: Option<PathBuf>,
             success: bool,
         },
+        /// Live progress from a WebView2 download operation
+        /// (StateChanged / BytesReceivedChanged callbacks).
+        DownloadProgress {
+            url: String,
+            path: String,
+            state: String,
+            received: u64,
+            total: u64,
+        },
         ProfileSync(SyncSnapshot, String),
         ExtRestaged(Option<PathBuf>),
         PageScroll(u64, i64),
@@ -527,6 +541,9 @@ mod imp {
         url: String,
         path: Option<String>,
         status: String,
+        paused: bool,
+        received: u64,
+        total: u64,
     }
 
     struct Tab {
@@ -665,6 +682,15 @@ mod imp {
         /// closing; new page webviews must wait for ExtRecreateNow.
         ext_recreate_pending: Option<Vec<(u64, String, i64)>>,
         downloads: Vec<DownloadEntry>,
+        /// Live WebView2 download operations keyed by result path
+        /// (and by URI until the path is known), for pause/resume/
+        /// cancel from the downloads page.
+        dl_ops: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, ICoreWebView2DownloadOperation>>,
+        >,
+        /// Last progress-driven push_state time (throttles the
+        /// BytesReceivedChanged flood to ~2.5 pushes/sec).
+        dl_push_at: std::time::Instant,
         closed_tabs: Vec<ClosedTab>,
         /// Last known cursor position in logical coords (for gating
         /// wheel forwarding to the page area only).
@@ -3147,6 +3173,127 @@ mod imp {
                 "fs handler tab={tab_id} registered={} token={fs_token}",
                 fs_registration.is_some()
             ));
+            // Capture the live download operation per download so
+            // the downloads page can pause/resume/cancel like
+            // Chrome (wry's own handler only hands us url+path).
+            // The operation is keyed by URI at start and re-keyed
+            // by result path once WebView2 assigns one; progress
+            // callbacks stream back as UserEvent::DownloadProgress.
+            {
+                let starting = DownloadStartingEventHandler::create(Box::new({
+                    let dl_ops = self.dl_ops.clone();
+                    let dl_proxy = self.proxy.clone();
+                    move |_sender, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let op = match unsafe { args.DownloadOperation() } {
+                            Ok(o) => o,
+                            Err(_) => return Ok(()),
+                        };
+                        let mut uri = String::new();
+                        unsafe {
+                            let mut pw = windows_core::PWSTR(std::ptr::null_mut());
+                            if op.Uri(&mut pw).is_ok() && !pw.0.is_null() {
+                                uri = from_wide(pw.0);
+                                windows::Win32::System::Com::CoTaskMemFree(Some(
+                                    pw.0 as *const std::ffi::c_void,
+                                ));
+                            }
+                        }
+                        if !uri.is_empty() {
+                            if let Ok(mut m) = dl_ops.lock() {
+                                m.insert(uri.clone(), op.clone());
+                            }
+                        }
+                        let mk_report = {
+                            let dl_ops = dl_ops.clone();
+                            let dl_proxy = dl_proxy.clone();
+                            move |uri: String| {
+                                let dl_ops = dl_ops.clone();
+                                let dl_proxy = dl_proxy.clone();
+                                move |op: &ICoreWebView2DownloadOperation| {
+                                    unsafe {
+                                        let mut st = COREWEBVIEW2_DOWNLOAD_STATE(0);
+                                        let _ = op.State(&mut st);
+                                        let mut rec: i64 = 0;
+                                        let _ = op.BytesReceived(&mut rec);
+                                        let mut tot: i64 = -1;
+                                        let _ = op.TotalBytesToReceive(&mut tot);
+                                        let mut pw = windows_core::PWSTR(std::ptr::null_mut());
+                                        let _ = op.ResultFilePath(&mut pw);
+                                        let mut path = String::new();
+                                        if !pw.0.is_null() {
+                                            path = from_wide(pw.0);
+                                            windows::Win32::System::Com::CoTaskMemFree(Some(
+                                                pw.0 as *const std::ffi::c_void,
+                                            ));
+                                        }
+                                        if !path.is_empty() {
+                                            if let Ok(mut m) = dl_ops.lock() {
+                                                m.insert(path.clone(), op.clone());
+                                            }
+                                        }
+                                        if st.0 != 0 {
+                                            debug_log(&format!("dl-state st={} path={path}", st.0));
+                                        }
+                                        let _ = dl_proxy.send_event(UserEvent::DownloadProgress {
+                                            url: uri.clone(),
+                                            path,
+                                            state: match st.0 {
+                                                0 => "in-progress",
+                                                2 => "completed",
+                                                3 => "paused",
+                                                _ => "interrupted",
+                                            }
+                                            .to_string(),
+                                            received: rec.max(0) as u64,
+                                            total: if tot > 0 { tot as u64 } else { 0 },
+                                        });
+                                    }
+                                }
+                            }
+                        };
+                        let rep_bytes = mk_report(uri.clone());
+                        let mut bt: i64 = 0;
+                        let _ = unsafe {
+                            op.add_BytesReceivedChanged(
+                                &BytesReceivedChangedEventHandler::create(Box::new(
+                                    move |sender, _args| {
+                                        if let Some(o) = sender {
+                                            rep_bytes(&o);
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                                &mut bt,
+                            )
+                        };
+                        let rep_state = mk_report(uri);
+                        let mut st_tok: i64 = 0;
+                        let _ = unsafe {
+                            op.add_StateChanged(
+                                &StateChangedEventHandler::create(Box::new(
+                                    move |sender, _args| {
+                                        if let Some(o) = sender {
+                                            rep_state(&o);
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                                &mut st_tok,
+                            )
+                        };
+                        Ok(())
+                    }
+                }));
+                let mut dl_token: i64 = 0;
+                let dl_ok = match core.cast::<ICoreWebView2_4>() {
+                    Ok(core3) => unsafe { core3.add_DownloadStarting(&starting, &mut dl_token) }.is_ok(),
+                    Err(_) => false,
+                };
+                debug_log(&format!(
+                    "download handler tab={tab_id} registered={dl_ok}"
+                ));
+            }
             let fs = fs_registration.map(|token| (core, token));
             Ok((webview, fs))
         }
@@ -4489,6 +4636,72 @@ mod imp {
                         self.save_and_refresh();
                     }
                 }
+                "download-pause" | "download-resume" | "download-cancel" => {
+                    let action = value["cmd"].as_str().unwrap_or("");
+                    let path = value["path"].as_str().unwrap_or("").to_string();
+                    let url = value["url"].as_str().unwrap_or("").to_string();
+                    let (op, keys) = match self.dl_ops.lock() {
+                        Ok(m) => (
+                            m.get(&path).cloned().or_else(|| m.get(&url).cloned()),
+                            m.keys().cloned().collect::<Vec<_>>().join(" | "),
+                        ),
+                        Err(_) => (None, "<lock poisoned>".to_string()),
+                    };
+                    debug_log(&format!(
+                        "dl-cmd {action} path={path} url={url} found={} keys={keys}",
+                        op.is_some()
+                    ));
+                    // WebView2 has no PAUSED download state: Pause()
+                    // surfaces as INTERRUPTED, so the paused flag is
+                    // owned here (set on Pause, cleared on Resume)
+                    // and the progress arm preserves it across
+                    // interrupted reports.
+                    let set_paused = |app: &mut App, paused: bool| {
+                        if let Some(entry) = app.downloads.iter_mut().rev().find(|d| {
+                            (!path.is_empty() && d.path.as_deref() == Some(path.as_str()))
+                                || d.url == url
+                        }) {
+                            entry.paused = paused;
+                        }
+                    };
+                    match action {
+                        "download-pause" => {
+                            if let Some(op) = op {
+                                let r = unsafe { op.Pause() };
+                                debug_log(&format!("dl-pause Pause() -> {r:?}"));
+                                if r.is_ok() {
+                                    set_paused(self, true);
+                                    self.push_state();
+                                }
+                            }
+                        }
+                        "download-resume" => {
+                            if let Some(op) = op {
+                                let r = unsafe { op.Resume() };
+                                debug_log(&format!("dl-resume Resume() -> {r:?}"));
+                                if r.is_ok() {
+                                    set_paused(self, false);
+                                    self.push_state();
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(op) = op { let _ = unsafe { op.Cancel() }; }
+                            if let Ok(mut m) = self.dl_ops.lock() {
+                                m.remove(&path);
+                                m.remove(&url);
+                            }
+                            if let Some(entry) = self.downloads.iter_mut().rev().find(|d| {
+                                (!path.is_empty() && d.path.as_deref() == Some(path.as_str()))
+                                    || d.url == url
+                            }) {
+                                entry.status = "cancelled".to_string();
+                                entry.paused = false;
+                            }
+                            self.push_state();
+                        }
+                    }
+                }
                 "open-downloads-dir" => {
                     let dir = self
                         .local
@@ -5386,6 +5599,8 @@ mod imp {
             ext_scroll_y: std::collections::HashMap::new(),
             ext_recreate_pending: None,
             downloads: Vec::new(),
+            dl_ops: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            dl_push_at: std::time::Instant::now(),
             closed_tabs: Vec::new(),
             cursor_logical: None,
             last_drift_layout_ms: 0,
@@ -6226,6 +6441,9 @@ mod imp {
                         url,
                         path: Some(path.display().to_string()),
                         status: "downloading".to_string(),
+                        paused: false,
+                        received: 0,
+                        total: 0,
                     });
                     // Cap the list (oldest first) so long sessions do
                     // not grow it — and every push_state payload — forever.
@@ -6239,22 +6457,80 @@ mod imp {
                     path,
                     success,
                 }) => {
-                    if let Some(entry) = app
-                        .downloads
-                        .iter_mut()
-                        .rev()
-                        .find(|d| d.url == url && d.status == "downloading")
-                    {
-                        entry.status = if success {
-                            "complete".to_string()
-                        } else {
-                            "failed".to_string()
-                        };
+                    // Pause() surfaces as an interrupted DownloadDone
+                    // with success=false. When our pause flag is set
+                    // that is not a failure: keep the entry downloading
+                    // (paused) and keep the operation keyed for Resume.
+                    let paused_hold = !success
+                        && app
+                            .downloads
+                            .iter()
+                            .rev()
+                            .find(|d| d.url == url && d.status == "downloading")
+                            .map(|d| d.paused)
+                            .unwrap_or(false);
+                    if !paused_hold {
+                        if let Some(entry) = app
+                            .downloads
+                            .iter_mut()
+                            .rev()
+                            .find(|d| d.url == url && d.status == "downloading")
+                        {
+                            entry.status = if success {
+                                "complete".to_string()
+                            } else {
+                                "failed".to_string()
+                            };
+                            if let Some(p) = &path {
+                                entry.path = Some(p.display().to_string());
+                            }
+                        }
                         if let Some(p) = &path {
-                            entry.path = Some(p.display().to_string());
+                            if let Ok(mut m) = app.dl_ops.lock() {
+                                m.remove(&p.display().to_string());
+                                m.remove(&url);
+                            }
                         }
                     }
                     app.push_state();
+                }
+                Event::UserEvent(UserEvent::DownloadProgress {
+                    url,
+                    path,
+                    state,
+                    received,
+                    total,
+                }) => {
+                    let mut notify = false;
+                    if let Some(entry) = app.downloads.iter_mut().rev().find(|d| {
+                        (!path.is_empty() && d.path.as_deref() == Some(path.as_str()))
+                            || (path.is_empty()
+                                && d.url == url
+                                && d.status == "downloading")
+                    }) {
+                        entry.received = received;
+                        if total > 0 {
+                            entry.total = total;
+                        }
+                        let was_paused = entry.paused;
+                        // INTERRUPTED covers both Pause() and real
+                        // failures; only Pause() (flag set by the
+                        // pause arm) may read as paused. A genuine
+                        // interruption without the flag falls through
+                        // to DownloadDone, which marks it failed.
+                        entry.paused = if state == "interrupted" {
+                            was_paused
+                        } else {
+                            state == "paused"
+                        };
+                        notify = was_paused != entry.paused || state == "completed";
+                    }
+                    // Progress pushes throttled to ~2.5/sec (the
+                    // BytesReceivedChanged callback fires per chunk).
+                    if notify || app.dl_push_at.elapsed() >= Duration::from_millis(400) {
+                        app.dl_push_at = std::time::Instant::now();
+                        app.push_state();
+                    }
                 }
                 Event::UserEvent(UserEvent::ProfileSync(snapshot, _sig)) => {
                     let was_bar_visible = app.bookmark_bar_visible;
