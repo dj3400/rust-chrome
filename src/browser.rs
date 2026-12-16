@@ -1027,6 +1027,19 @@ mod imp {
     }
 
     /// Move and resize a WebView2 child window (physical pixels).
+    /// Hide + collapse a surface about to be dropped. wry's Drop
+    /// does not reliably destroy the child HWND (verified: closed
+    /// tabs' windows persist visible at full size, topmost in
+    /// z-order), and a lingering visible HWND keeps winning
+    /// hit-testing over the live surface beneath it - phantom
+    /// clicks on a dead tab. Retire every surface before drop.
+    fn retire_surface(wv: &WebView, hwnd: Option<isize>) {
+        let _ = wv.set_visible(false);
+        if let Some(h) = hwnd {
+            set_child_rect(h, 0, 0, 1, 1);
+        }
+    }
+
     fn set_child_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
         const SWP_NOZORDER: u32 = 0x0004;
         const SWP_NOACTIVATE: u32 = 0x0010;
@@ -2490,6 +2503,9 @@ mod imp {
             let mut jobs: Vec<(u64, String, i64)> = Vec::new();
             for tab in self.tabs.iter_mut() {
                 if tab.webview.is_some() {
+                    if let Some(wv) = &tab.webview {
+                        retire_surface(wv, tab.hwnd);
+                    }
                     tab.webview = None;
                     tab.hwnd = None;
                     tab.applied_rect = None;
@@ -3060,6 +3076,9 @@ mod imp {
                 return false; // pinned tabs close only after unpinning
             }
             let tab = self.tabs.remove(pos);
+            if let Some(wv) = &tab.webview {
+                retire_surface(wv, tab.hwnd);
+            }
             if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
                 let _ = unsafe { core.remove_ContainsFullScreenElementChanged(token) };
             }
@@ -3170,6 +3189,9 @@ mod imp {
 
         fn convert_active_to_internal(&mut self, kind: &str) {
             if let Some(tab) = self.active_tab_mut() {
+                if let Some(wv) = &tab.webview {
+                    retire_surface(wv, tab.hwnd);
+                }
                 tab.webview = None;
                 tab.hwnd = None;
                 tab.applied_rect = None;
@@ -5669,6 +5691,9 @@ mod imp {
                                 let _ = unsafe {
                                     core.remove_ContainsFullScreenElementChanged(token)
                                 };
+                            }
+                            if let Some(wv) = &tab.webview {
+                                retire_surface(wv, tab.hwnd);
                             }
                             tab.fs_core = None;
                             tab.fs_token = None;
