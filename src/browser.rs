@@ -40,6 +40,7 @@ mod imp {
         CursorIcon, Fullscreen, ResizeDirection, Window, WindowBuilder,
     };
     use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use webview2_com::ClearBrowsingDataCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2Profile2, ICoreWebView2_13,
@@ -60,6 +61,20 @@ mod imp {
     /// Injected into every web page: forward browser shortcuts that fire
     /// while a page (not the UI surface) has focus.
     const PAGE_KEY_SCRIPT: &str = r#"
+      (() => {
+      if (window.__rcKeysInstalled) return;
+      window.__rcKeysInstalled = true;
+      // wry's own window.ipc bridge is registered via
+      // AddScriptToExecuteOnDocumentCreated at webview creation;
+      // for a webview born with with_url(url) that registration
+      // can miss the FIRST document (restored/opened tabs then
+      // have no page shortcuts/IPC until an in-page navigation).
+      // Recreate wry's bridge identically when it is missing;
+      // the host WebMessageReceived handler is registered at
+      // creation, so posts flow either way.
+      if (!window.ipc && window.chrome && window.chrome.webview) {
+        try { Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: s2 => window.chrome.webview.postMessage(s2) }) }); } catch (e) {}
+      }
       // wry builds an http::Request from the page URL for every IPC
       // message and unwraps the result; page URLs that http::Uri
       // rejects (file:// in particular) panic and abort the process.
@@ -86,7 +101,7 @@ mod imp {
         }
         if (e.key === 'F5') {
           e.preventDefault();
-          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'reload' }));
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: e.shiftKey ? 'hard-reload' : 'reload' }));
           return;
         }
         if (e.key === 'F6') {
@@ -128,6 +143,7 @@ mod imp {
         if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) action = 'devtools';
         if (e.ctrlKey && e.shiftKey && k === 'b') action = 'toggle-bookmark-bar';
         if (e.ctrlKey && e.shiftKey && k === 'a') action = 'tab-search';
+        if (e.ctrlKey && e.shiftKey && k === 'r') action = 'hard-reload';
         if (e.shiftKey && k === 'o') action = 'bookmarks';
         if (e.key === 'PageDown') action = 'next-tab';
         if (e.key === 'PageUp') action = 'prev-tab';
@@ -436,7 +452,8 @@ mod imp {
           addEventListener('popstate', () => setTimeout(check, 600));
         } catch (e) {}
       })();
-    "#;
+          })();
+"#;
 
     #[derive(Debug)]
     enum UserEvent {
@@ -3508,6 +3525,45 @@ mod imp {
             self.push_state();
         }
 
+        /// Chrome hard reload (Ctrl+Shift+R / Shift+F5): reload
+        /// bypassing the HTTP cache. WebView2 has no direct API,
+        /// so go through the DevTools protocol on the tab's core:
+        /// Page.reload with ignoreCache. Falls back to a plain
+        /// reload when the core is unavailable.
+        fn hard_reload_active(&mut self) {
+            let Some(tab) = self.active_tab() else { return };
+            let core = tab.fs_core.clone();
+            let url = tab.url.clone();
+            let mut done = false;
+            if let Some(core) = core {
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    |res: windows_core::Result<()>, out: String| {
+                        debug_log(&format!(
+                            "hard-reload Page.reload result: {res:?} out={out}"
+                        ));
+                        Ok(())
+                    },
+                ));
+                let r = unsafe {
+                    core.CallDevToolsProtocolMethod(
+                        windows_core::w!("Page.reload"),
+                        windows_core::w!("{\"ignoreCache\":true}"),
+                        &handler,
+                    )
+                };
+                debug_log(&format!("hard-reload CallDevToolsProtocolMethod -> {r:?} ({url})"));
+                done = r.is_ok();
+            }
+            if !done {
+                self.reload_active();
+                return;
+            }
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = true;
+            }
+            self.push_state();
+        }
+
         fn navigate_active(&mut self, raw_url: &str) -> Result<(), String> {
             let url = raw_url.trim();
             if url.is_empty() {
@@ -3807,6 +3863,7 @@ mod imp {
                 "back" => self.history_go(-1),
                 "forward" => self.history_go(1),
                 "reload" => self.reload_active(),
+                "hard-reload" => self.hard_reload_active(),
                 "toggle-fullscreen" => {
                     let id = self.active_id;
                     if self.fullscreen_tab == Some(id) {
@@ -4663,6 +4720,7 @@ mod imp {
                     "back" => self.history_go(-1),
                     "forward" => self.history_go(1),
                     "reload" => self.reload_active(),
+                    "hard-reload" => self.hard_reload_active(),
                     "new-tab-page" => {
                         let r = self.create_tab(TabInit::Internal("newtab".into()));
                         popup_log(&format!("new-tab-page create_tab -> {r:?}"));
@@ -4789,6 +4847,7 @@ mod imp {
                     }
                 }
                 "reload" => self.reload_active(),
+                "hard-reload" => self.hard_reload_active(),
                 "print" => {
                     if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.print();
@@ -5855,6 +5914,16 @@ mod imp {
                                     let _ = wv.evaluate_script(&format!(
                                         "window.scrollTo(0,{y});"
                                     ));
+                                }
+                            }
+                            // First-document fallback: wry's init-script
+                            // registration can miss the first document of
+                            // a webview born with with_url (see the guard
+                            // at the top of PAGE_KEY_SCRIPT). Re-evaluating
+                            // is a no-op on documents that got the script.
+                            if tab.internal.is_none() {
+                                if let Some(wv) = tab.webview.as_ref() {
+                                    let _ = wv.evaluate_script(PAGE_KEY_SCRIPT);
                                 }
                             }
                         }

@@ -2373,7 +2373,8 @@ document.addEventListener("keydown", (e) => {
   }
   else if (mod && key === "h") { e.preventDefault(); send({ cmd: "open-internal", page: "history" }); }
   else if (mod && !e.shiftKey && key === "j") { e.preventDefault(); send({ cmd: "open-internal", page: "downloads" }); }
-  else if (mod && key === "r") { e.preventDefault(); send({ cmd: "reload" }); }
+  else if (mod && e.shiftKey && key === "r") { e.preventDefault(); send({ cmd: "hard-reload" }); }
+  else if (mod && !e.shiftKey && key === "r") { e.preventDefault(); send({ cmd: "reload" }); }
   else if (mod && e.shiftKey && (key === "i" || key === "j" || key === "c")) { e.preventDefault(); send({ cmd: "devtools" }); }
   else if (mod && e.shiftKey && key === "b") { e.preventDefault(); send({ cmd: "toggle-bookmark-bar" }); }
   else if (mod && key === "u") { e.preventDefault(); send({ cmd: "view-source" }); }
@@ -2390,7 +2391,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.altKey && e.key === "Home") { e.preventDefault(); send({ cmd: "home" }); }
   else if (e.key === "F12") { e.preventDefault(); send({ cmd: "devtools" }); }
   else if (e.key === "F11") { e.preventDefault(); send({ cmd: "toggle-fullscreen" }); }
-  else if (e.key === "F5") { e.preventDefault(); send({ cmd: "reload" }); }
+  else if (e.key === "F5") { e.preventDefault(); send({ cmd: e.shiftKey ? "hard-reload" : "reload" }); }
 });
 
 window.addEventListener("resize", () => {
