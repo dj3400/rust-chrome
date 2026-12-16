@@ -496,25 +496,70 @@ function renderTabs() {
       if (e.button !== 0 || tab.pinned || e.target.closest(".tab-close") || e.target.closest(".tab-audio")) return;
       const startX = e.clientX;
       let dragging = false;
+      // Home rects captured before any transform: the sibling-slide
+      // animation and the drop-index computation both work from
+      // these, never from live (transformed) rects.
+      const tabEls = Array.from(wrap.querySelectorAll(".tab"));
+      const origIdx = tabEls.indexOf(el);
+      const homes = tabEls.map((t) => { const r = t.getBoundingClientRect(); return { el: t, left: r.left, width: r.width }; });
+      const pinnedCount = tabEls.filter((t) => t.classList.contains("pinned")).length;
+      const GAP = 2;
+      // Insert-before index (host semantics: positions in the
+      // pre-removal list), clamped out of the pinned section the
+      // same way the host clamps, so the animation target always
+      // matches the committed order.
+      const insertAt = (clientX) => {
+        let ins = tabEls.length;
+        for (let i = 0; i < homes.length; i++) {
+          if (homes[i].el === el) continue;
+          if (clientX < homes[i].left + homes[i].width / 2) { ins = i; break; }
+        }
+        return Math.max(pinnedCount, ins);
+      };
+      const clearAnim = () => {
+        for (const h of homes) { h.el.style.transition = ""; h.el.style.transform = ""; }
+        el.style.zIndex = "";
+      };
       const move = (ev) => {
         const dx = ev.clientX - startX;
         if (!dragging && Math.abs(dx) < 5) return;
-        dragging = true;
-        el.classList.add("tab-dragging");
+        if (!dragging) {
+          dragging = true;
+          el.classList.add("tab-dragging");
+          for (const h of homes) if (h.el !== el) h.el.style.transition = "transform .18s ease";
+          el.style.zIndex = "5";
+        }
         el.style.transform = `translateX(${dx}px)`;
-        el.style.zIndex = "5";
+        // Slide siblings to their simulated positions for the
+        // current insertion point (Chrome-style live gap), instead
+        // of leaving them parked and snapping on drop.
+        const ins = insertAt(ev.clientX);
+        const order = homes.slice();
+        order.splice(origIdx, 1);
+        order.splice(ins > origIdx ? ins - 1 : ins, 0, homes[origIdx]);
+        let x = homes.length ? homes[0].left : 0;
+        for (const h of order) {
+          if (h.el !== el) h.el.style.transform = `translateX(${x - h.left}px)`;
+          x += h.width + GAP;
+        }
       };
       const cancel = () => {
         // Gesture takeover / OS cancel mid-drag: abort without
         // committing. Without this the document listeners leaked
         // and kept transforming the tab on every later move
-        // (phantom drag ghost).
+        // (phantom drag ghost). Siblings have transitions armed,
+        // so clearing transforms animates everything home.
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
         document.removeEventListener("pointercancel", cancel);
         el.classList.remove("tab-dragging");
+        for (const h of homes) {
+          if (h.el !== el) h.el.style.transform = "";
+        }
+        el.style.transition = "transform .18s ease";
+        void el.offsetWidth;
         el.style.transform = "";
-        el.style.zIndex = "";
+        setTimeout(clearAnim, 200);
       };
       const up = (ev) => {
         document.removeEventListener("pointermove", move);
@@ -523,16 +568,21 @@ function renderTabs() {
         if (!dragging) return;
         justDragged = true;
         setTimeout(() => { justDragged = false; }, 80);
+        const insertBefore = insertAt(ev.clientX);
         el.classList.remove("tab-dragging");
-        el.style.transform = "";
-        el.style.zIndex = "";
-        const tabEls = Array.from(wrap.querySelectorAll(".tab"));
-        let insertBefore = tabEls.length;
-        for (let i = 0; i < tabEls.length; i++) {
-          if (tabEls[i] === el) continue;
-          const r = tabEls[i].getBoundingClientRect();
-          if (ev.clientX < r.left + r.width / 2) { insertBefore = i; break; }
+        if (insertBefore === origIdx || insertBefore === origIdx + 1) {
+          // Dropped back home: animate the slide-back, no commit.
+          for (const h of homes) if (h.el !== el) h.el.style.transform = "";
+          el.style.transition = "transform .18s ease";
+          void el.offsetWidth; // flush so the transition engages
+          el.style.transform = "";
+          setTimeout(clearAnim, 200);
+          return;
         }
+        // Commit: keep the animated transforms in place (transition
+        // off) — the host reorder rebuilds the strip at exactly
+        // these positions, so there is no snap-back frame.
+        for (const h of homes) h.el.style.transition = "";
         send({ cmd: "move-tab", id: tab.id, toIndex: insertBefore });
       };
       document.addEventListener("pointermove", move);

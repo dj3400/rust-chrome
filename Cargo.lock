@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "google-chrome-rust"
-version = "1.0.69"
+version = "1.0.70"
 dependencies = [
  "rusqlite",
  "serde",
