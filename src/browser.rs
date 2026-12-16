@@ -2283,6 +2283,12 @@ mod imp {
                         "loading": t.loading,
                         "can_back": t.hist_index.map(|i| i > 0).unwrap_or(false),
                         "can_forward": t.hist_index.map(|i| i + 1 < t.history.len()).unwrap_or(false),
+                        // Back/forward flyout (right-click or long-
+                        // press the nav buttons, like Chrome). Full
+                        // arrays ride both push kinds: light pushes
+                        // replace S.tabs wholesale anyway.
+                        "history": t.history,
+                        "hist_index": t.hist_index,
                         "internal": t.internal,
                         "zoom": t.zoom,
                         "pinned": t.pinned,
@@ -3990,6 +3996,31 @@ mod imp {
             self.push_state();
         }
 
+        /// Jump to an arbitrary history entry (nav-button flyout).
+        /// Single steps keep the native traversal; longer jumps
+        /// load the tracked entry directly with pending_hist set.
+        fn history_go_to(&mut self, target: usize) {
+            let Some(tab) = self.active_tab() else { return };
+            let Some(idx) = tab.hist_index else { return };
+            if target == idx || target >= tab.history.len() {
+                return;
+            }
+            let delta = target as i32 - idx as i32;
+            if delta.abs() == 1 {
+                self.history_go(delta);
+                return;
+            }
+            let url = tab.history[target].clone();
+            if let Some(tab) = self.active_tab_mut() {
+                tab.pending_hist = Some(target);
+                if let Some(wv) = &tab.webview {
+                    let _ = wv.load_url(&url);
+                }
+            }
+            debug_log(&format!("history_go_to target={target} url={url}"));
+            self.push_state();
+        }
+
         /// Same-document URL change reported by the injected script
         /// (`push` / `replace` / `pop`). Mirrors the change into the
         /// host history stack so Back/Forward stay accurate on SPAs.
@@ -4207,6 +4238,11 @@ mod imp {
                 }
                 "back" => self.history_go(-1),
                 "forward" => self.history_go(1),
+                "history-go-to" => {
+                    if let Some(i) = value["index"].as_u64() {
+                        self.history_go_to(i as usize);
+                    }
+                }
                 "reload" => self.reload_active(),
                 "hard-reload" => self.hard_reload_active(),
                 "toggle-fullscreen" => {

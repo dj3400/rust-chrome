@@ -947,6 +947,8 @@ document.addEventListener("click", (e) => {
     case "close-window": send({ cmd: "close-window" }); break;
     case "open-internal": send({ cmd: "open-internal", page: arg }); break;
     case "print": send({ cmd: "print" }); break;
+    case "siteinfo-clear": send({ cmd: "open-internal", page: "settings" }); break;
+    case "siteinfo-source": send({ cmd: "view-source" }); break;
     case "find": showFindBar(true); break;
     case "zoom-in": send({ cmd: "zoom", delta: 0.1 }); break;
     case "zoom-out": send({ cmd: "zoom", delta: -0.1 }); break;
@@ -2016,8 +2018,73 @@ omniBox.addEventListener("mousedown", (e) => {
 });
 
 /* ------------------------------------------------------------- toolbar wiring */
-$("#nav-back").addEventListener("click", () => send({ cmd: "back" }));
-$("#nav-fwd").addEventListener("click", () => send({ cmd: "forward" }));
+/* Chrome: right-click or long-press Back/Forward opens a flyout
+   of this tab's history entries; choosing one jumps straight
+   there. The suppression window stops the same gesture's click
+   from also navigating one step. */
+let navClickSuppressUntil = 0;
+function suppressNavClick() { navClickSuppressUntil = Date.now() + 700; }
+function showNavFlyout(anchor, dir) {
+  const tab = activeTab();
+  const hist = (tab && tab.history) || [];
+  const idx = tab ? tab.hist_index : null;
+  if (idx == null || !hist.length) return;
+  const rows = [];
+  if (dir < 0) { for (let i = idx - 1; i >= 0; i--) rows.push(i); }
+  else { for (let i = idx + 1; i < hist.length; i++) rows.push(i); }
+  if (!rows.length) return;
+  const html = rows.slice(0, 12).map((i) => {
+    const clean = hist[i].replace(/^view-source:/i, "");
+    return `<div class="menu-item nav-hist-item" data-hist-index="${i}"><img class="fav" alt="" src="${esc(faviconUrl(clean))}"><span class="menu-label">${esc(displayUrl(clean))}</span></div>`;
+  }).join("");
+  openPopup(html, anchor, false);
+}
+function wireNavFlyout(id, dir) {
+  const el = $(id);
+  el.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    suppressNavClick();
+    showNavFlyout(el, dir);
+  });
+  let holdTimer = null;
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    holdTimer = setTimeout(() => { holdTimer = null; suppressNavClick(); showNavFlyout(el, dir); }, 550);
+  });
+  const cancelHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
+  el.addEventListener("pointerup", cancelHold);
+  el.addEventListener("pointerleave", cancelHold);
+}
+wireNavFlyout("#nav-back", -1);
+wireNavFlyout("#nav-fwd", 1);
+document.addEventListener("click", (e) => {
+  const item = e.target.closest(".nav-hist-item");
+  if (!item) return;
+  closePopup();
+  send({ cmd: "history-go-to", index: Number(item.dataset.histIndex) });
+});
+$("#nav-back").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; send({ cmd: "back" }); });
+$("#nav-fwd").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; send({ cmd: "forward" }); });
+
+/* Chrome: clicking the lock/verse icon opens site information. */
+function showSiteInfo(anchor) {
+  const tab = activeTab();
+  if (!tab || tab.internal || !tab.url) return;
+  const secure = tab.url.startsWith("https://");
+  let host = tab.url;
+  try { host = new URL(tab.url).host; } catch (e) {}
+  const html = `
+    <div class="menu-item siteinfo-head">${icon("lock", 18)}<span class="menu-label">${secure ? "Connection is secure" : "Not secure"}</span></div>
+    <div class="siteinfo-body">${esc(host)}<br>${secure
+      ? "Your information is private when sent to this site."
+      : "Sensitive information you enter on this site could be seen by others."}</div>
+    <div class="menu-separator"></div>
+    ${menuItem("trash", "Clear browsing data\u2026", "siteinfo-clear")}
+    ${menuItem("info", "View page source", "siteinfo-source", null, "Ctrl+U")}`;
+  openPopup(html, anchor, false);
+}
+$("#omni-icon").addEventListener("click", () => showSiteInfo($("#omni-icon")));
 $("#nav-reload").addEventListener("click", () => {
   const tab = activeTab();
   send({ cmd: tab && tab.loading ? "stop" : "reload" });
@@ -2197,9 +2264,10 @@ $("#tabstrip").addEventListener("mousedown", (e) => {
   }
 });
 $("#tabstrip").addEventListener("dblclick", (e) => {
+  // Chrome: double-clicking the empty tab strip opens a new tab.
   if (e.target.id === "tabstrip-spacer" || e.target.id === "tabstrip") {
     e.preventDefault();
-    send({ cmd: "toggle-maximize" });
+    send({ cmd: "new-tab" });
   }
 });
 $("#bookmark-bar").addEventListener("mousedown", (e) => {
