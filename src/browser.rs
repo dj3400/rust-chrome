@@ -811,6 +811,10 @@ mod imp {
     /// the top of every loop pass, so the recorded phase is always
     /// the innermost blocking operation in flight.
     static HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Completed event-loop passes (storm-detector input: a flood
+    /// of cheap callbacks keeps HEARTBEAT_MS fresh while starving
+    /// the window, so block detection alone never fires).
+    static CALLBACK_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     const PHASE_IDLE: u64 = 0;
@@ -1527,6 +1531,7 @@ mod imp {
         /// otherwise the page renders magnified inside a stale surface
         /// and the rest of the window stays unpainted grey.
         fn sync_geometry(&mut self) -> bool {
+            set_phase(PHASE_GEOM);
             let scale = self.window.scale_factor();
             let size = self.window.inner_size();
             let (pw, ph) = (size.width.max(1), size.height.max(1));
@@ -1798,6 +1803,24 @@ mod imp {
 
         fn layout(&mut self) {
             self.sync_window_bg();
+            // Heavy/IO work must not run under LockWindowUpdate
+            // (below): the history merge touches disk, and tao
+            // fullscreen toggles perform synchronous window
+            // operations whose nested resize traffic can wedge a
+            // locked pass. Do both first; the locked section then
+            // only moves surfaces.
+            if self.history_dirty
+                && self
+                    .active_tab()
+                    .map(|t| t.internal.as_deref() == Some("history"))
+                    .unwrap_or(false)
+            {
+                self.refresh_snapshot();
+            }
+            if self.fullscreen_tab.is_some() && self.fullscreen_tab != Some(self.active_id) {
+                self.fullscreen_tab = None;
+                self.window.set_fullscreen(None);
+            }
             // Freeze painting while surfaces resize/hide in this
             // pass: the area momentarily uncovered between the UI
             // surface resizing and the old page hiding otherwise
@@ -1823,25 +1846,11 @@ mod imp {
         }
 
         fn layout_body(&mut self) {
-            // Lazy history refresh: navigation only marks the overlay
-            // dirty now; merge the snapshot when the History page is
-            // actually on screen (was: full merge+save per navigation).
-            if self.history_dirty
-                && self
-                    .active_tab()
-                    .map(|t| t.internal.as_deref() == Some("history"))
-                    .unwrap_or(false)
-            {
-                self.refresh_snapshot();
-            }
+            // History refresh and fullscreen-exit run in layout()
+            // BEFORE the painting lock (disk IO / synchronous
+            // window ops must not happen under LockWindowUpdate).
             self.recompute_bookmark_bar();
             let (ui_rect, page_rect, full_rect) = self.surface_layout();
-            // Fullscreen belongs to a single tab; activating or creating
-            // any other tab (or closing/leaving it) exits fullscreen.
-            if self.fullscreen_tab.is_some() && self.fullscreen_tab != Some(self.active_id) {
-                self.fullscreen_tab = None;
-                self.window.set_fullscreen(None);
-            }
             let fs_active = self.fullscreen_tab == Some(self.active_id);
             let active_internal = self
                 .active_tab()
@@ -4708,6 +4717,10 @@ mod imp {
             let geom_proxy = proxy.clone();
             std::thread::spawn(move || {
                 let mut stalled = false;
+                let mut storm = false;
+                let mut hot_windows = 0u32;
+                let mut last_cb_count = CALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+                let mut last_cb_ms = unix_now_ms();
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
                     // Stall watchdog: if the main loop heartbeat has
@@ -4728,6 +4741,31 @@ mod imp {
                         }
                     } else {
                         stalled = false;
+                    }
+                    // Storm detector: sustained extreme callback
+                    // rates mean the loop is flooded (layout/resize
+                    // churn re-entering faster than it drains) — the
+                    // heartbeat stays fresh so the stall check above
+                    // never fires, yet the window is starved frozen.
+                    let cb_now = CALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+                    let elapsed_s = now_ms.saturating_sub(last_cb_ms).max(1) as f64 / 1000.0;
+                    let rate = cb_now.saturating_sub(last_cb_count) as f64 / elapsed_s;
+                    last_cb_count = cb_now;
+                    last_cb_ms = now_ms;
+                    if rate > 250.0 {
+                        hot_windows += 1;
+                        if hot_windows >= 3 && !storm {
+                            storm = true;
+                            popup_log(&format!(
+                                "STORM callbacks/s={rate:.0} phase={} (event loop flooded, window starved)",
+                                phase_name(PHASE.load(std::sync::atomic::Ordering::Relaxed))
+                            ));
+                        }
+                    } else {
+                        hot_windows = 0;
+                        if rate < 30.0 {
+                            storm = false;
+                        }
                     }
                     if geom_proxy.send_event(UserEvent::GeomTick).is_err() {
                         break;
@@ -4788,7 +4826,11 @@ mod imp {
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
             heartbeat();
-            set_phase(PHASE_IDLE);
+            CALLBACK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Default breadcrumb for arms that set no phase of
+            // their own (window events, title/nav ticks): a stall
+            // here still names something useful instead of "idle".
+            set_phase(PHASE_IPC);
             match event {
                 Event::NewEvents(StartCause::Init) => {
                     debug_log("init event");
