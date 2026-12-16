@@ -3188,7 +3188,6 @@ mod imp {
                 } else {
                     (meta, false)
                 };
-                let bytes = if is_b64 { decode_base64(data) } else { percent_decode_bytes(data) };
                 let ext = match mime {
                     "image/jpeg" => "jpg",
                     "image/png" => "png",
@@ -3203,10 +3202,34 @@ mod imp {
                 };
                 let name = if ext.is_empty() { "download".to_string() } else { format!("download.{ext}") };
                 if let Some(path) = choose_download_path(Path::new(&name), &(None, true), self.window_hwnd()) {
-                    match std::fs::write(&path, &bytes) {
-                        Ok(()) => debug_log(&format!("save-as data: wrote {} bytes to {}", bytes.len(), path.display())),
-                        Err(e) => debug_log(&format!("save-as data: write failed: {e}")),
-                    }
+                    // Decode + write off the UI thread (data: URLs
+                    // can be megabytes) and surface the download in
+                    // the UI like every other path (Chrome parity).
+                    let data_owned = data.to_string();
+                    let dl_proxy = self.proxy.clone();
+                    let dl_url = url.clone();
+                    std::thread::spawn(move || {
+                        let _ = dl_proxy.send_event(UserEvent::DownloadStarted {
+                            url: dl_url.clone(),
+                            path: path.clone(),
+                        });
+                        let bytes = if is_b64 {
+                            decode_base64(&data_owned)
+                        } else {
+                            percent_decode_bytes(&data_owned)
+                        };
+                        let ok = std::fs::write(&path, &bytes).is_ok();
+                        if ok {
+                            debug_log(&format!("save-as data: wrote {} bytes to {}", bytes.len(), path.display()));
+                        } else {
+                            debug_log("save-as data: write failed");
+                        }
+                        let _ = dl_proxy.send_event(UserEvent::DownloadDone {
+                            url: dl_url,
+                            path: Some(path),
+                            success: ok,
+                        });
+                    });
                 }
                 return;
             }
@@ -3215,18 +3238,32 @@ mod imp {
                 return;
             };
             let path_s = path.to_string_lossy().to_string();
+            let dl_proxy = self.proxy.clone();
+            let dl_url = url.clone();
+            let _ = self.proxy.send_event(UserEvent::DownloadStarted {
+                url: dl_url.clone(),
+                path: path.clone(),
+            });
             std::thread::spawn(move || {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // "--" stops a page-controlled URL starting with '-'
+                // from being parsed as a curl option.
                 let out = std::process::Command::new("curl.exe")
-                    .args(["-L", "--fail", "--silent", "--show-error", "-o", &path_s, &url])
+                    .args(["-L", "--fail", "--silent", "--show-error", "-o", &path_s, "--", &url])
                     .creation_flags(CREATE_NO_WINDOW)
                     .status();
-                match out {
+                let success = matches!(out, Ok(st) if st.success());
+                match &out {
                     Ok(st) if st.success() => debug_log(&format!("save-as: saved {path_s}")),
                     Ok(st) => debug_log(&format!("save-as: curl exited {st} for {path_s}")),
                     Err(e) => debug_log(&format!("save-as: curl spawn failed: {e}")),
                 }
+                let _ = dl_proxy.send_event(UserEvent::DownloadDone {
+                    url: dl_url,
+                    path: Some(path),
+                    success,
+                });
             });
         }
 
