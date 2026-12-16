@@ -3111,6 +3111,11 @@ mod imp {
             match self.make_tracked_page_webview(id, &url, id != self.active_id) {
                 Ok((wv, fs, hwnd)) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        // Discarded/deferred tabs keep their per-tab
+                        // zoom across revive; the fresh webview
+                        // starts at 1.0, so re-apply it here (the
+                        // memory-saver path previously lost zoom).
+                        let _ = wv.zoom(t.zoom);
                         t.webview = Some(wv);
                         t.hwnd = hwnd;
                         t.applied_rect = None;
