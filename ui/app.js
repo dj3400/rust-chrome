@@ -351,6 +351,12 @@ function renderTabs() {
       el.classList.toggle("tab-loading", !!tab.loading);
       el.classList.toggle("discarded", !!tab.discarded);
       el.classList.toggle("audible", !!tab.audible);
+      el.classList.toggle("muted", !!tab.muted);
+      const spk = el.querySelector(".tab-audio");
+      if (spk) {
+        const wantTip = tab.muted ? "Audio is muted \u2014 click to unmute" : "Audio is playing \u2014 click to mute";
+        if (spk.title !== wantTip) spk.title = wantTip;
+      }
       const fav = el.querySelector(".tab-favicon");
       if (fav && tab.loading) {
         if (!fav.querySelector(".spinner")) fav.innerHTML = `<span class="spinner"></span>`;
@@ -377,7 +383,7 @@ function renderTabs() {
   wrap.innerHTML = "";
   for (const tab of S.tabs) {
     const el = document.createElement("div");
-    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "") + (tab.pinned ? " pinned" : "") + (tab.audible ? " audible" : "");
+    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "") + (tab.pinned ? " pinned" : "") + (tab.audible ? " audible" : "") + (tab.muted ? " muted" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === S.activeTabId ? "true" : "false");
     el.dataset.tabId = tab.id;
@@ -399,6 +405,10 @@ function renderTabs() {
       if (e.button !== 0) return; // right/middle clicks must never activate a tab
       if (justDragged) return; // drop from a drag is not an activation click
       if (e.target.closest(".tab-close")) return;
+      if (e.target.closest(".tab-audio")) {
+        send({ cmd: "mute-tab", id: tab.id });
+        return;
+      }
       send({ cmd: "activate-tab", id: tab.id });
     });
     el.addEventListener("auxclick", (e) => {
@@ -406,7 +416,7 @@ function renderTabs() {
     });
     // Drag to reorder (Chrome tab dragging).
     el.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || tab.pinned || e.target.closest(".tab-close")) return;
+      if (e.button !== 0 || tab.pinned || e.target.closest(".tab-close") || e.target.closest(".tab-audio")) return;
       const startX = e.clientX;
       let dragging = false;
       const move = (ev) => {
@@ -2401,6 +2411,7 @@ document.addEventListener("keydown", (e) => {
   else if (mod && !e.shiftKey && key === "r") { e.preventDefault(); send({ cmd: "reload" }); }
   else if (mod && e.shiftKey && (key === "i" || key === "j" || key === "c")) { e.preventDefault(); send({ cmd: "devtools" }); }
   else if (mod && e.shiftKey && key === "b") { e.preventDefault(); send({ cmd: "toggle-bookmark-bar" }); }
+  else if (mod && e.shiftKey && key === "o") { e.preventDefault(); send({ cmd: "open-internal", page: "bookmarks" }); }
   else if (mod && key === "u") { e.preventDefault(); send({ cmd: "view-source" }); }
   else if (mod && key === "e") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (mod && key === "s") { e.preventDefault(); send({ cmd: "save-page" }); }

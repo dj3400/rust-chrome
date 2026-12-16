@@ -404,21 +404,26 @@ mod imp {
         history.replaceState = (...a) => { const r = callNative(nativeReplace, a); notify('replace'); return r; };
         addEventListener('popstate', () => notify('pop'));
       })();
-      // Audible-media indicator (Chrome's speaker icon): report only
-      // on change, polled cheaply once a second.
+      // Audible-media indicator (Chrome's speaker icon): report
+      // audible + muted state on change, polled once a second.
+      // Starts from null so the first check always posts (a fresh
+      // document must clear any stale host-side muted flag).
       (() => {
-        let last = false;
+        let lastA = null, lastM = null;
         const check = () => {
-          let audible = false;
+          let audible = false, muted = false;
           try {
             const els = document.querySelectorAll('video, audio');
             for (const el of els) {
-              if (!el.paused && !el.muted && el.volume > 0 && el.readyState > 2) { audible = true; break; }
+              if (!el.paused && el.readyState > 2) {
+                if (!el.muted && el.volume > 0) audible = true;
+                if (el.muted || el.volume === 0) muted = true;
+              }
             }
           } catch (e) {}
-          if (audible !== last) {
-            last = audible;
-            try { window.ipc.postMessage(JSON.stringify({ cmd: 'tab-audio', audible })); } catch (e) {}
+          if (audible !== lastA || muted !== lastM) {
+            lastA = audible; lastM = muted;
+            try { window.ipc.postMessage(JSON.stringify({ cmd: 'tab-audio', audible, muted })); } catch (e) {}
           }
         };
         setInterval(check, 1000);
@@ -560,6 +565,9 @@ mod imp {
         pinned: bool,
         /// Page currently plays audible media (speaker indicator).
         audible: bool,
+        /// Playing media is muted (speaker-with-slash indicator;
+        /// clicking it toggles tab mute like Chrome).
+        muted: bool,
         /// Current document is a view-source: rendering of `url`'s
         /// underlying page. WebView2 load events report the stripped
         /// underlying URL, so this flag (set at navigation initiation)
@@ -2241,6 +2249,7 @@ mod imp {
                         "zoom": t.zoom,
                         "pinned": t.pinned,
                         "audible": t.audible,
+                        "muted": t.muted,
                         "discarded": t.webview.is_none()
                             && t.internal.is_none()
                             && !t.url.is_empty()
@@ -2774,6 +2783,7 @@ mod imp {
                     tab.applied_visible = None;
                     tab.applied_dsf = 0.0;
                     tab.audible = false;
+                    tab.muted = false;
                     tab.fs_core = None;
                     tab.fs_token = None;
                     let y = self.ext_scroll_y.remove(&tab.id).unwrap_or(0);
@@ -2817,6 +2827,7 @@ mod imp {
                             tab.applied_visible = None;
                             tab.applied_dsf = 0.0;
                             tab.audible = false;
+                            tab.muted = false;
                             if let Some((core, token)) = fs {
                                 tab.fs_core = Some(core);
                                 tab.fs_token = Some(token);
@@ -3192,6 +3203,7 @@ mod imp {
                 applied_dsf: 0.0,
                 pinned: false,
                 audible: false,
+                muted: false,
                 view_source: false,
             };
             tab.view_source = tab.url.starts_with("view-source:");
@@ -3460,6 +3472,7 @@ mod imp {
                         t.applied_visible = None;
                         t.applied_dsf = 0.0;
                         t.audible = false;
+                        t.muted = false;
                         t.loading = true;
                         if let Some((core, token)) = fs {
                             t.fs_core = Some(core);
@@ -3482,6 +3495,7 @@ mod imp {
                 tab.applied_visible = None;
                 tab.applied_dsf = 0.0;
                 tab.audible = false;
+                tab.muted = false;
                 tab.internal = Some(kind.to_string());
                 tab.title = internal_label(kind).to_string();
                 tab.url = String::new();
@@ -3746,6 +3760,7 @@ mod imp {
                     tab.applied_visible = None;
                     tab.applied_dsf = 0.0;
                     tab.audible = false;
+                    tab.muted = false;
                     if let Some((core, token)) = fs {
                         tab.fs_core = Some(core);
                         tab.fs_token = Some(token);
@@ -4127,6 +4142,18 @@ mod imp {
                         let _ = wv.print();
                     }
                 }
+                "mute-tab" => {
+                    // Chrome: clicking the speaker icon toggles tab
+                    // mute. Direction from the page's live state:
+                    // if anything is playing unmuted, mute all media;
+                    // otherwise unmute. The page audio monitor then
+                    // reports the new audible/muted state back.
+                    if let Some(id) = value["id"].as_u64() {
+                        if let Some(wv) = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.webview.as_ref()) {
+                            let _ = wv.evaluate_script("(()=>{const els=[...document.querySelectorAll('video,audio')];const anyUnmutedPlaying=els.some(e=>!e.paused&&!e.muted);els.forEach(e=>{try{e.muted=anyUnmutedPlaying;}catch(err){}});})()");
+                        }
+                    }
+                }
                 "find" => {
                     let query = value["query"].as_str().unwrap_or("");
                     let dir = value["dir"].as_i64().unwrap_or(0);
@@ -4135,7 +4162,7 @@ mod imp {
                             self.find_status.clear();
                             self.push_state();
                         }
-                    } else if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                    } else if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()).or_else(|| if self.active_tab().map(|t| t.internal.is_some()).unwrap_or(false) { self.ui.as_ref() } else { None }) {
                         let q = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
                         let backwards = dir < 0;
                         let _ = wv.evaluate_script(&format!(
@@ -4156,6 +4183,15 @@ mod imp {
                 "find-close" => {
                     if !self.find_status.is_empty() {
                         self.find_status.clear();
+                        self.push_state();
+                    }
+                }
+                "find-count" => {
+                    // Count posts from internal pages arrive on the
+                    // UI surface's IPC (the find ran in the UI doc).
+                    let text = value["text"].as_str().unwrap_or("").to_string();
+                    if self.find_status != text {
+                        self.find_status = text;
                         self.push_state();
                     }
                 }
@@ -4714,9 +4750,11 @@ mod imp {
             }
             if value["cmd"].as_str() == Some("tab-audio") {
                 let audible = value["audible"].as_bool().unwrap_or(false);
+                let muted = value["muted"].as_bool().unwrap_or(false);
                 if let Some(tab) = self.tab_mut(tab_id) {
-                    if tab.audible != audible {
+                    if tab.audible != audible || tab.muted != muted {
                         tab.audible = audible;
+                        tab.muted = muted;
                         self.push_state();
                     }
                 }
@@ -6300,6 +6338,7 @@ mod imp {
                             tab.applied_visible = None;
                             tab.applied_dsf = 0.0;
                             tab.audible = false;
+                            tab.muted = false;
                             changed = true;
                             debug_log(&format!("memory saver: discarded tab {}", tab.id));
                         }

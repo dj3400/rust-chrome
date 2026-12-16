@@ -122,6 +122,13 @@ svg { pointer-events: none; }
 .tab:not(.pinned).audible .tab-close { display: none; }
 .tab:not(.pinned).audible:hover .tab-close { display: inline-flex; }
 .tab:not(.pinned).audible:hover .tab-audio { display: none; }
+.tab.muted .tab-audio { display: inline-flex; position: relative; }
+.tab.muted .tab-audio::after {
+  content: ""; position: absolute; left: 1px; right: 1px; top: 50%;
+  height: 1.6px; background: currentColor; transform: rotate(-45deg);
+}
+.tab:not(.pinned).muted:hover .tab-close { display: inline-flex; }
+.tab:not(.pinned).muted:hover .tab-audio { display: none; }
 
 .tab.discarded{opacity:.55}
 .tab.discarded .tab-favicon{filter:grayscale(1)}
