@@ -3261,6 +3261,10 @@ mod imp {
             if needs_webview {
                 let (wv, fs, hwnd) = self.make_tracked_page_webview(active_id, url, false)?;
                 if let Some(tab) = self.tab_mut(active_id) {
+                    // Same re-apply as revive: the tab may carry a
+                    // zoom from before it was converted to an
+                    // internal page; fresh webviews start at 1.0.
+                    let _ = wv.zoom(tab.zoom);
                     tab.webview = Some(wv);
                     tab.hwnd = hwnd;
                     tab.applied_rect = None;
