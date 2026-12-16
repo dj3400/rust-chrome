@@ -534,6 +534,12 @@ mod imp {
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
+        /// Bounded expansion height in CSS px from the window top
+        /// (0 = full window). Suggestions dropdown / find bar only
+        /// need a slice below the strip; expanding full-window for
+        /// them made the transparent UI surface eat page clicks
+        /// over the whole viewport while they were open.
+        ui_expand_css_h: std::cell::Cell<f64>,
         bg_dark_applied: bool,
         /// Last bounds/visibility applied to the UI surface (see Tab).
         ui_applied_rect: Option<(i32, i32, i32, i32)>,
@@ -1788,7 +1794,7 @@ mod imp {
         /// eating page clicks (phantom clicks).
         fn dismiss_ui_popups(&mut self) {
             if self.ui_expanded {
-                self.set_ui_expanded(false);
+                self.set_ui_expanded(false, 0.0);
             }
             if let Some(ui) = &self.ui {
                 let _ = ui.evaluate_script(
@@ -1797,11 +1803,26 @@ mod imp {
             }
         }
 
-        /// Expand the UI webview to the full window (for popups/menus
-        /// that extend below the chrome strip) or restore via layout().
-        fn set_ui_expanded(&mut self, expanded: bool) {
+        /// The rect the UI surface gets while expanded: full window,
+        /// or bounded to ui_expand_css_h CSS px from the top when
+        /// the UI asked for a slice (dropdown/find bar).
+        fn expanded_rect(&self, full: (i32, i32, i32, i32), dsf: f64) -> (i32, i32, i32, i32) {
+            let h = self.ui_expand_css_h.get();
+            if h > 0.0 {
+                let want = (h * dsf).round() as i32;
+                (full.0, full.1, full.2, want.clamp(1, full.3))
+            } else {
+                full
+            }
+        }
+
+        /// Expand the UI webview (full window, or bounded to css_h
+        /// CSS px from the top when > 0) for popups/menus that extend
+        /// below the chrome strip, or restore via layout().
+        fn set_ui_expanded(&mut self, expanded: bool, css_h: f64) {
             if expanded {
                 self.ui_expanded = true;
+                self.ui_expand_css_h.set(css_h);
                 debug_log("popup-open: UI expanded full-window");
                 let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
                 let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
@@ -1811,8 +1832,8 @@ mod imp {
                 // wry's set_bounds uses SWP_NOZORDER so it stays on top.
                 let raised = raise_ui_child_to_top(self.window_hwnd());
                 popup_log(&format!("expand: raised_ui={raised}"));
-                let full = self.surface_layout().2;
                 let dsf = self.bound_factor();
+                let full = self.expanded_rect(self.surface_layout().2, dsf);
                 if let Some(ui) = &self.ui {
                     if ui.set_visible(true).is_ok() {
                         self.ui_applied_visible = Some(true);
@@ -1838,6 +1859,7 @@ mod imp {
                 }
             } else {
                 self.ui_expanded = false;
+                self.ui_expand_css_h.set(0.0);
                 debug_log("popup-closed: UI restored to strip");
                 popup_log("collapse: UI restored to strip");
                 self.layout();
@@ -1971,9 +1993,10 @@ mod imp {
                         }
                     }
                     raise_ui_child_to_top(parent);
-                    if surface_needs_apply(self.ui_hwnd, parent, full_rect, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
-                        apply_surface_rect(ui, self.ui_hwnd, full_rect, dsf);
-                        self.ui_applied_rect = Some(full_rect);
+                    let bounded = self.expanded_rect(full_rect, dsf);
+                    if surface_needs_apply(self.ui_hwnd, parent, bounded, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
+                        apply_surface_rect(ui, self.ui_hwnd, bounded, dsf);
+                        self.ui_applied_rect = Some(bounded);
                         self.ui_applied_dsf = dsf;
                     }
                 } else {
@@ -3608,10 +3631,11 @@ mod imp {
                     }
                 }
                 "popup-open" => {
-                    self.set_ui_expanded(true);
+                    let h = value["h"].as_f64().unwrap_or(0.0);
+                    self.set_ui_expanded(true, h);
                 }
                 "popup-closed" => {
-                    self.set_ui_expanded(false);
+                    self.set_ui_expanded(false, 0.0);
                 }
                 "mouse-debug" => {
                     if let Some(m) = value["msg"].as_str() {
@@ -4735,6 +4759,7 @@ mod imp {
             bound_cache: std::cell::Cell::new((0.0, 0)),
             cursor_icon_code: std::cell::Cell::new(0),
             ui_expanded: false,
+            ui_expand_css_h: std::cell::Cell::new(0.0),
             bg_dark_applied: true,
             ui_applied_rect: None,
             ui_applied_visible: None,
@@ -5362,7 +5387,7 @@ mod imp {
                     // full-window UI surface would keep eating every
                     // page click while showing nothing.
                     if app.ui_expanded {
-                        app.set_ui_expanded(false);
+                        app.set_ui_expanded(false, 0.0);
                     }
                     *app.last_push_sig.borrow_mut() = String::new();
                     app.last_sent_snap_ver.set(0);

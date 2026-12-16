@@ -656,18 +656,30 @@ let popupRevealPending = false;
 // collapse->expand flicker cycle.
 let popupExpandedDesired = false;
 let popupSyncQueued = false;
+let popupSentH = 0; // 0 = collapsed, -1 = full window, >0 = bounded css px from top
 function syncPopupExpanded() {
   if (popupSyncQueued) return;
   popupSyncQueued = true;
   queueMicrotask(() => {
     popupSyncQueued = false;
-    const want =
-      !document.getElementById("menu-popup").hidden ||
-      !document.getElementById("omni-dropdown").hidden ||
-      !document.getElementById("find-bar").hidden;
-    if (want !== popupExpandedDesired) {
-      popupExpandedDesired = want;
-      send({ cmd: want ? "popup-open" : "popup-closed" });
+    const menuOpen = !document.getElementById("menu-popup").hidden;
+    const ddOpen = !document.getElementById("omni-dropdown").hidden;
+    const fbOpen = !document.getElementById("find-bar").hidden;
+    const chromeH = 92 + (S && S.bookmarkBarVisible ? 30 : 0);
+    // Menus may extend anywhere: full window. The suggestions
+    // dropdown and find bar only need a slice below the strip;
+    // expanding full-window for them made the transparent UI
+    // surface eat page clicks over the whole viewport.
+    let want = 0;
+    if (menuOpen) want = -1;
+    else if (ddOpen) want = chromeH + (omniDrop.offsetHeight || 0) + 12;
+    else if (fbOpen) want = chromeH + 52;
+    if (want !== popupSentH) {
+      popupSentH = want;
+      popupExpandedDesired = want !== 0;
+      if (want === 0) send({ cmd: "popup-closed" });
+      else if (want < 0) send({ cmd: "popup-open" });
+      else send({ cmd: "popup-open", h: want });
     }
   });
 }
@@ -1867,6 +1879,14 @@ omniInput.addEventListener("blur", () => {
   setTimeout(hideSuggestions, 120);
   renderToolbar();
 });
+// Dismiss suggestions the moment a press lands outside the
+// omnibox instead of waiting out the blur timer (the expanded
+// UI layer covers the page until the collapse lands).
+document.addEventListener("mousedown", (e) => {
+  if (!omniDrop.hidden && !omniBox.contains(e.target) && !omniDrop.contains(e.target)) {
+    hideSuggestions();
+  }
+}, true);
 omniInput.addEventListener("input", () => {
   omniSelected = -1;
   renderSuggestions();
