@@ -419,8 +419,9 @@ mod imp {
         OpenTab(String),
         /// Periodic geometry watchdog: re-applies the surface layout
         /// when the window's physical size or DPI scale changed without
-        /// a matching window event reaching us.
-        GeomTick,
+        /// a matching window event reaching us. Carries the send
+        /// timestamp (ms) so the handler can measure queue lag.
+        GeomTick(u64),
         DownloadStarted {
             url: String,
             path: PathBuf,
@@ -520,6 +521,12 @@ mod imp {
         /// SPA replaceState sites can fire url-change at input rate,
         /// and each pass used to rewrite the whole overlay file).
         last_persist_write_ms: u64,
+        /// Cached bound_factor (value, computed-at ms): resolving it
+        /// enumerates child windows + class names, which ran on
+        /// every Resized event during drags. 1s TTL is ample: child
+        /// DPI only changes on monitor moves, and the geometry
+        /// watchdog re-checks within its 500ms cadence regardless.
+        bound_cache: std::cell::Cell<(f64, u64)>,
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
@@ -835,6 +842,12 @@ mod imp {
     static KIND_FOCUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static KIND_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const KIND_NAMES: [&str; 7] = ["resized", "moved", "cursor", "wheel", "user", "focus", "other"];
+    /// Last measured GeomTick queue lag (ms between the watchdog
+    /// thread sending a tick and the main loop handling it): the
+    /// direct starvation signal. Raw callback rate false-fires on
+    /// benign fast input (tao expands each OS message into several
+    /// callbacks), so the flood detector keys off lag instead.
+    static GEOMTICK_LAG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     const PHASE_IDLE: u64 = 0;
@@ -1518,9 +1531,16 @@ mod imp {
         /// the authoritative "how big is one CSS pixel" value for the
         /// surfaces.
         fn bound_factor(&self) -> f64 {
-            webview_child_dpi(self.window_hwnd())
+            let (cached, at_ms) = self.bound_cache.get();
+            let now = unix_now_ms();
+            if cached > 0.0 && now.saturating_sub(at_ms) < 1000 {
+                return cached;
+            }
+            let v = webview_child_dpi(self.window_hwnd())
                 .map(|d| d as f64 / 96.0)
-                .unwrap_or_else(|| self.scale.max(0.5))
+                .unwrap_or_else(|| self.scale.max(0.5));
+            self.bound_cache.set((v, now));
+            v
         }
 
         /// Layout of the two surfaces in *physical* pixels:
@@ -1579,7 +1599,15 @@ mod imp {
             // window itself reporting a resize.
             let bound = self.bound_factor();
             let bound_changed = (bound - self.bound_scale).abs() > 0.001;
-            let is_drift = self.surfaces_drifted();
+            // Drift enumeration (child rects + visibility probes per
+            // surface) only matters when nothing else changed: on
+            // the drag-resize path this runs per Resized event, and
+            // a real size/scale change layouts regardless.
+            let is_drift = if !scale_changed && !size_changed && !bound_changed {
+                self.surfaces_drifted()
+            } else {
+                false
+            };
             if !scale_changed && !size_changed && !bound_changed && !is_drift {
                 return false;
             }
@@ -4641,6 +4669,7 @@ mod imp {
             last_state_save_unix: 0,
             last_resize_push_ms: 0,
             last_persist_write_ms: 0,
+            bound_cache: std::cell::Cell::new((0.0, 0)),
             ui_expanded: false,
             bg_dark_applied: true,
             ui_applied_rect: None,
@@ -4789,11 +4818,13 @@ mod imp {
                     } else {
                         stalled = false;
                     }
-                    // Storm detector: sustained extreme callback
-                    // rates mean the loop is flooded (layout/resize
-                    // churn re-entering faster than it drains) — the
-                    // heartbeat stays fresh so the stall check above
-                    // never fires, yet the window is starved frozen.
+                    // Flood detector: keyed on measured GeomTick
+                    // queue lag, not raw callback rate (tao expands
+                    // each OS message into several callbacks, so
+                    // benign fast input legitimately hits 1000s/s
+                    // once handlers are cheap). Sustained lag means
+                    // expensive handlers are starving the loop while
+                    // the heartbeat stays fresh.
                     let cb_now = CALLBACK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
                     let elapsed_s = now_ms.saturating_sub(last_cb_ms).max(1) as f64 / 1000.0;
                     let rate = cb_now.saturating_sub(last_cb_count) as f64 / elapsed_s;
@@ -4812,7 +4843,8 @@ mod imp {
                         kind_accum[i] += kinds_now[i].saturating_sub(last_kind_counts[i]);
                         last_kind_counts[i] = kinds_now[i];
                     }
-                    if rate > 250.0 {
+                    let lag = GEOMTICK_LAG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if lag > 250 {
                         hot_windows += 1;
                         if hot_windows >= 3 && !storm {
                             storm = true;
@@ -4830,18 +4862,18 @@ mod imp {
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             popup_log(&format!(
-                                "STORM callbacks/s={rate:.0} phase={} kinds[{kinds_s}] (event loop flooded, window starved)",
+                                "LAG geomtick_wait_ms={lag} callbacks/s={rate:.0} phase={} kinds[{kinds_s}] (event loop starved)",
                                 phase_name(PHASE.load(std::sync::atomic::Ordering::Relaxed))
                             ));
                         }
                     } else {
                         hot_windows = 0;
-                        if rate < 30.0 {
+                        if lag < 50 {
                             storm = false;
                             kind_accum = [0; 7];
                         }
                     }
-                    if geom_proxy.send_event(UserEvent::GeomTick).is_err() {
+                    if geom_proxy.send_event(UserEvent::GeomTick(now_ms)).is_err() {
                         break;
                     }
                 }
@@ -5501,7 +5533,11 @@ mod imp {
                     }
                     app.push_state();
                 }
-                Event::UserEvent(UserEvent::GeomTick) => {
+                Event::UserEvent(UserEvent::GeomTick(sent_ms)) => {
+                    GEOMTICK_LAG_MS.store(
+                        unix_now_ms().saturating_sub(sent_ms),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     set_phase(PHASE_GEOM);
                     app.sync_geometry();
                 }
