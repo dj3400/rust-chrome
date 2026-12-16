@@ -322,6 +322,24 @@ function renderWindowControls() {
 }
 
 let lastTabsSig = "";
+/* Chrome: the tab strip scrolls when tabs overflow instead of
+   clipping them unreachable. Wheel over the strip scrolls
+   horizontally, arrow buttons appear at the strip ends, and
+   the active tab is always scrolled into view. */
+function ensureTabVisible(wrap, el) {
+  if (!wrap || !el) return;
+  const wr = wrap.getBoundingClientRect();
+  const tr = el.getBoundingClientRect();
+  if (tr.left < wr.left) wrap.scrollLeft -= wr.left - tr.left;
+  else if (tr.right > wr.right) wrap.scrollLeft += tr.right - wr.right;
+}
+function updateTabScrollButtons() {
+  const wrap = $("#tabs");
+  if (!wrap) return;
+  const max = wrap.scrollWidth - wrap.clientWidth;
+  setVisible($("#tab-scroll-left"), max > 1 && wrap.scrollLeft > 1);
+  setVisible($("#tab-scroll-right"), max > 1 && wrap.scrollLeft < max - 1);
+}
 function renderTabs() {
   // Structural sig: tab ids (in order), internal kind, pinned.
   // Everything else — title, favicon, loading spinner, audible
@@ -376,7 +394,11 @@ function renderTabs() {
         }
       }
     }
-    if (ok) return;
+    if (ok) {
+      ensureTabVisible(wrap0, wrap0.querySelector(".tab.active"));
+      updateTabScrollButtons();
+      return;
+    }
   }
   lastTabsSig = sig;
   const wrap = $("#tabs");
@@ -475,6 +497,8 @@ function renderTabs() {
     });
     wrap.appendChild(el);
   }
+  ensureTabVisible(wrap, wrap.querySelector(".tab.active"));
+  updateTabScrollButtons();
 }
 
 function setVisible(el, show) {
@@ -509,10 +533,14 @@ function renderToolbar() {
   const isSearch = tab.internal || !tab.url || !looksLikeUrl(input.value) && !tab.url;
   const showLock = Boolean(tab.url && tab.url.startsWith("https://") && !tab.internal);
   setVisible($("#omni-lock"), showLock);
-  setVisible($("#omni-search"), !showLock);
+  const showInfo = !showLock && Boolean(tab.url && !tab.internal);
+  setVisible($("#omni-info"), showInfo);
+  setVisible($("#omni-search"), !showLock && !showInfo);
   $("#omni-icon").title = showLock
     ? "Connection is secure"
-    : tab.internal
+    : showInfo
+      ? "Not secure"
+      : tab.internal
       ? internalTitle(tab.internal)
       : "Search or type a URL";
 
@@ -1931,7 +1959,16 @@ function renderSuggestions() {
     row.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const sug = omniSuggestions[Number(row.dataset.sug)];
-      if (sug && sug.url) navigateTo(sug.url);
+      if (!sug || !sug.url) return;
+      // Chrome: Ctrl/Cmd/middle-click a suggestion opens it in a
+      // new tab instead of navigating the current one.
+      if (e.ctrlKey || e.metaKey || e.button === 1) {
+        hideSuggestions();
+        omniInput.blur();
+        send({ cmd: "open-tab", url: sug.url });
+      } else {
+        navigateTo(sug.url);
+      }
     });
     row.addEventListener("mouseenter", () => setStatus(sugUrl(row)));
   });
@@ -2085,10 +2122,24 @@ function showSiteInfo(anchor) {
   openPopup(html, anchor, false);
 }
 $("#omni-icon").addEventListener("click", () => showSiteInfo($("#omni-icon")));
-$("#nav-reload").addEventListener("click", () => {
+$("#nav-reload").addEventListener("click", (e) => {
   const tab = activeTab();
-  send({ cmd: tab && tab.loading ? "stop" : "reload" });
+  if (tab && tab.loading) { send({ cmd: "stop" }); return; }
+  // Chrome: Shift/Ctrl/middle-click Reload = hard reload.
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.button === 1) send({ cmd: "hard-reload" });
+  else send({ cmd: "reload" });
 });
+/* Tab-strip scrolling (see ensureTabVisible). */
+$("#tabs").addEventListener("scroll", updateTabScrollButtons, { passive: true });
+$("#tab-scroll-left").addEventListener("click", () => $("#tabs").scrollBy({ left: -240, behavior: "smooth" }));
+$("#tab-scroll-right").addEventListener("click", () => $("#tabs").scrollBy({ left: 240, behavior: "smooth" }));
+$("#tabstrip").addEventListener("wheel", (e) => {
+  const wrap = $("#tabs");
+  if (wrap.scrollWidth <= wrap.clientWidth) return;
+  if (e.target.closest && e.target.closest("#tabsearch-popup")) return;
+  e.preventDefault();
+  wrap.scrollLeft += Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+}, { passive: false });
 $("#nav-home").addEventListener("click", () => send({ cmd: "home" }));
 $("#newtab-btn").addEventListener("click", () => send({ cmd: "new-tab" }));
 $("#star-btn").addEventListener("click", () => {
