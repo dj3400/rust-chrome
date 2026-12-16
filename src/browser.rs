@@ -78,9 +78,20 @@ mod imp {
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'reload' }));
           return;
         }
+        if (e.key === 'F6') {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'focus-omnibox' }));
+          return;
+        }
+        if (e.key === 'Escape' && !document.getElementById('rc-ctx-menu')) {
+          // Chrome: Esc stops the page load (unless our own
+          // context menu is open, where Esc just closes it).
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'stop' }));
+        }
         if (e.altKey && !e.ctrlKey && !e.metaKey) {
           if (e.key === 'ArrowLeft') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'back' })); }
           else if (e.key === 'ArrowRight') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'forward' })); }
+          else if (e.key.toLowerCase() === 'd') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'focus-omnibox' })); }
           return;
         }
         if (!(e.ctrlKey || e.metaKey)) return;
@@ -91,6 +102,7 @@ mod imp {
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
+        if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
         if (e.shiftKey && k === 'o') action = 'bookmarks';
         if (e.key === 'PageDown') action = 'next-tab';
         if (e.key === 'PageUp') action = 'prev-tab';
@@ -4584,6 +4596,16 @@ mod imp {
                 "forward" => self.history_go(1),
                 "toggle-fullscreen" => {
                     let _ = self.handle_ipc(r#"{"cmd":"toggle-fullscreen"}"#);
+                }
+                "stop" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"stop"}"#);
+                }
+                "close-window" => {
+                    // Route through the normal IPC quit path so
+                    // Ok(true) reaches the event loop exit check.
+                    let _ = self.proxy.send_event(UserEvent::Ipc(
+                        r#"{"cmd":"close-window"}"#.to_string(),
+                    ));
                 }
                 _ if action.starts_with("switch-tab-") => {
                     if let Ok(n) = action["switch-tab-".len()..].parse::<usize>() {

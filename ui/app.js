@@ -2202,6 +2202,7 @@ document.addEventListener("keydown", (e) => {
   if (mod && e.shiftKey && key === "t") { e.preventDefault(); send({ cmd: "reopen-closed" }); }
   else if (mod && e.shiftKey && key === "o") { e.preventDefault(); send({ cmd: "open-internal", page: "bookmarks" }); }
   else if (mod && key === "t") { e.preventDefault(); send({ cmd: "new-tab" }); }
+  else if (mod && e.shiftKey && key === "w") { e.preventDefault(); send({ cmd: "close-window" }); }
   else if (mod && key === "w") { e.preventDefault(); const t = activeTab(); if (t) send({ cmd: "close-tab", id: t.id }); }
   else if (mod && e.key === "Tab") {
     e.preventDefault();
@@ -2234,6 +2235,8 @@ document.addEventListener("keydown", (e) => {
   else if (mod && key === "0") { e.preventDefault(); send({ cmd: "zoom", reset: true }); }
   else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); send({ cmd: "back" }); }
   else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); send({ cmd: "forward" }); }
+  else if (e.key === "F6") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
+  else if (e.altKey && key === "d") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (e.key === "F11") { e.preventDefault(); send({ cmd: "toggle-fullscreen" }); }
   else if (e.key === "F5") { e.preventDefault(); send({ cmd: "reload" }); }
 });
