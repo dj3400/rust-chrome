@@ -754,8 +754,9 @@ function bookmarkBarItem(node) {
       }
     });
   } else {
-    el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(node.name))}</span>`;
-    el.title = node.name;
+    const label = node.name && node.name !== node.url ? node.name : hostOf(node.url);
+    el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(label))}</span>`;
+    el.title = label;
     el.addEventListener("click", (e) => {
       if (e.button !== 0) return; // right/middle clicks must never navigate
       if (e.ctrlKey || e.metaKey) send({ cmd: "open-tab-bg", url: node.url });
@@ -770,6 +771,11 @@ function bookmarkBarItem(node) {
   return el;
 }
 
+// Chrome never shows a bookmark's raw URL as its label — the
+// fallback is the site/host name (google.com), not the link.
+function hostOf(url) {
+  try { return new URL(url).hostname || url; } catch (e) { return url || ""; }
+}
 function shortLabel(name) {
   return name && name.length > 42 ? name.slice(0, 42) + "…" : name || "";
 }
@@ -985,7 +991,7 @@ function showFolderMenu(stack, anchorEl) {
     if (child.type === "folder") {
       html += `<div class="menu-item" data-action="folder-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}">${icon("folder", 18)}<span class="menu-label">${esc(child.name)}</span><span style="color:var(--text-dim)">${icon("chevronRight", 16)}</span></div>`;
     } else {
-      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.remove()"><span class="menu-label">${esc(child.name)}</span></div>`;
+      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.remove()"><span class="menu-label">${esc(child.name || hostOf(child.url))}</span></div>`;
     }
   }
   if (!(current.children || []).length) {
@@ -1353,7 +1359,7 @@ function bookmarkTreeHtml(nodes, depth, query) {
       if (query && !n.name.toLowerCase().includes(query) && !n.url.toLowerCase().includes(query)) continue;
       html += `<div class="list-row" style="padding-left:${20 + depth * 18}px" data-bm-url="${esc(n.url)}">
         <img class="fav" src="${esc(faviconUrl(n.url))}" alt="" onerror="this.remove()">
-        <div class="row-main"><div class="row-title">${esc(n.name || n.url)}</div><div class="row-sub">${esc(n.url)}</div></div>
+        <div class="row-main"><div class="row-title">${esc(n.name || hostOf(n.url))}</div><div class="row-sub">${esc(n.url)}</div></div>
         <button class="row-btn" title="Delete bookmark" data-bm-delete="${esc(encodeURIComponent(JSON.stringify({ guid: n.guid || null, url: n.url, local: Boolean(n.local) })))}">${icon("trash", 18)}</button></div>`;
     }
   }
@@ -2316,7 +2322,7 @@ $("#newtab-btn").addEventListener("click", () => send({ cmd: "new-tab" }));
 $("#star-btn").addEventListener("click", () => {
   const tab = activeTab();
   if (tab && tab.url && !tab.internal) {
-    send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || tab.url });
+    send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || "" });
   }
 });
 $("#ext-btn").addEventListener("click", (e) => showPuzzleMenu(e.currentTarget));
@@ -2725,7 +2731,7 @@ document.addEventListener("keydown", (e) => {
   else if (mod && key === "d") {
     e.preventDefault();
     const tab = activeTab();
-    if (tab && tab.url && !tab.internal) send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || tab.url });
+    if (tab && tab.url && !tab.internal) send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || "" });
   }
   else if (mod && key === "h") { e.preventDefault(); send({ cmd: "open-internal", page: "history" }); }
   else if (mod && !e.shiftKey && key === "j") { e.preventDefault(); send({ cmd: "open-internal", page: "downloads" }); }

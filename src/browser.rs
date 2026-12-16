@@ -63,6 +63,50 @@ mod imp {
     const STYLES_CSS: &str = include_str!("../ui/styles.css");
     const APP_JS: &str = include_str!("../ui/app.js");
 
+    /// Prime this webview's audio service (host-evaluated on page
+    /// load Finished — the post-load conditions where muted
+    /// autoplay reliably starts): a silent looping clip starts
+    /// muted (autoplay-safe), then switches to volume=0 real
+    /// output on 'playing'. That forces Chromium to spawn its
+    /// audio-service process + WASAPI session for this webview
+    /// immediately, so per-app capture tools (Discord application
+    /// share, which snapshots the shared window's process tree /
+    /// audio sessions when sharing starts) see this webview's
+    /// audio path from the first second — otherwise the audio
+    /// service only appears on first media playback and a share
+    /// started earlier comes up mute on the far end even though
+    /// local playback is fine. Verified by measurement: muted-
+    /// forever playback never creates a session (null sink);
+    /// muted->volume=0 creates one within ~2s; a play() issued
+    /// at DOMContentLoaded from document-start is rejected
+    /// (element stays paused), hence host-evaluating this after
+    /// load instead. Perfectly silent either way.
+    const AUDIO_PRIME_SCRIPT: &str = r#"
+      (() => {
+        try {
+          if (window.__rcAudioPrimed || window.top !== window) return;
+          window.__rcAudioPrimed = true;
+          const sr = 8000, n = 800;
+          const buf = new ArrayBuffer(44 + n * 2);
+          const dv = new DataView(buf);
+          const wstr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+          wstr(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); wstr(8, 'WAVE');
+          wstr(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+          dv.setUint16(22, 1, true); dv.setUint32(24, sr, true);
+          dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+          wstr(36, 'data'); dv.setUint32(40, n * 2, true);
+          const a = document.createElement('audio');
+          a.muted = true; a.loop = true;
+          a.style.display = 'none';
+          a.src = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+          a.addEventListener('playing', () => { a.muted = false; a.volume = 0; }, { once: true });
+          a.addEventListener('canplay', () => { if (a.paused) a.play().catch(() => {}); });
+          document.body.appendChild(a);
+          a.play().catch(() => {});
+        } catch (e) {}
+      })();
+    "#;
+
     /// Injected into every web page: forward browser shortcuts that fire
     /// while a page (not the UI surface) has focus.
     const PAGE_KEY_SCRIPT: &str = r#"
@@ -90,6 +134,9 @@ mod imp {
           if (location.protocol === 'http:' || location.protocol === 'https:') __post(m);
         };
       }
+      // Audio-service priming lives in AUDIO_PRIME_SCRIPT
+      // (evaluated by the host on load Finished): this
+      // document-start script can't reliably start playback.
       window.__rcSavePage = () => {
         try {
           window.ipc.postMessage(JSON.stringify({ cmd: 'save-page-html', html: '<!DOCTYPE html>\n' + document.documentElement.outerHTML }));
@@ -5031,13 +5078,26 @@ mod imp {
             } else if is_local {
                 self.local.starred.retain(|s| s.url != url);
             } else {
+                // Chrome never stores the URL as a bookmark's
+                // name. The UI can send an empty title (page
+                // still loading) or, from older versions, the
+                // URL itself — sanitize host-side: prefer the
+                // live tab's real title for this URL, else the
+                // host (google.com), mirroring Chrome showing
+                // the site name rather than a raw link.
+                let mut name = title.trim().to_string();
+                if name.is_empty() || name == url {
+                    name = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.url == url)
+                        .map(|t| t.title.trim().to_string())
+                        .filter(|t| !t.is_empty() && t != url)
+                        .unwrap_or_else(|| host_of(url));
+                }
                 self.local.starred.push(profile_sync::StarredBookmark {
                     url: url.to_string(),
-                    title: if title.is_empty() {
-                        host_of(url)
-                    } else {
-                        title.to_string()
-                    },
+                    title: name,
                 });
             }
             self.save_and_refresh();
@@ -6624,6 +6684,12 @@ mod imp {
                             if tab.internal.is_none() {
                                 if let Some(wv) = tab.webview.as_ref() {
                                     let _ = wv.evaluate_script(PAGE_KEY_SCRIPT);
+                                    // Spawn the audio service now
+                                    // (post-load) so per-app capture
+                                    // shares see this webview's audio
+                                    // path immediately. See
+                                    // AUDIO_PRIME_SCRIPT.
+                                    let _ = wv.evaluate_script(AUDIO_PRIME_SCRIPT);
                                 }
                             }
                         }

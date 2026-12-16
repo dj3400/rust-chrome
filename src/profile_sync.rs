@@ -1343,7 +1343,14 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
                 if !existing.contains(&star.url) {
                     bar.children.push(BookmarkNode {
                         kind: "url".to_string(),
-                        name: star.title.clone(),
+                        // Chrome never labels a bookmark with its
+                        // raw URL; self-heal stars saved by older
+                        // versions (title == url) to the host name.
+                        name: if star.title.trim().is_empty() || star.title == star.url {
+                            host_of(&star.url)
+                        } else {
+                            star.title.clone()
+                        },
                         url: Some(star.url.clone()),
                         guid: None,
                         children: Vec::new(),
