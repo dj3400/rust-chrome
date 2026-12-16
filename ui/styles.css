@@ -463,7 +463,9 @@ svg { pointer-events: none; }
   pointer-events: none;
 }
 #tab-tooltip[hidden] { display: none; }
-#tab-tip-title { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tab-tip-head { display: flex; align-items: center; gap: 8px; }
+#tab-tip-fav { width: 16px; height: 16px; flex: none; }
+#tab-tip-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #tab-tip-url { font-size: 12px; color: var(--text-dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #tabsearch-popup {
   position: fixed;

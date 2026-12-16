@@ -4298,6 +4298,7 @@ mod imp {
                                 ),
                                 _ => Vec::new(),
                             };
+                            debug_log(&format!("suggest id={id} items={}", items.len()));
                             let _ = proxy.send_event(UserEvent::LiveSuggestions { id, items });
                         });
                     }

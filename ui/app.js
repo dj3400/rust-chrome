@@ -347,6 +347,14 @@ function showTabTooltip(el) {
   const title = el.dataset.tipTitle || "";
   const url = el.dataset.tipUrl || "";
   $("#tab-tip-title").textContent = title || url;
+  const favEl = $("#tab-tip-fav");
+  const fav = el.dataset.tipFav || "";
+  favEl.style.display = fav ? "" : "none";
+  if (fav && favEl.dataset.src !== fav) {
+    favEl.dataset.src = fav;
+    favEl.onerror = () => { favEl.style.display = "none"; };
+    favEl.src = fav;
+  }
   const urlEl = $("#tab-tip-url");
   urlEl.textContent = url;
   urlEl.style.display = url && url !== title ? "" : "none";
@@ -400,6 +408,7 @@ function renderTabs() {
       if (titleEl && titleEl.textContent !== wantTitle) titleEl.textContent = wantTitle;
       el.dataset.tipTitle = tab.title || "";
       el.dataset.tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
+      el.dataset.tipFav = tab.url && !tab.internal ? faviconUrl(tab.url) : "";
       if (el.title) el.title = "";
       const isActive = tab.id === S.activeTabId;
       el.classList.toggle("active", isActive);
@@ -450,6 +459,7 @@ function renderTabs() {
     el.dataset.tabId = tab.id;
     el.dataset.tipTitle = tab.title || "";
     el.dataset.tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
+    el.dataset.tipFav = tab.url && !tab.internal ? faviconUrl(tab.url) : "";
     el.addEventListener("mouseenter", () => armTabTooltip(el));
     el.addEventListener("mouseleave", () => hideTabTooltip());
     let fav;
@@ -2175,6 +2185,16 @@ document.addEventListener("click", (e) => {
 });
 $("#nav-back").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; send({ cmd: "back" }); });
 $("#nav-fwd").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; send({ cmd: "forward" }); });
+/* Chrome: middle-click Back/Forward opens the adjacent history
+   entry in a new tab instead of navigating this one. */
+function navMiddleOpen(dir) {
+  const tab = activeTab();
+  if (!tab || !Array.isArray(tab.history) || tab.hist_index == null) return;
+  const url = tab.history[tab.hist_index + dir];
+  if (url) send({ cmd: "open-tab", url });
+}
+$("#nav-back").addEventListener("auxclick", (e) => { if (e.button === 1) navMiddleOpen(-1); });
+$("#nav-fwd").addEventListener("auxclick", (e) => { if (e.button === 1) navMiddleOpen(1); });
 
 /* Chrome: clicking the lock/verse icon opens site information. */
 function showSiteInfo(anchor) {
