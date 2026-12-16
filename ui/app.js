@@ -600,6 +600,13 @@ function bookmarkBarItem(node) {
   if (node.type === "folder") {
     el.innerHTML = `<span class="bb-label">${esc(node.name)}</span><svg class="caret" viewBox="0 0 24 24"><path d="${PATHS.chevronDown}"/></svg>`;
     el.addEventListener("click", (e) => showFolderMenu([node], e.currentTarget));
+    el.addEventListener("auxclick", (e) => {
+      if (e.button === 1) {
+        for (const child of flattenBookmarks(node.children || [])) {
+          if (child.url) send({ cmd: "open-tab-bg", url: child.url });
+        }
+      }
+    });
   } else {
     el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(node.name))}</span>`;
     el.title = node.name;
@@ -2346,6 +2353,7 @@ document.addEventListener("keydown", (e) => {
   else if (mod && e.shiftKey && key === "o") { e.preventDefault(); send({ cmd: "open-internal", page: "bookmarks" }); }
   else if (mod && key === "t") { e.preventDefault(); send({ cmd: "new-tab" }); }
   else if (mod && e.shiftKey && key === "w") { e.preventDefault(); send({ cmd: "close-window" }); }
+  else if (mod && e.shiftKey && key === "q") { e.preventDefault(); send({ cmd: "close-window" }); }
   else if (mod && key === "w") { e.preventDefault(); const t = activeTab(); if (t) send({ cmd: "close-tab", id: t.id }); }
   else if (mod && e.key === "Tab") {
     e.preventDefault();

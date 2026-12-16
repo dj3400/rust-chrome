@@ -140,6 +140,7 @@ mod imp {
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
         if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
+        if (e.ctrlKey && e.shiftKey && k === 'q') action = 'quit';
         if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) action = 'devtools';
         if (e.ctrlKey && e.shiftKey && k === 'b') action = 'toggle-bookmark-bar';
         if (e.ctrlKey && e.shiftKey && k === 'a') action = 'tab-search';
@@ -3542,6 +3543,15 @@ mod imp {
         }
 
         fn reload_active(&mut self) {
+            // Internal pages render in the UI surface; reloading means
+            // reloading that document (Chrome reloads the settings
+            // page the same way). Previously a silent no-op.
+            if self.active_tab().map(|t| t.internal.is_some()).unwrap_or(false) {
+                if let Some(ui) = &self.ui {
+                    let _ = ui.evaluate_script("location.reload()");
+                }
+                return;
+            }
             let Some(tab) = self.active_tab() else { return };
             let url = tab.url.clone();
             let Some(wv) = tab.webview.as_ref() else { return };
@@ -3561,6 +3571,12 @@ mod imp {
         /// Page.reload with ignoreCache. Falls back to a plain
         /// reload when the core is unavailable.
         fn hard_reload_active(&mut self) {
+            if self.active_tab().map(|t| t.internal.is_some()).unwrap_or(false) {
+                if let Some(ui) = &self.ui {
+                    let _ = ui.evaluate_script("location.reload()");
+                }
+                return;
+            }
             let Some(tab) = self.active_tab() else { return };
             let core = tab.fs_core.clone();
             let url = tab.url.clone();
@@ -4957,7 +4973,7 @@ mod imp {
                 "clear-data" => {
                     let _ = self.handle_ipc(r#"{"cmd":"open-internal","page":"settings"}"#);
                 }
-                "close-window" => {
+                "close-window" | "quit" => {
                     // Route through the normal IPC quit path so
                     // Ok(true) reaches the event loop exit check.
                     let _ = self.proxy.send_event(UserEvent::Ipc(
