@@ -1013,6 +1013,12 @@ function renderInternal() {
   if (tab.internal === lastInternalPage && sig === lastInternalSig) return;
   const samePage = tab.internal === lastInternalPage;
   const prevScroll = page.scrollTop;
+  // Remember the focused field (if any) so a host-driven
+  // re-render (sync/navigation changing the sig) does not steal
+  // focus/caret from text the user is actively editing.
+  const ae = document.activeElement;
+  const focusId = samePage && ae && page.contains(ae) ? ae.id : null;
+  const selStart = ae && typeof ae.selectionStart === "number" ? ae.selectionStart : null;
   const c = $("#internal-content");
   switch (tab.internal) {
     case "newtab": c.innerHTML = renderNewTab(); wireNewTab(); break;
@@ -1026,6 +1032,15 @@ function renderInternal() {
   lastInternalPage = tab.internal;
   lastInternalSig = sig;
   if (samePage) page.scrollTop = prevScroll;
+  if (focusId) {
+    const el = document.getElementById(focusId);
+    if (el) {
+      el.focus();
+      if (selStart !== null && el.setSelectionRange) {
+        try { el.setSelectionRange(selStart, selStart); } catch (e) {}
+      }
+    }
+  }
 }
 
 function renderNewTab() {
