@@ -516,6 +516,10 @@ mod imp {
         last_state_save_unix: i64,
         /// Last Resized-arm push_state time (drag-resize throttle).
         last_resize_push_ms: u64,
+        /// Last session-persist disk write (url-only churn throttle:
+        /// SPA replaceState sites can fire url-change at input rate,
+        /// and each pass used to rewrite the whole overlay file).
+        last_persist_write_ms: u64,
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
@@ -2231,15 +2235,30 @@ mod imp {
                 // did not change, so skip rewriting the overlay file.
                 return;
             }
+            // Structural changes (tab add/remove/reorder, active
+            // switch, pin/internal flips) write immediately.
+            // Url/title-only drift (SPA replaceState churn during
+            // playback or scroll) throttles disk writes to 5s: the
+            // in-memory baseline always updates above, so the next
+            // persist after the window flushes the latest urls.
+            let structural = self.local.session_tabs.len() != new_tabs.len()
+                || self.local.session_active != active_pos
+                || self.local.session_tabs.iter().zip(new_tabs.iter()).any(|(a, b)| {
+                    a.internal != b.internal || a.pinned != b.pinned
+                });
             self.local.session_active = active_pos;
             self.local.session_tabs = new_tabs;
-            if let Err(e) = profile_sync::save_local_state(&self.local) {
-                debug_log(&format!("session persist failed: {e}"));
-            } else {
-                self.last_state_save_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(self.last_state_save_unix);
+            let now_ms = unix_now_ms();
+            if structural || now_ms.saturating_sub(self.last_persist_write_ms) >= 5000 {
+                self.last_persist_write_ms = now_ms;
+                if let Err(e) = profile_sync::save_local_state(&self.local) {
+                    debug_log(&format!("session persist failed: {e}"));
+                } else {
+                    self.last_state_save_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(self.last_state_save_unix);
+                }
             }
         }
 
@@ -4621,6 +4640,7 @@ mod imp {
             history_dirty: false,
             last_state_save_unix: 0,
             last_resize_push_ms: 0,
+            last_persist_write_ms: 0,
             ui_expanded: false,
             bg_dark_applied: true,
             ui_applied_rect: None,
