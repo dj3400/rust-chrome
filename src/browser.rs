@@ -5356,6 +5356,14 @@ mod imp {
                     // sig dedupe would then suppress the re-send —
                     // leaving the UI on its mock fallback state.
                     // Force this one through.
+                    // A fresh UI document has no popups open: if the
+                    // pre-reload document left the layer expanded,
+                    // collapse it now - otherwise the transparent
+                    // full-window UI surface would keep eating every
+                    // page click while showing nothing.
+                    if app.ui_expanded {
+                        app.set_ui_expanded(false);
+                    }
                     *app.last_push_sig.borrow_mut() = String::new();
                     app.last_sent_snap_ver.set(0);
                     app.push_state();
