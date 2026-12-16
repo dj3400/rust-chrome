@@ -1465,6 +1465,8 @@ function renderSettings() {
           </select>`)}
         <label class="set-check"><input type="checkbox" id="set-clear-history" checked> Browsing history</label>
         <label class="set-check"><input type="checkbox" id="set-clear-downloads"> Download history</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-cookies" checked> Cookies and other site data</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-cache" checked> Cached images and files</label>
         <div class="set-panel-btns">
           <span class="s-sub" id="set-clear-done" hidden>Done — browsing data cleared.</span>
           <button class="set-btn-primary" id="set-clear-go">Clear data</button>
@@ -1792,6 +1794,8 @@ function wireSettings() {
       secs: Number($("#set-clear-range")?.value || 0),
       history: $("#set-clear-history")?.checked ?? true,
       downloads: $("#set-clear-downloads")?.checked ?? false,
+      cookies: $("#set-clear-cookies")?.checked ?? false,
+      cache: $("#set-clear-cache")?.checked ?? false,
     });
     const done = $("#set-clear-done");
     if (done) done.hidden = false;
@@ -2358,6 +2362,7 @@ document.addEventListener("keydown", (e) => {
     if (t) send({ cmd: "activate-tab", id: t.id });
   }
   else if (mod && e.shiftKey && key === "a") { e.preventDefault(); openTabSearch(); }
+  else if (mod && e.shiftKey && key === "delete") { e.preventDefault(); send({ cmd: "open-internal", page: "settings" }); }
   else if (mod && key === "l") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (mod && key === "k") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (mod && key === "f") { e.preventDefault(); showFindBar(true); }

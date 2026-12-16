@@ -1,6 +1,6 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.55"
+version = "1.0.56"
 edition = "2021"
 description = "Google Chrome, rewritten in Rust: Chrome-identical UI syncing your real Chrome profile, launched from the Start Menu shortcut this binary replaces"
 license = "MIT"
@@ -24,6 +24,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"
+windows-core = "0.61"
 
 [profile.release]
 opt-level = 3

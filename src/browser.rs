@@ -40,7 +40,13 @@ mod imp {
         CursorIcon, Fullscreen, ResizeDirection, Window, WindowBuilder,
     };
     use webview2_com::ContainsFullScreenElementChangedEventHandler;
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2Profile2, ICoreWebView2_13,
+        COREWEBVIEW2_BROWSING_DATA_KINDS,
+        COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+    };
+    use windows_core::Interface as _;
     use wry::http::{header::CONTENT_TYPE, Request, Response};
     use wry::{
         NewWindowFeatures, NewWindowResponse, PageLoadEvent, Rect, WebView,
@@ -97,6 +103,10 @@ mod imp {
           // Chrome: Esc stops the page load (unless our own
           // context menu is open, where Esc just closes it).
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'stop' }));
+        }
+        if (e.ctrlKey && e.shiftKey && e.key === 'Delete') {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'clear-data' }));
         }
         if (e.altKey && !e.ctrlKey && !e.metaKey) {
           if (e.key === 'ArrowLeft') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'back' })); }
@@ -1529,6 +1539,81 @@ mod imp {
         }
         fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
             self.tabs.iter_mut().find(|t| t.id == id)
+        }
+
+        fn clear_profile_data(
+            &self,
+            cookies: bool,
+            cache: bool,
+            cutoff_unix: i64,
+            now_unix: i64,
+            all_time: bool,
+        ) {
+            // Chrome's "Cookies and other site data" / "Cached
+            // images and files": clear via the WebView2 profile
+            // (all page webviews share it), honoring the time
+            // range when one is picked.
+            let mut kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+            if cookies {
+                kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES;
+            }
+            if cache {
+                kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE;
+            }
+            if kinds.0 == 0 {
+                return;
+            }
+            let Some(core) = self.tabs.iter().find_map(|t| t.fs_core.clone()) else {
+                debug_log("clear-browsing-data: no tab core available");
+                return;
+            };
+            let handler = ClearBrowsingDataCompletedHandler::create(Box::new(
+                |res: windows_core::Result<()>| {
+                    debug_log(&format!("clear-browsing-data profile result: {res:?}"));
+                    Ok(())
+                },
+            ));
+            unsafe {
+                // Profile() lives on ICoreWebView2_13.
+                let core13 = match core.cast::<ICoreWebView2_13>() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        debug_log(&format!("clear-browsing-data cast Core13 failed: {e:?}"));
+                        return;
+                    }
+                };
+                let profile = match core13.Profile() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        debug_log(&format!("clear-browsing-data Profile() failed: {e:?}"));
+                        return;
+                    }
+                };
+                match profile.cast::<ICoreWebView2Profile2>() {
+                    Ok(p2) => {
+                        let r = if all_time {
+                            p2.ClearBrowsingData(kinds, &handler)
+                        } else {
+                            // OLE Automation dates: days since
+                            // 1899-12-30 (25569 at the Unix epoch).
+                            let ole = |unix: i64| (unix as f64) / 86400.0 + 25569.0;
+                            p2.ClearBrowsingDataInTimeRange(
+                                kinds,
+                                ole(cutoff_unix),
+                                ole(now_unix + 1),
+                                &handler,
+                            )
+                        };
+                        debug_log(&format!(
+                            "clear-browsing-data kinds={} all_time={all_time} -> {r:?}",
+                            kinds.0
+                        ));
+                    }
+                    Err(e) => {
+                        debug_log(&format!("clear-browsing-data cast Profile2 failed: {e:?}"))
+                    }
+                }
+            }
         }
 
         fn recompute_bookmark_bar(&mut self) {
@@ -4204,6 +4289,13 @@ mod imp {
                     if value["downloads"].as_bool().unwrap_or(false) {
                         self.downloads.clear();
                     }
+                    let cookies = value["cookies"].as_bool().unwrap_or(false);
+                    let cache = value["cache"].as_bool().unwrap_or(false);
+                    debug_log(&format!(
+                        "clear-browsing-data arm cookies={cookies} cache={cache} secs={secs} tabs={}",
+                        self.tabs.len()
+                    ));
+                    self.clear_profile_data(cookies, cache, cutoff, now, secs <= 0);
                     self.save_and_refresh();
                 }
                 "reset-settings" => {
@@ -4752,6 +4844,9 @@ mod imp {
                 }
                 "tab-search" => {
                     ui_script(self, "window.__chromeUi && window.__chromeUi.openTabSearch()");
+                }
+                "clear-data" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"open-internal","page":"settings"}"#);
                 }
                 "close-window" => {
                     // Route through the normal IPC quit path so
