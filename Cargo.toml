@@ -1,6 +1,6 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.50"
+version = "1.0.51"
 edition = "2021"
 description = "Google Chrome, rewritten in Rust: Chrome-identical UI syncing your real Chrome profile, launched from the Start Menu shortcut this binary replaces"
 license = "MIT"
@@ -16,7 +16,7 @@ name = "setup"
 path = "src/bin/setup.rs"
 
 [dependencies]
-wry = "0.53"
+wry = { version = "0.53", features = ["devtools"] }
 tao = "0.34"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

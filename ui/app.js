@@ -217,6 +217,19 @@ function looksLikeUrl(text) {
   }
   return false;
 }
+function suffixInput(text, suffix) {
+  // Chrome Ctrl+Enter (.com) / Ctrl+Shift+Enter (.org): complete
+  // a bare single-label host. Dotted hosts fall through to the
+  // normal resolve path.
+  const t = (text || "").trim();
+  if (!t || /\s/.test(t) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) return null;
+  const m = t.match(/^([^/?#]+)(.*)$/);
+  if (!m) return null;
+  const host = m[1];
+  if (host.includes(".") && !host.endsWith(".")) return null;
+  const h = host.endsWith(".") ? host.slice(0, -1) : host;
+  return "https://" + h + suffix + m[2];
+}
 function resolveInput(text) {
   const t = (text || "").trim();
   if (!t) return null;
@@ -1924,6 +1937,8 @@ omniInput.addEventListener("keydown", (e) => {
     let url = null;
     if (omniSelected >= 0 && omniSuggestions[omniSelected]) {
       url = omniSuggestions[omniSelected].url;
+    } else if (e.ctrlKey) {
+      url = suffixInput(omniInput.value, e.shiftKey ? ".org" : ".com") || resolveInput(omniInput.value);
     } else {
       url = resolveInput(omniInput.value);
     }
@@ -2237,6 +2252,8 @@ document.addEventListener("keydown", (e) => {
   else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); send({ cmd: "forward" }); }
   else if (e.key === "F6") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (e.altKey && key === "d") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
+  else if (e.altKey && e.key === "Home") { e.preventDefault(); send({ cmd: "home" }); }
+  else if (e.key === "F12") { e.preventDefault(); send({ cmd: "devtools" }); }
   else if (e.key === "F11") { e.preventDefault(); send({ cmd: "toggle-fullscreen" }); }
   else if (e.key === "F5") { e.preventDefault(); send({ cmd: "reload" }); }
 });

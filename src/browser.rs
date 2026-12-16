@@ -83,6 +83,11 @@ mod imp {
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'focus-omnibox' }));
           return;
         }
+        if (e.key === 'F12') {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'devtools' }));
+          return;
+        }
         if (e.key === 'Escape' && !document.getElementById('rc-ctx-menu')) {
           // Chrome: Esc stops the page load (unless our own
           // context menu is open, where Esc just closes it).
@@ -92,6 +97,7 @@ mod imp {
           if (e.key === 'ArrowLeft') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'back' })); }
           else if (e.key === 'ArrowRight') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'forward' })); }
           else if (e.key.toLowerCase() === 'd') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'focus-omnibox' })); }
+          else if (e.key === 'Home') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'home' })); }
           return;
         }
         if (!(e.ctrlKey || e.metaKey)) return;
@@ -3682,6 +3688,15 @@ mod imp {
                         let _ = wv.evaluate_script("window.stop()");
                     }
                 }
+                "devtools" => {
+                    // WebView2 has no programmatic DevTools close
+                    // (no CloseDevToolsWindow in the SDK); F12
+                    // opens/focuses the inspector on the active
+                    // tab, its own close button dismisses it.
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        wv.open_devtools();
+                    }
+                }
                 "home" => {
                     match self
                         .local
@@ -4599,6 +4614,12 @@ mod imp {
                 }
                 "stop" => {
                     let _ = self.handle_ipc(r#"{"cmd":"stop"}"#);
+                }
+                "devtools" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"devtools"}"#);
+                }
+                "home" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"home"}"#);
                 }
                 "close-window" => {
                     // Route through the normal IPC quit path so
