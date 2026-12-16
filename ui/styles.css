@@ -420,6 +420,61 @@ svg { pointer-events: none; }
   color: var(--text);
 }
 #menu-popup[hidden] { display: none; }
+#tabsearch-popup {
+  position: fixed;
+  z-index: 100;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  background: var(--menu-bg);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+  padding: 6px 0;
+}
+#tabsearch-popup[hidden] { display: none; }
+#tabsearch-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px 8px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+}
+#tabsearch-head svg { width: 18px; height: 18px; color: var(--text-dim); flex: none; }
+#tabsearch-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+#tabsearch-list { max-height: 46vh; overflow-y: auto; }
+.ts-item { display: flex; align-items: center; gap: 8px; padding: 6px 12px; cursor: pointer; }
+.ts-item:hover, .ts-item.selected { background: var(--hover); }
+.ts-item img { width: 16px; height: 16px; flex: none; }
+.ts-item .ts-pin { width: 14px; height: 14px; color: var(--text-dim); flex: none; }
+.ts-item .ts-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.ts-item.active .ts-title { font-weight: 600; }
+.ts-item .ts-url {
+  color: var(--text-dim);
+  font-size: 11px;
+  flex: none;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ts-item .ts-x { flex: none; }
+.ts-empty { padding: 10px 12px; color: var(--text-dim); font-size: 13px; }
 
 .menu-item {
   display: flex;

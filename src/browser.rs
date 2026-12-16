@@ -110,13 +110,14 @@ mod imp {
         const map = {
           t: 'new-tab', w: 'close-tab', l: 'focus-omnibox', f: 'find',
           d: 'bookmark', r: 'reload', p: 'print', h: 'history', j: 'downloads', s: 'save-page',
-          u: 'view-source', e: 'focus-omnibox',
+          u: 'view-source', e: 'focus-omnibox', k: 'focus-omnibox',
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
         if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
         if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) action = 'devtools';
         if (e.ctrlKey && e.shiftKey && k === 'b') action = 'toggle-bookmark-bar';
+        if (e.ctrlKey && e.shiftKey && k === 'a') action = 'tab-search';
         if (e.shiftKey && k === 'o') action = 'bookmarks';
         if (e.key === 'PageDown') action = 'next-tab';
         if (e.key === 'PageUp') action = 'prev-tab';
@@ -4748,6 +4749,9 @@ mod imp {
                 }
                 "view-source" => {
                     let _ = self.handle_ipc(r#"{"cmd":"view-source"}"#);
+                }
+                "tab-search" => {
+                    ui_script(self, "window.__chromeUi && window.__chromeUi.openTabSearch()");
                 }
                 "close-window" => {
                     // Route through the normal IPC quit path so

@@ -304,6 +304,7 @@ function renderAll() {
     (92 + (S.bookmarkBarVisible ? 30 : 0)) + "px"
   );
   renderTabs();
+  if (tsOpen) renderTabSearch();
   renderToolbar();
   renderBookmarkBar();
   renderInternal();
@@ -700,6 +701,7 @@ function syncPopupExpanded() {
     let want = 0;
     if (menuOpen) want = -1;
     else if (ddOpen) want = chromeH + (omniDrop.offsetHeight || 0) + 12;
+    else if (tsOpen) want = chromeH + ($('#tabsearch-popup').offsetHeight || 220) + 12;
     else if (fbOpen) want = chromeH + 52;
     if (want !== popupSentH) {
       popupSentH = want;
@@ -1938,6 +1940,9 @@ omniInput.addEventListener("keydown", (e) => {
     let url = null;
     if (omniSelected >= 0 && omniSuggestions[omniSelected]) {
       url = omniSuggestions[omniSelected].url;
+    } else if (e.altKey) {
+      const u2 = resolveInput(omniInput.value);
+      if (u2) send({ cmd: "open-tab", url: u2 });
     } else if (e.ctrlKey) {
       url = suffixInput(omniInput.value, e.shiftKey ? ".org" : ".com") || resolveInput(omniInput.value);
     } else {
@@ -2013,6 +2018,120 @@ $("#find-input").addEventListener("keydown", (e) => {
 $("#find-next").addEventListener("click", () => doFind(1));
 $("#find-prev").addEventListener("click", () => doFind(-1));
 $("#find-close").addEventListener("click", hideFindBar);
+
+/* ------------------------------------------------------------- tab search */
+let tsOpen = false;
+let tsSelected = 0;
+function tsHost(u) {
+  try { return new URL(u).hostname; } catch (e) { return ""; }
+}
+function tsFiltered() {
+  const q = ($("#tabsearch-input").value || "").toLowerCase();
+  return (S.tabs || []).filter(
+    (t) => !q || (t.title || "").toLowerCase().includes(q) || (t.url || "").toLowerCase().includes(q)
+  );
+}
+function renderTabSearch() {
+  const list = $("#tabsearch-list");
+  const items = tsFiltered();
+  if (tsSelected >= items.length) tsSelected = Math.max(0, items.length - 1);
+  list.innerHTML = "";
+  if (!items.length) {
+    const d = document.createElement("div");
+    d.className = "ts-empty";
+    d.textContent = "No tabs match";
+    list.appendChild(d);
+    return;
+  }
+  items.forEach((t, i) => {
+    const row = document.createElement("div");
+    row.className = "ts-item" + (i === tsSelected ? " selected" : "") + (t.id === S.activeTabId ? " active" : "");
+    row.setAttribute("role", "option");
+    row.innerHTML =
+      (t.pinned
+        ? `<svg class="ts-pin" viewBox="0 0 24 24"><path d="${PATHS.pin}"/></svg>`
+        : `<img src="${esc(faviconUrl(t.url || ""))}" alt="" onerror="this.remove()">`) +
+      `<span class="ts-title">${esc(t.title || t.url || "New tab")}</span>` +
+      `<span class="ts-url">${esc(tsHost(t.url || ""))}</span>`;
+    const x = document.createElement("button");
+    x.className = "ts-x icon-btn small";
+    x.title = "Close tab";
+    x.setAttribute("aria-label", "Close tab");
+    x.innerHTML = icon("close", 14);
+    x.addEventListener("click", (e) => {
+      e.stopPropagation();
+      send({ cmd: "close-tab", id: t.id });
+    });
+    row.appendChild(x);
+    row.addEventListener("click", () => {
+      send({ cmd: "activate-tab", id: t.id });
+      closeTabSearch();
+    });
+    row.addEventListener("mouseenter", () => {
+      if (tsSelected !== i) { tsSelected = i; renderTabSearch(); }
+    });
+    list.appendChild(row);
+  });
+  const sel = list.children[tsSelected];
+  if (sel) sel.scrollIntoView({ block: "nearest" });
+}
+function tsOutside(e) {
+  if (e.target.closest && e.target.closest("#tabsearch-btn")) return;
+  if (!$("#tabsearch-popup").contains(e.target)) closeTabSearch();
+}
+function openTabSearch() {
+  if (!S || !(S.tabs || []).length) return;
+  closePopup();
+  hideSuggestions();
+  const p = $("#tabsearch-popup");
+  const chromeH = 92 + (S.bookmarkBarVisible ? 30 : 0);
+  p.style.top = chromeH + 4 + "px";
+  p.style.left = "8px";
+  p.hidden = false;
+  tsOpen = true;
+  tsSelected = Math.max(0, (S.tabs || []).findIndex((t) => t.id === S.activeTabId));
+  $("#tabsearch-input").value = "";
+  renderTabSearch();
+  syncPopupExpanded();
+  $("#tabsearch-input").focus();
+  setTimeout(() => document.addEventListener("mousedown", tsOutside, true), 0);
+}
+function closeTabSearch() {
+  if (!tsOpen) return;
+  tsOpen = false;
+  $("#tabsearch-popup").hidden = true;
+  document.removeEventListener("mousedown", tsOutside, true);
+  syncPopupExpanded();
+}
+$("#tabsearch-btn").addEventListener("click", () => {
+  if (tsOpen) closeTabSearch();
+  else openTabSearch();
+});
+$("#tabsearch-input").addEventListener("input", () => {
+  tsSelected = 0;
+  renderTabSearch();
+  syncPopupExpanded();
+});
+$("#tabsearch-input").addEventListener("keydown", (e) => {
+  const items = tsFiltered();
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    tsSelected = Math.min(items.length - 1, tsSelected + 1);
+    renderTabSearch();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    tsSelected = Math.max(0, tsSelected - 1);
+    renderTabSearch();
+  } else if (e.key === "Enter") {
+    const t = items[tsSelected];
+    if (t) {
+      send({ cmd: "activate-tab", id: t.id });
+      closeTabSearch();
+    }
+  } else if (e.key === "Escape") {
+    closeTabSearch();
+  }
+});
 
 /* ------------------------------------------------------------- window drag / resize */
 $("#tabstrip").addEventListener("mousedown", (e) => {
@@ -2238,7 +2357,9 @@ document.addEventListener("keydown", (e) => {
     const t = (S && S.tabs[Number(key) - 1]) || (key === "9" && S && S.tabs[S.tabs.length - 1]);
     if (t) send({ cmd: "activate-tab", id: t.id });
   }
+  else if (mod && e.shiftKey && key === "a") { e.preventDefault(); openTabSearch(); }
   else if (mod && key === "l") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
+  else if (mod && key === "k") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (mod && key === "f") { e.preventDefault(); showFindBar(true); }
   else if (mod && key === "d") {
     e.preventDefault();
@@ -2386,10 +2507,14 @@ window.__chromeUi = {
   showFind() {
     showFindBar(true);
   },
+  openTabSearch() {
+    openTabSearch();
+  },
   closeAllPopups() {
     closePopup();
     hideSuggestions();
     hideFindBar();
+    closeTabSearch();
   },
   // Host calls on window reactivation (Alt-Tab back): recompute the
   // expanded-UI state from the live DOM so any open/close issued
