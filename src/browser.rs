@@ -670,11 +670,14 @@ mod imp {
         ) -> *mut std::ffi::c_void;
         fn CloseClipboard() -> i32;
         fn GetDpiForWindow(hwnd: *mut std::ffi::c_void) -> u32;
-        fn SendMessageW(
+        fn SendMessageTimeoutW(
             hwnd: *mut std::ffi::c_void,
             msg: u32,
             wparam: usize,
             lparam: isize,
+            flags: u32,
+            timeout_ms: u32,
+            result: *mut usize,
         ) -> isize;
     }
 
@@ -1148,11 +1151,19 @@ mod imp {
                     let mut r = RectI { left: 0, top: 0, right: 0, bottom: 0 };
                     if GetWindowRect(child, &mut r as *mut _ as *mut std::ffi::c_void) != 0 {
                         let mut suggest = r;
-                        SendMessageW(
+                        // Timeout-bounded: a wedged WebView2 child
+                        // must never park the UI thread forever on a
+                        // synchronous SendMessage during a DPI change.
+                        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+                        let mut res: usize = 0;
+                        SendMessageTimeoutW(
                             child,
                             WM_DPICHANGED,
                             dpi as usize,
                             &mut suggest as *mut _ as isize,
+                            SMTO_ABORTIFHUNG,
+                            200,
+                            &mut res as *mut usize,
                         );
                     }
                 }
@@ -5406,10 +5417,15 @@ mod imp {
                         let fs_tab = app.fullscreen_tab;
                         let mut changed = false;
                         for tab in app.tabs.iter_mut() {
+                            // Never discard an audible tab (Chrome
+                            // parity: playing music/video in the
+                            // background must not be killed by the
+                            // memory saver).
                             if tab.id == active
                                 || tab.webview.is_none()
                                 || tab.internal.is_some()
                                 || tab.loading
+                                || tab.audible
                                 || fs_tab == Some(tab.id)
                                 || now.saturating_sub(tab.last_active_unix) <= threshold
                             {
