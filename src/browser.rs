@@ -1202,8 +1202,16 @@ mod imp {
         }
     }
 
+    /// Whether CHROME_RUST_LOG diagnostics are on (read once;
+    /// call sites on hot paths format their payload only when set).
+    fn log_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("CHROME_RUST_LOG").is_ok())
+    }
+
     fn debug_log(msg: &str) {
-        if let Ok(path) = std::env::var("CHROME_RUST_LOG") {
+        if log_enabled() {
+            let path = std::env::var("CHROME_RUST_LOG").unwrap_or_default();
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -3455,10 +3463,12 @@ mod imp {
                 if kind == "push" {
                     visit = Some((tab.url.clone(), tab.title.clone()));
                 }
-                debug_log(&format!(
-                    "url-change tab={id} kind={kind} url={url} stack={:?} idx={:?}",
-                    tab.history, tab.hist_index
-                ));
+                if log_enabled() {
+                    debug_log(&format!(
+                        "url-change tab={id} kind={kind} url={url} stack={:?} idx={:?}",
+                        tab.history, tab.hist_index
+                    ));
+                }
             }
             if let Some((u, t)) = &visit {
                 self.record_visit(u, t);
