@@ -199,7 +199,8 @@ function displayUrl(url) {
   return url.replace(/^https?:\/\//, "").replace(/\/$/, "");
 }
 function faviconUrl(url) {
-  return `https://www.google.com/s2/favicons?domain_url=${encodeURIComponent(url)}&sz=32`;
+  const clean = (url || "").replace(/^view-source:/i, "");
+  return `https://www.google.com/s2/favicons?domain_url=${encodeURIComponent(clean)}&sz=32`;
 }
 function looksLikeUrl(text) {
   const t = text.trim();

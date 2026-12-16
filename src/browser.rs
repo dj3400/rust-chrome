@@ -170,6 +170,10 @@ mod imp {
         // is always topmost in its own compositor, unlike the UI layer
         // which renders under page webviews in DComp order).
         e.preventDefault();
+        const vidEl = e.target && e.target.closest ? e.target.closest('video') : null;
+        window.__rcCtxVideo = vidEl || null;
+        const videoSrc = vidEl ? String(vidEl.currentSrc || vidEl.src || '') : '';
+        const videoControls = vidEl ? !!vidEl.controls : false;
         let image = '';
         const imgEl = e.target && e.target.closest ? e.target.closest('img') : null;
         if (imgEl && imgEl.src) image = String(imgEl.src);
@@ -196,7 +200,7 @@ mod imp {
         }
         let sel = '';
         try { sel = window.getSelection ? String(window.getSelection()) : ''; } catch (err) {}
-        window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu', x: e.clientX, y: e.clientY, href: linkHref(e.target) || '', image, text: sel.slice(0, 4000) }));
+        window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu', x: e.clientX, y: e.clientY, href: linkHref(e.target) || '', image, text: sel.slice(0, 4000), video: !!vidEl, videoSrc, videoControls }));
       }, true);
       window.__rustChromePageMenu = (x, y, items) => {
         const MENU_ID = 'rc-ctx-menu';
@@ -261,6 +265,24 @@ mod imp {
               if (e.button !== 0) return; // right-click must never activate a menu item
               e.stopPropagation();
               close();
+              if (it.action === 'pip' || it.action === 'video-controls') {
+                const v = window.__rcCtxVideo;
+                let state = 'none';
+                try {
+                  if (it.action === 'video-controls') {
+                    if (v) { v.controls = !v.controls; state = 'controls=' + v.controls; }
+                  } else if (document.pictureInPictureElement) {
+                    document.exitPictureInPicture();
+                    state = 'exit';
+                  } else if (v) {
+                    const pr = v.requestPictureInPicture();
+                    if (pr && pr.catch) pr.catch(() => {});
+                    state = 'request';
+                  }
+                } catch (err) { state = 'err:' + err; }
+                window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'video-menu ' + it.action + ' ' + state }));
+                return;
+              }
               window.ipc.postMessage(JSON.stringify({ cmd: 'context-menu-item', action: it.action, arg: it.arg === undefined ? null : it.arg }));
             });
           }
@@ -535,6 +557,12 @@ mod imp {
         pinned: bool,
         /// Page currently plays audible media (speaker indicator).
         audible: bool,
+        /// Current document is a view-source: rendering of `url`'s
+        /// underlying page. WebView2 load events report the stripped
+        /// underlying URL, so this flag (set at navigation initiation)
+        /// is what keeps the omnibox `view-source:` prefix matching
+        /// Chrome; cleared by any navigation to a different URL.
+        view_source: bool,
     }
 
     #[derive(Clone)]
@@ -3057,7 +3085,9 @@ mod imp {
                 applied_dsf: 0.0,
                 pinned: false,
                 audible: false,
+                view_source: false,
             };
+            tab.view_source = tab.url.starts_with("view-source:");
             if let TabInit::Web(u) = &init {
                 if let Some(jobs) = self.ext_recreate_pending.as_mut() {
                     // Extension-toggle reload in flight: building a
@@ -3569,6 +3599,9 @@ mod imp {
             if url.is_empty() {
                 return Ok(());
             }
+            if let Some(tab) = self.active_tab_mut() {
+                tab.view_source = url.starts_with("view-source:");
+            }
             if let Some(kind) = internal_from_chrome_url(url) {
                 self.convert_active_to_internal(kind);
                 return Ok(());
@@ -3622,6 +3655,12 @@ mod imp {
             }
             let target = target as usize;
             let core = tab.fs_core.clone();
+            // Crossing a view-source boundary: WebView2's GoBack/
+            // GoForward report success but do not traverse (verified
+            // live), and page IPC from a view-source document is not
+            // delivered either — so load the tracked entry directly.
+            let force_load = tab.view_source
+                || tab.history[target].starts_with("view-source:");
             if let Some(tab) = self.active_tab_mut() {
                 tab.pending_hist = Some(target);
             }
@@ -3629,7 +3668,7 @@ mod imp {
             // same-document entries correctly: popstate fires, scroll
             // restores). load_url of the tracked URL would reload
             // same-document targets instead of traversing to them.
-            let traversed = match &core {
+            let traversed = !force_load && match &core {
                 Some(core) => unsafe {
                     if delta < 0 {
                         core.GoBack()
@@ -4616,6 +4655,9 @@ mod imp {
                 let href = value["href"].as_str().unwrap_or("").to_string();
                 let image = value["image"].as_str().unwrap_or("").trim().to_string();
                 let text_sel = value["text"].as_str().unwrap_or("").to_string();
+                let video = value["video"].as_bool().unwrap_or(false);
+                let video_src = value["videoSrc"].as_str().unwrap_or("").trim().to_string();
+                let video_controls = value["videoControls"].as_bool().unwrap_or(false);
                 self.swallow_next_page_click = None;
                 let (can_back, can_forward, page_url) =
                     match self.tabs.iter().find(|t| t.id == tab_id) {
@@ -4641,6 +4683,14 @@ mod imp {
                     items.push(json!({"label":"Open image in new tab","action":"open-tab-bg","arg":image}));
                     items.push(json!({"label":"Copy image address","action":"copy-text","arg":image}));
                     items.push(json!({"label":"Save image as\u{2026}","action":"save-image","arg":image}));
+                    items.push(json!({"sep":true}));
+                }
+                if video {
+                    if !video_src.is_empty() {
+                        items.push(json!({"label":"Copy video address","action":"copy-text","arg":video_src}));
+                    }
+                    items.push(json!({"label":"Picture-in-Picture","action":"pip"}));
+                    items.push(json!({"label": if video_controls { "Hide controls" } else { "Show controls" },"action":"video-controls"}));
                     items.push(json!({"sep":true}));
                 }
                 if !text_sel.trim().is_empty() {
@@ -5827,10 +5877,39 @@ mod imp {
                 Event::UserEvent(UserEvent::TabNavigated(id, url)) => {
                     let mut visit: Option<(String, String)> = None;
                     if let Some(tab) = app.tab_mut(id) {
-                        tab.url = url.clone();
+                        // View-source navigations may be reported with the
+                        // prefix stripped; keep the flag (and the prefixed
+                        // URL used for display/history) when this nav is
+                        // the same underlying document we already track
+                        // as view-source.
+                        let was_vs = tab.view_source;
+                        // A history traversal to a tracked entry knows
+                        // its destination kind up front; a stripped nav
+                        // report for the same underlying URL otherwise
+                        // can't tell "reloaded view-source doc" from
+                        // "went Back to the page itself".
+                        let pending_vs = tab.pending_hist.and_then(|p| tab.history.get(p)).map(|e| e.starts_with("view-source:"));
+                        tab.view_source = match pending_vs {
+                            Some(is_vs) => is_vs || url.starts_with("view-source:"),
+                            None => {
+                                url.starts_with("view-source:")
+                                    || (was_vs
+                                        && tab
+                                            .url
+                                            .strip_prefix("view-source:")
+                                            .map(|u| u == url.as_str())
+                                            .unwrap_or(false))
+                            }
+                        };
+                        let hist_url = if tab.view_source && !url.starts_with("view-source:") {
+                            format!("view-source:{url}")
+                        } else {
+                            url.clone()
+                        };
+                        tab.url = hist_url.clone();
                         let pending_ok = tab.pending_hist.map_or(false, |p| {
                             p < tab.history.len()
-                                && (tab.history[p] == url
+                                && (tab.history[p] == hist_url
                                     || tab
                                         .hist_index
                                         .map(|i| (p as i32 - i as i32).abs() == 1)
@@ -5843,9 +5922,9 @@ mod imp {
                         } else if pending_ok {
                             let pending = tab.pending_hist.take().unwrap();
                             tab.hist_index = Some(pending);
-                            if tab.history.get(pending) != Some(&url) {
+                            if tab.history.get(pending) != Some(&hist_url) {
                                 if let Some(slot) = tab.history.get_mut(pending) {
-                                    *slot = url.clone();
+                                    *slot = hist_url.clone();
                                 }
                             }
                         } else {
@@ -5855,10 +5934,10 @@ mod imp {
                             // an adjacent-entry URL moves the index instead
                             // of pushing a duplicate entry.
                             let adjacent = match tab.hist_index {
-                                Some(i) if i > 0 && tab.history.get(i - 1).map(|s| s == &url).unwrap_or(false) => {
+                                Some(i) if i > 0 && tab.history.get(i - 1).map(|s| s == &hist_url).unwrap_or(false) => {
                                     Some(i - 1)
                                 }
-                                Some(i) if tab.history.get(i + 1).map(|s| s == &url).unwrap_or(false) => {
+                                Some(i) if tab.history.get(i + 1).map(|s| s == &hist_url).unwrap_or(false) => {
                                     Some(i + 1)
                                 }
                                 _ => None,
@@ -5870,10 +5949,10 @@ mod imp {
                                     .hist_index
                                     .and_then(|i| tab.history.get(i))
                                     .cloned();
-                                if current.as_deref() != Some(url.as_str()) {
+                                if current.as_deref() != Some(hist_url.as_str()) {
                                     let keep = tab.hist_index.map(|i| i + 1).unwrap_or(0);
                                     tab.history.truncate(keep);
-                                    tab.history.push(url.clone());
+                                    tab.history.push(hist_url.clone());
                                     tab.hist_index = Some(tab.history.len() - 1);
                                     while tab.history.len() > 300 {
                                         tab.history.remove(0);
@@ -5893,7 +5972,9 @@ mod imp {
                         visit = Some((tab.url.clone(), tab.title.clone()));
                     }
                     if let Some((u, t)) = &visit {
-                        app.record_visit(u, t);
+                        if !u.starts_with("view-source:") {
+                            app.record_visit(u, t);
+                        }
                     }
                     app.persist_session();
                     app.push_state();
@@ -5906,7 +5987,11 @@ mod imp {
                     if let Some(tab) = app.tab_mut(id) {
                         tab.loading = !finished;
                         if !url.is_empty() && url != "about:blank" {
-                            tab.url = url;
+                            tab.url = if tab.view_source && !url.starts_with("view-source:") {
+                                format!("view-source:{url}")
+                            } else {
+                                url
+                            };
                         }
                         if finished {
                             if let Some(y) = tab.pending_scroll.take() {
