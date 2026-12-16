@@ -399,7 +399,7 @@ function renderTabs() {
       send({ cmd: "activate-tab", id: tab.id });
     });
     el.addEventListener("auxclick", (e) => {
-      if (e.button === 1) send({ cmd: "close-tab", id: tab.id });
+      if (e.button === 1 && !tab.pinned) send({ cmd: "close-tab", id: tab.id });
     });
     // Drag to reorder (Chrome tab dragging).
     el.addEventListener("pointerdown", (e) => {
@@ -971,6 +971,7 @@ document.addEventListener("click", (e) => {
     case "ctx-close-tab": send({ cmd: "close-tab", id: arg }); break;
     case "ctx-pin-tab": send({ cmd: "toggle-pin-tab", id: arg }); break;
     case "ctx-close-others": send({ cmd: "close-other-tabs", id: arg }); break;
+    case "ctx-close-right": send({ cmd: "close-tabs-to-right", id: arg }); break;
     case "ctx-duplicate-tab": send({ cmd: "duplicate-tab", id: arg }); break;
     case "ctx-reload-tab": send({ cmd: "reload-tab", id: arg }); break;
     case "ctx-bm-open-all": {
@@ -2151,11 +2152,14 @@ function showTabContextMenu(id, x, y) {
   if (!id) return;
   const many = (S.tabs || []).length > 1;
   const tab = (S.tabs || []).find((t) => t.id === id);
+  const rightIdx = (S.tabs || []).findIndex((t) => t.id === id);
+  const hasRight = rightIdx >= 0 && (S.tabs || []).slice(rightIdx + 1).some((t) => !t.pinned);
   // Chrome's tab menu order (no "New tab" item there — that's on
   // the empty strip / + button).
   const html = `
     ${menuItem("close", "Close tab", "ctx-close-tab", id, "Ctrl+W")}
     ${many ? menuItem("close", "Close other tabs", "ctx-close-others", id) : ctxDisabledItem("close", "Close other tabs")}
+    ${hasRight ? menuItem("close", "Close tabs to the right", "ctx-close-right", id) : ctxDisabledItem("close", "Close tabs to the right")}
     <div class="menu-separator"></div>
     ${menuItem("restoreIcon", "Duplicate tab", "ctx-duplicate-tab", id)}
     ${menuItem("pin", tab && tab.pinned ? "Unpin tab" : "Pin tab", "ctx-pin-tab", id)}
@@ -2244,6 +2248,8 @@ document.addEventListener("keydown", (e) => {
   else if (mod && key === "h") { e.preventDefault(); send({ cmd: "open-internal", page: "history" }); }
   else if (mod && key === "j") { e.preventDefault(); send({ cmd: "open-internal", page: "downloads" }); }
   else if (mod && key === "r") { e.preventDefault(); send({ cmd: "reload" }); }
+  else if (mod && e.shiftKey && (key === "i" || key === "j")) { e.preventDefault(); send({ cmd: "devtools" }); }
+  else if (mod && key === "s") { e.preventDefault(); send({ cmd: "save-page" }); }
   else if (mod && key === "p") { e.preventDefault(); send({ cmd: "print" }); }
   else if (mod && (key === "=" || key === "+")) { e.preventDefault(); send({ cmd: "zoom", delta: 0.1 }); }
   else if (mod && key === "-") { e.preventDefault(); send({ cmd: "zoom", delta: -0.1 }); }

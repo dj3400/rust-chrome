@@ -64,6 +64,11 @@ mod imp {
           if (location.protocol === 'http:' || location.protocol === 'https:') __post(m);
         };
       }
+      window.__rcSavePage = () => {
+        try {
+          window.ipc.postMessage(JSON.stringify({ cmd: 'save-page-html', html: '<!DOCTYPE html>\n' + document.documentElement.outerHTML }));
+        } catch (e) {}
+      };
       document.addEventListener('keydown', (e) => {
         if (e.key === 'F11') {
           // Chrome: F11 toggles browser (tab) fullscreen via the
@@ -104,11 +109,12 @@ mod imp {
         const k = e.key.toLowerCase();
         const map = {
           t: 'new-tab', w: 'close-tab', l: 'focus-omnibox', f: 'find',
-          d: 'bookmark', r: 'reload', p: 'print', h: 'history', j: 'downloads',
+          d: 'bookmark', r: 'reload', p: 'print', h: 'history', j: 'downloads', s: 'save-page',
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
         if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
+        if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j')) action = 'devtools';
         if (e.shiftKey && k === 'o') action = 'bookmarks';
         if (e.key === 'PageDown') action = 'next-tab';
         if (e.key === 'PageUp') action = 'prev-tab';
@@ -2978,11 +2984,31 @@ mod imp {
 
         /// Close a tab; returns true when it was the last one (exit app).
         fn close_other_tabs(&mut self, keep_id: u64) {
+            // Chrome keeps pinned tabs even here.
             let ids: Vec<u64> = self
                 .tabs
                 .iter()
+                .filter(|t| t.id != keep_id && !t.pinned)
                 .map(|t| t.id)
-                .filter(|id| *id != keep_id)
+                .collect();
+            for id in ids {
+                self.close_tab(id);
+            }
+            self.persist_session();
+            self.push_state();
+        }
+
+        fn close_tabs_to_right(&mut self, keep_id: u64) {
+            let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) else {
+                return;
+            };
+            // Chrome: pinned tabs to the right stay open.
+            let ids: Vec<u64> = self
+                .tabs
+                .iter()
+                .skip(pos + 1)
+                .filter(|t| !t.pinned)
+                .map(|t| t.id)
                 .collect();
             for id in ids {
                 self.close_tab(id);
@@ -3235,6 +3261,46 @@ mod imp {
         /// blob: goes through the page (anchor download -> the wry
         /// download handler); data: is decoded host-side; everything
         /// else downloads on a background thread with curl.
+        fn save_page_html(&mut self, tab_id: u64, html: String) {
+            // Ctrl+S save-page: single-file HTML (Chrome's
+            // "complete" multi-file variant needs asset fetching;
+            // the serialized DOM is the pragmatic equivalent).
+            let (title, url) = match self.tabs.iter().find(|t| t.id == tab_id) {
+                Some(t) => (t.title.clone(), t.url.clone()),
+                None => return,
+            };
+            let clean: String = title
+                .chars()
+                .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+                .collect();
+            let base = clean.trim().trim_matches('.');
+            let base = if base.is_empty() { "page" } else { base };
+            let prefs = self
+                .dl_prefs
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or((None, false));
+            if let Some(path) = choose_download_path(
+                Path::new(&format!("{base}.html")),
+                &prefs,
+                self.window_hwnd(),
+            ) {
+                let dl_proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let _ = dl_proxy.send_event(UserEvent::DownloadStarted {
+                        url: url.clone(),
+                        path: path.clone(),
+                    });
+                    let ok = std::fs::write(&path, html).is_ok();
+                    let _ = dl_proxy.send_event(UserEvent::DownloadDone {
+                        url,
+                        path: Some(path),
+                        success: ok,
+                    });
+                });
+            }
+        }
+
         fn start_save_as(&mut self, tab_id: u64, url: &str) {
             let url = url.trim().to_string();
             if url.is_empty() {
@@ -3697,6 +3763,11 @@ mod imp {
                         wv.open_devtools();
                     }
                 }
+                "save-page" => {
+                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.evaluate_script("window.__rcSavePage && window.__rcSavePage()");
+                    }
+                }
                 "home" => {
                     match self
                         .local
@@ -3787,12 +3858,21 @@ mod imp {
                                 .find(|t| t.id == id)
                                 .map(|t| t.pinned)
                                 .unwrap_or(false);
+                            let has_right = self
+                                .tabs
+                                .iter()
+                                .position(|t| t.id == id)
+                                .map(|pos| {
+                                    self.tabs.iter().skip(pos + 1).any(|t| !t.pinned)
+                                })
+                                .unwrap_or(false);
                             // Chrome's tab menu order (no "New tab"
                             // item here — that lives on the empty
                             // tab strip / + button).
                             vec![
                                 json!({"label":"Close tab","action":"close-tab","arg":id,"shortcut":"Ctrl+W"}),
                                 json!({"label":"Close other tabs","action":"close-other-tabs","arg":id,"disabled":!many}),
+                                json!({"label":"Close tabs to the right","action":"close-tabs-to-right","arg":id,"disabled":!has_right}),
                                 json!({"sep":true}),
                                 json!({"label":"Duplicate tab","action":"duplicate-tab","arg":id}),
                                 if pinned {
@@ -3842,6 +3922,11 @@ mod imp {
                 "close-other-tabs" => {
                     if let Some(id) = value["id"].as_u64() {
                         self.close_other_tabs(id);
+                    }
+                }
+                "close-tabs-to-right" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        self.close_tabs_to_right(id);
                     }
                 }
                 "duplicate-tab" => {
@@ -4322,6 +4407,13 @@ mod imp {
                 ));
                 return;
             }
+            if value["cmd"].as_str() == Some("save-page-html") {
+                let html = value["html"].as_str().unwrap_or("").to_string();
+                if !html.is_empty() {
+                    self.save_page_html(tab_id, html);
+                }
+                return;
+            }
             if value["cmd"].as_str() == Some("context-menu-dismiss") {
                 self.page_menu_open = false;
                 self.swallow_next_page_click = if value["swallow"].as_bool().unwrap_or(false) {
@@ -4480,6 +4572,11 @@ mod imp {
                             self.close_other_tabs(id);
                         }
                     }
+                    "close-tabs-to-right" => {
+                        if let Some(id) = arg.as_u64() {
+                            self.close_tabs_to_right(id);
+                        }
+                    }
                     "duplicate-tab" => {
                         if let Some(id) = arg.as_u64() {
                             self.duplicate_tab(id);
@@ -4617,6 +4714,11 @@ mod imp {
                 }
                 "devtools" => {
                     let _ = self.handle_ipc(r#"{"cmd":"devtools"}"#);
+                }
+                "save-page" => {
+                    if let Some(wv) = self.tab_mut(tab_id).and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.evaluate_script("window.__rcSavePage && window.__rcSavePage()");
+                    }
                 }
                 "home" => {
                     let _ = self.handle_ipc(r#"{"cmd":"home"}"#);
