@@ -350,6 +350,57 @@ mod imp {
         setInterval(check, 1000);
         document.addEventListener('visibilitychange', check);
       })();
+      // YouTube empty first-visit home: a cookieless visitor gets a
+      // feed-nudge empty state instead of videos (real Chrome does
+      // the same; signed-in profiles never see it). Real Chrome
+      // carries the user's sign-in over; RustChrome cannot import
+      // it (app-bound cookie encryption), so offer a one-click
+      // sign-in right in the tab. Page script only observes and
+      // posts IPC; the host marks dismissal persistently.
+      (() => {
+        try {
+          if (!/(^|\.)youtube\.com$/.test(location.hostname)) return;
+          if (window.self !== window.top) return;
+          if (window.__rcYtNudgeWatch) return;
+          window.__rcYtNudgeWatch = true;
+          const show = () => {
+            try {
+              if (window.__rcYtDismissed) return;
+              if (document.getElementById('rc-yt-banner')) return;
+              try { if (sessionStorage.getItem('__rcYtBanner')) return; } catch (e) {}
+              const bar = document.createElement('div');
+              bar.id = 'rc-yt-banner';
+              bar.setAttribute('style', 'position:relative;z-index:99999;display:flex;align-items:center;gap:12px;padding:10px 16px;background:#202124;color:#e8eaed;font:13px Roboto,Arial,sans-serif;border-bottom:1px solid #3c4043');
+              const txt = document.createElement('div');
+              txt.setAttribute('style', 'flex:1;line-height:1.45');
+              txt.textContent = 'YouTube is showing its empty first-visit home. Sign in to Google once in RustChrome and your home feed will load here. (Real Chrome carries your sign-in over automatically; RustChrome cannot import it.)';
+              const b1 = document.createElement('button');
+              b1.textContent = 'Sign in';
+              b1.setAttribute('style', 'background:#1a73e8;color:#fff;border:0;border-radius:4px;padding:7px 16px;font:500 13px Roboto,Arial,sans-serif;cursor:pointer');
+              const b2 = document.createElement('button');
+              b2.textContent = 'Dismiss';
+              b2.setAttribute('style', 'background:transparent;color:#e8eaed;border:1px solid #5f6368;border-radius:4px;padding:7px 14px;font:13px Roboto,Arial,sans-serif;cursor:pointer');
+              b1.onclick = () => { try { sessionStorage.setItem('__rcYtBanner', '1'); } catch (e) {} bar.remove(); try { window.ipc.postMessage(JSON.stringify({ cmd: 'yt-signin' })); } catch (e) {} };
+              b2.onclick = () => { try { sessionStorage.setItem('__rcYtBanner', '1'); } catch (e) {} bar.remove(); try { window.ipc.postMessage(JSON.stringify({ cmd: 'yt-nudge-dismiss' })); } catch (e) {} };
+              bar.appendChild(txt); bar.appendChild(b1); bar.appendChild(b2);
+              const r = document.body || document.documentElement;
+              if (r.firstChild) r.insertBefore(bar, r.firstChild); else r.appendChild(bar);
+            } catch (e) {}
+          };
+          const check = () => {
+            try {
+              if (location.pathname !== '/') return;
+              if (document.querySelector('ytd-rich-item-renderer')) return;
+              if (document.querySelector('#avatar-btn')) return;
+              if (!document.querySelector('ytd-feed-nudge-renderer')) return;
+              show();
+            } catch (e) {}
+          };
+          setInterval(check, 4000);
+          setTimeout(check, 3000);
+          addEventListener('popstate', () => setTimeout(check, 600));
+        } catch (e) {}
+      })();
     "#;
 
     #[derive(Debug)]
@@ -730,6 +781,24 @@ mod imp {
                 .unwrap_or(0);
             let _ = writeln!(f, "[{ts}] {msg}");
         }
+    }
+
+    /// Set when the user dismisses the YouTube first-visit-home
+    /// sign-in banner. New page webviews get `__rcYtDismissed`
+    /// from an init script so the banner never reappears.
+    fn yt_nudge_dismissed_marker() -> bool {
+        let Some(dir) = profile_sync::local_state_path().parent().map(|p| p.to_path_buf()) else {
+            return false;
+        };
+        dir.join("yt-nudge-dismissed").exists()
+    }
+
+    fn write_yt_nudge_dismissed_marker() {
+        let Some(dir) = profile_sync::local_state_path().parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("yt-nudge-dismissed"), b"1");
     }
 
     /// Stall watchdog breadcrumbs: the UI thread stamps HEARTBEAT_MS
@@ -2624,6 +2693,11 @@ mod imp {
             } else {
                 builder.with_additional_browser_args(extra_args.join(" "))
             };
+            let builder = if yt_nudge_dismissed_marker() {
+                builder.with_initialization_script("window.__rcYtDismissed = true;")
+            } else {
+                builder
+            };
             let webview = builder
                 .build(&self.window)
                 .map_err(|e| format!("failed to create page webview: {e}"))?;
@@ -3996,6 +4070,37 @@ mod imp {
                 }
                 return;
             }
+            if value["cmd"].as_str() == Some("yt-signin") {
+                // Page-side YouTube banner Sign in: send the sender
+                // tab through Google sign-in, landing back on
+                // YouTube (real Chrome imports the sign-in state;
+                // app-bound cookie encryption blocks that here).
+                if self.tabs.iter().any(|t| t.id == tab_id) {
+                    self.active_id = tab_id;
+                    self.dismiss_ui_popups();
+                    self.revive_tab_if_discarded(tab_id);
+                    self.touch_tab_activity(tab_id);
+                    self.layout();
+                    self.push_state();
+                    self.persist_session();
+                    if let Some(wv) = self.tab_mut(tab_id).and_then(|t| t.webview.as_ref()) {
+                        let _ = wv.load_url("https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fwww.youtube.com%2F");
+                        let _ = wv.focus();
+                    }
+                }
+                return;
+            }
+            if value["cmd"].as_str() == Some("yt-nudge-dismiss") {
+                write_yt_nudge_dismissed_marker();
+                for tab in self.tabs.iter_mut() {
+                    if let Some(wv) = tab.webview.as_ref() {
+                        let _ = wv.evaluate_script(
+                            "window.__rcYtDismissed = true; var __b = document.getElementById('rc-yt-banner'); if (__b) __b.remove();",
+                        );
+                    }
+                }
+                return;
+            }
             if value["cmd"].as_str() == Some("fs-debug") {
                 debug_log(&format!(
                     "fs-debug tab={tab_id} {}",
@@ -4020,7 +4125,7 @@ mod imp {
             if let Some(until) = self.swallow_next_page_click {
                 self.swallow_next_page_click = None;
                 if std::time::Instant::now() <= until
-                    && !matches!(cmd_str, "context-menu" | "context-menu-item" | "context-menu-dismiss" | "shortcut" | "scrollpos" | "url-change" | "fs-debug")
+                    && !matches!(cmd_str, "context-menu" | "context-menu-item" | "context-menu-dismiss" | "shortcut" | "scrollpos" | "url-change" | "fs-debug" | "yt-signin" | "yt-nudge-dismiss")
                 {
                     debug_log("context menu: swallowed first page click after dismiss");
                     return;
