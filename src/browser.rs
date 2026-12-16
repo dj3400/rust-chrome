@@ -4887,8 +4887,11 @@ mod imp {
                                     // first activation so their cold
                                     // loads (extensions included)
                                     // don't fight the active tab's
-                                    // first paint.
-                                    if created == saved_active {
+                                    // first paint. Pinned tabs are
+                                    // the exception: Chrome loads
+                                    // them at startup, so they stay
+                                    // live across restarts.
+                                    if created == saved_active || st.pinned {
                                         app.create_tab(TabInit::Web(st.url.clone()))
                                     } else {
                                         app.create_tab(TabInit::WebDeferred(
