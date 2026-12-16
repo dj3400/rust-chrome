@@ -527,6 +527,10 @@ mod imp {
         /// DPI only changes on monitor moves, and the geometry
         /// watchdog re-checks within its 500ms cadence regardless.
         bound_cache: std::cell::Cell<(f64, u64)>,
+        /// Last cursor shape pushed to the OS (0=default, 1=E/W,
+        /// 2=N/S, 3=NW/SE, 4=NE/SW): hit-test moves arrive at UI
+        /// frame rate and must not re-SetCursor when unchanged.
+        cursor_icon_code: std::cell::Cell<u8>,
         /// True while a popup/context menu holds the UI layer expanded
         /// full-window; layout() must not collapse it meanwhile.
         ui_expanded: bool,
@@ -4120,22 +4124,25 @@ mod imp {
             };
             match value["kind"].as_str().unwrap_or("") {
                 "move" => {
-                    let cursor = match dir {
+                    let (cursor, code) = match dir {
                         Some(ResizeDirection::West) | Some(ResizeDirection::East) => {
-                            CursorIcon::EResize
+                            (CursorIcon::EResize, 1u8)
                         }
                         Some(ResizeDirection::North) | Some(ResizeDirection::South) => {
-                            CursorIcon::NResize
+                            (CursorIcon::NResize, 2u8)
                         }
                         Some(ResizeDirection::NorthWest) | Some(ResizeDirection::SouthEast) => {
-                            CursorIcon::NwResize
+                            (CursorIcon::NwResize, 3u8)
                         }
                         Some(ResizeDirection::NorthEast) | Some(ResizeDirection::SouthWest) => {
-                            CursorIcon::NeResize
+                            (CursorIcon::NeResize, 4u8)
                         }
-                        None => CursorIcon::Default,
+                        None => (CursorIcon::Default, 0u8),
                     };
-                    self.window.set_cursor_icon(cursor);
+                    if self.cursor_icon_code.get() != code {
+                        self.cursor_icon_code.set(code);
+                        self.window.set_cursor_icon(cursor);
+                    }
                 }
                 "down" => {
                     if let Some(d) = dir {
@@ -4726,6 +4733,7 @@ mod imp {
             last_resize_push_ms: 0,
             last_persist_write_ms: 0,
             bound_cache: std::cell::Cell::new((0.0, 0)),
+            cursor_icon_code: std::cell::Cell::new(0),
             ui_expanded: false,
             bg_dark_applied: true,
             ui_applied_rect: None,
