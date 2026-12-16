@@ -2246,9 +2246,12 @@ document.addEventListener("keydown", (e) => {
     if (tab && tab.url && !tab.internal) send({ cmd: "bookmark-toggle", url: tab.url, title: tab.title || tab.url });
   }
   else if (mod && key === "h") { e.preventDefault(); send({ cmd: "open-internal", page: "history" }); }
-  else if (mod && key === "j") { e.preventDefault(); send({ cmd: "open-internal", page: "downloads" }); }
+  else if (mod && !e.shiftKey && key === "j") { e.preventDefault(); send({ cmd: "open-internal", page: "downloads" }); }
   else if (mod && key === "r") { e.preventDefault(); send({ cmd: "reload" }); }
-  else if (mod && e.shiftKey && (key === "i" || key === "j")) { e.preventDefault(); send({ cmd: "devtools" }); }
+  else if (mod && e.shiftKey && (key === "i" || key === "j" || key === "c")) { e.preventDefault(); send({ cmd: "devtools" }); }
+  else if (mod && e.shiftKey && key === "b") { e.preventDefault(); send({ cmd: "toggle-bookmark-bar" }); }
+  else if (mod && key === "u") { e.preventDefault(); send({ cmd: "view-source" }); }
+  else if (mod && key === "e") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (mod && key === "s") { e.preventDefault(); send({ cmd: "save-page" }); }
   else if (mod && key === "p") { e.preventDefault(); send({ cmd: "print" }); }
   else if (mod && (key === "=" || key === "+")) { e.preventDefault(); send({ cmd: "zoom", delta: 0.1 }); }

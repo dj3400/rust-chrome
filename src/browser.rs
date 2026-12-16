@@ -110,11 +110,13 @@ mod imp {
         const map = {
           t: 'new-tab', w: 'close-tab', l: 'focus-omnibox', f: 'find',
           d: 'bookmark', r: 'reload', p: 'print', h: 'history', j: 'downloads', s: 'save-page',
+          u: 'view-source', e: 'focus-omnibox',
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
         if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
-        if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j')) action = 'devtools';
+        if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) action = 'devtools';
+        if (e.ctrlKey && e.shiftKey && k === 'b') action = 'toggle-bookmark-bar';
         if (e.shiftKey && k === 'o') action = 'bookmarks';
         if (e.key === 'PageDown') action = 'next-tab';
         if (e.key === 'PageUp') action = 'prev-tab';
@@ -4007,6 +4009,24 @@ mod imp {
                         self.begin_ext_restage();
                     }
                 }
+                "toggle-bookmark-bar" => {
+                    let shown = !self.bookmark_bar_visible;
+                    self.local.bookmark_bar_shown = Some(shown);
+                    self.local.bookmark_bar_mode =
+                        Some(if shown { "always" } else { "ntp" }.to_string());
+                    self.save_and_refresh();
+                }
+                "view-source" => {
+                    let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                    if (url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("file://"))
+                        && !url.starts_with("view-source:")
+                    {
+                        let target = format!("view-source:{url}");
+                        let _ = self.navigate_active(&target);
+                    }
+                }
                 "set-bookmark-bar" => {
                     if let Some(shown) = value["shown"].as_bool() {
                         self.local.bookmark_bar_shown = Some(shown);
@@ -4722,6 +4742,12 @@ mod imp {
                 }
                 "home" => {
                     let _ = self.handle_ipc(r#"{"cmd":"home"}"#);
+                }
+                "toggle-bookmark-bar" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"toggle-bookmark-bar"}"#);
+                }
+                "view-source" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"view-source"}"#);
                 }
                 "close-window" => {
                     // Route through the normal IPC quit path so
