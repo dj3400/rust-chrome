@@ -451,6 +451,20 @@ svg { pointer-events: none; }
   color: var(--text);
 }
 #menu-popup[hidden] { display: none; }
+#tab-tooltip {
+  position: fixed;
+  z-index: 120;
+  max-width: 360px;
+  background: var(--menu-bg);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  padding: 9px 12px;
+  color: var(--text);
+  pointer-events: none;
+}
+#tab-tooltip[hidden] { display: none; }
+#tab-tip-title { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tab-tip-url { font-size: 12px; color: var(--text-dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #tabsearch-popup {
   position: fixed;
   z-index: 100;

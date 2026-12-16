@@ -329,6 +329,40 @@ let lastTabsSig = "";
    clipping them unreachable. Wheel over the strip scrolls
    horizontally, arrow buttons appear at the strip ends, and
    the active tab is always scrolled into view. */
+/* Chrome rich tab-hover card: page title + URL after a short
+   hover dwell, replacing the plain native tooltip. */
+let tabTipOpen = false;
+let tabTipTimer = 0;
+function hideTabTooltip() {
+  clearTimeout(tabTipTimer);
+  tabTipTimer = 0;
+  if (tabTipOpen) {
+    tabTipOpen = false;
+    $("#tab-tooltip").hidden = true;
+    syncPopupExpanded();
+  }
+}
+function showTabTooltip(el) {
+  const tip = $("#tab-tooltip");
+  const title = el.dataset.tipTitle || "";
+  const url = el.dataset.tipUrl || "";
+  $("#tab-tip-title").textContent = title || url;
+  const urlEl = $("#tab-tip-url");
+  urlEl.textContent = url;
+  urlEl.style.display = url && url !== title ? "" : "none";
+  tip.hidden = false;
+  tabTipOpen = true;
+  const r = el.getBoundingClientRect();
+  const tw = tip.offsetWidth || 200;
+  tip.style.left = Math.max(4, Math.min(r.left, window.innerWidth - tw - 4)) + "px";
+  tip.style.top = r.bottom + 6 + "px";
+  syncPopupExpanded();
+}
+function armTabTooltip(el) {
+  if (document.querySelector(".tab-dragging")) return;
+  clearTimeout(tabTipTimer);
+  tabTipTimer = setTimeout(() => showTabTooltip(el), 700);
+}
 function ensureTabVisible(wrap, el) {
   if (!wrap || !el) return;
   const wr = wrap.getBoundingClientRect();
@@ -364,8 +398,9 @@ function renderTabs() {
       const wantTitle = tab.title || "New Tab";
       const titleEl = el.querySelector(".tab-title");
       if (titleEl && titleEl.textContent !== wantTitle) titleEl.textContent = wantTitle;
-      const wantTip = tab.title || "";
-      if (el.title !== wantTip) el.title = wantTip;
+      el.dataset.tipTitle = tab.title || "";
+      el.dataset.tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
+      if (el.title) el.title = "";
       const isActive = tab.id === S.activeTabId;
       el.classList.toggle("active", isActive);
       el.setAttribute("aria-selected", isActive ? "true" : "false");
@@ -404,6 +439,7 @@ function renderTabs() {
     }
   }
   lastTabsSig = sig;
+  hideTabTooltip();
   const wrap = $("#tabs");
   wrap.innerHTML = "";
   for (const tab of S.tabs) {
@@ -412,7 +448,10 @@ function renderTabs() {
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === S.activeTabId ? "true" : "false");
     el.dataset.tabId = tab.id;
-    el.title = tab.title || "";
+    el.dataset.tipTitle = tab.title || "";
+    el.dataset.tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
+    el.addEventListener("mouseenter", () => armTabTooltip(el));
+    el.addEventListener("mouseleave", () => hideTabTooltip());
     let fav;
     if (tab.loading) {
       fav = `<span class="tab-favicon"><span class="spinner"></span></span>`;
@@ -441,6 +480,7 @@ function renderTabs() {
     });
     // Drag to reorder (Chrome tab dragging).
     el.addEventListener("pointerdown", (e) => {
+      hideTabTooltip();
       if (e.button !== 0 || tab.pinned || e.target.closest(".tab-close") || e.target.closest(".tab-audio")) return;
       const startX = e.clientX;
       let dragging = false;
@@ -755,6 +795,7 @@ function syncPopupExpanded() {
     else if (ddOpen) want = chromeH + (omniDrop.offsetHeight || 0) + 12;
     else if (tsOpen) want = chromeH + ($('#tabsearch-popup').offsetHeight || 220) + 12;
     else if (fbOpen) want = chromeH + 52;
+    else if (tabTipOpen) want = chromeH + ($("#tab-tooltip").offsetHeight || 56) + 12;
     if (want !== popupSentH) {
       popupSentH = want;
       popupExpandedDesired = want !== 0;
@@ -2161,7 +2202,7 @@ $("#nav-reload").addEventListener("click", (e) => {
   else send({ cmd: "reload" });
 });
 /* Tab-strip scrolling (see ensureTabVisible). */
-$("#tabs").addEventListener("scroll", updateTabScrollButtons, { passive: true });
+$("#tabs").addEventListener("scroll", () => { updateTabScrollButtons(); hideTabTooltip(); }, { passive: true });
 $("#tab-scroll-left").addEventListener("click", () => $("#tabs").scrollBy({ left: -240, behavior: "smooth" }));
 $("#tab-scroll-right").addEventListener("click", () => $("#tabs").scrollBy({ left: 240, behavior: "smooth" }));
 $("#tabstrip").addEventListener("wheel", (e) => {
