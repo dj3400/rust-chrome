@@ -107,6 +107,7 @@ window.__chrome = {
       S.maximized = state.maximized;
       S.bookmarkBarVisible = state.bookmarkBarVisible;
       S.downloads = state.downloads;
+      S.findStatus = state.findStatus;
       S.appVersion = state.appVersion;
     } else {
       S = state;
@@ -478,6 +479,8 @@ function setVisible(el, show) {
 }
 
 function renderToolbar() {
+  const fc = $("#find-count");
+  if (fc && fc.textContent !== (S.findStatus || "")) fc.textContent = S.findStatus || "";
   const tab = activeTab();
   if (!tab) return;
   $("#nav-back").disabled = !tab.can_back;
@@ -2018,6 +2021,7 @@ function showFindBar(focus) {
 function hideFindBar() {
   $("#find-bar").hidden = true;
   syncPopupExpanded();
+  send({ cmd: "find-close" });
 }
 function doFind(dir) {
   send({ cmd: "find", query: $("#find-input").value, dir: dir || 0 });
@@ -2337,6 +2341,17 @@ window.__rustChromeContextMenu = (x, y, href) => {
   openContextPopup(html, x, y);
 };
 document.addEventListener("click", (e) => {
+}, true);
+
+/* File drops anywhere on the chrome UI must never navigate the
+   UI document to a file:// URL (Chrome's tab strip opens dropped
+   files in a new tab instead; here we at least keep the UI intact).
+   Text drops (e.g. into the omnibox) are unaffected. */
+window.addEventListener("dragover", (e) => {
+  if (e.dataTransfer && e.dataTransfer.types.includes("Files")) e.preventDefault();
+}, true);
+window.addEventListener("drop", (e) => {
+  if (e.dataTransfer && e.dataTransfer.types.includes("Files")) e.preventDefault();
 }, true);
 
 /* ------------------------------------------------------------- keyboard */

@@ -512,6 +512,8 @@ mod imp {
         ExtRecreateNow,
         IdleTick,
         ShowMainWindow,
+        /// SMTC media key / OS media overlay play-pause press.
+        MediaToggle,
     }
 
     #[derive(Debug, Clone, Serialize)]
@@ -685,6 +687,15 @@ mod imp {
         /// with a different scale and the surfaces need new bounds.
         bound_scale: f64,
         bookmark_bar_visible: bool,
+        /// Find-bar match status text ("3/12" / "No results"),
+        /// pushed to the UI with every state snapshot.
+        find_status: String,
+        /// SMTC (media keys / OS media overlay) registration for
+        /// the main window; None when registration failed.
+        smtc: Option<windows::Media::SystemMediaTransportControls>,
+        /// Last (any-audible, title) pushed to SMTC. RefCell
+        /// because update_smtc runs from push_state (&self).
+        smtc_last: std::cell::RefCell<Option<(bool, String)>>,
         proxy: EventLoopProxy<UserEvent>,
         initialized: bool,
         pending_urls: Vec<String>,
@@ -2244,13 +2255,14 @@ mod imp {
             // same state is pushed many times a second, and every
             // push used to rebuild the whole UI DOM (visible flicker).
             let sig = format!(
-                "{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}",
                 self.snapshot_version,
                 tabs_json,
                 self.active_id,
                 self.bookmark_bar_visible,
                 self.window.is_maximized(),
-                downloads_json
+                downloads_json,
+                self.find_status
             );
             {
                 let mut last = self.last_push_sig.borrow_mut();
@@ -2279,6 +2291,7 @@ mod imp {
                 obj.insert("activeTabId".into(), json!(self.active_id));
                 obj.insert("maximized".into(), json!(self.window.is_maximized()));
                 obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
+                obj.insert("findStatus".into(), json!(self.find_status));
                 obj.insert("downloads".into(), json!(self.downloads));
                 // Cap the history shipped to the UI: serializing the full
                 // merged history (potentially 10k+ entries) into every
@@ -2301,12 +2314,14 @@ mod imp {
                     "activeTabId": self.active_id,
                     "maximized": self.window.is_maximized(),
                     "bookmarkBarVisible": self.bookmark_bar_visible,
+                    "findStatus": self.find_status,
                     "downloads": self.downloads,
                     "appVersion": env!("CARGO_PKG_VERSION"),
                     "_light": true,
                     "snapVer": self.snapshot_version,
                 })
             };
+            self.update_smtc();
             self.last_sent_snap_ver.set(self.snapshot_version);
             let script = format!(
                 "window.__chrome && window.__chrome.onState({});",
@@ -2332,6 +2347,97 @@ mod imp {
         fn window_hwnd(&self) -> isize {
             use tao::platform::windows::WindowExtWindows;
             self.window.hwnd()
+        }
+
+        /// Register the main window with SMTC so hardware media
+        /// keys and the Windows media overlay control playback,
+        /// like Chrome. Best-effort: any failure just leaves media
+        /// keys unhandled.
+        fn init_smtc(&mut self) {
+            use windows::core::factory;
+            use windows::Media::{
+                SystemMediaTransportControls, SystemMediaTransportControlsButtonPressedEventArgs,
+            };
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+            let hwnd = HWND(self.window_hwnd() as *mut std::ffi::c_void);
+            let register = (|| -> windows_core::Result<SystemMediaTransportControls> {
+                let interop: ISystemMediaTransportControlsInterop =
+                    factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
+                let controls: SystemMediaTransportControls =
+                    unsafe { interop.GetForWindow(hwnd)? };
+                controls.SetIsPlayEnabled(true)?;
+                controls.SetIsPauseEnabled(true)?;
+                let proxy = self.proxy.clone();
+                controls.ButtonPressed(&windows::Foundation::TypedEventHandler::<
+                    SystemMediaTransportControls,
+                    SystemMediaTransportControlsButtonPressedEventArgs,
+                >::new(move |_, _args| {
+                    let _ = proxy.send_event(UserEvent::MediaToggle);
+                    Ok(())
+                }))?;
+                Ok(controls)
+            })();
+            match register {
+                Ok(controls) => {
+                    popup_log("smtc registered (media keys enabled)");
+                    self.smtc = Some(controls);
+                }
+                Err(e) => {
+                    popup_log(&format!("smtc registration failed: {e}"));
+                }
+            }
+        }
+
+        /// Mirror audible state + active title into SMTC so the
+        /// media overlay shows the right track and play state.
+        /// Runs on every state push; setters fire only on change.
+        fn update_smtc(&self) {
+            let Some(controls) = &self.smtc else { return };
+            let any_audible = self.tabs.iter().any(|t| t.audible);
+            let title = self
+                .active_tab()
+                .map(|t| t.title.clone())
+                .unwrap_or_default();
+            {
+                let mut last = self.smtc_last.borrow_mut();
+                if last.as_ref() == Some(&(any_audible, title.clone())) {
+                    return;
+                }
+                *last = Some((any_audible, title.clone()));
+            }
+            use windows::Media::MediaPlaybackStatus;
+            let _ = controls.SetPlaybackStatus(if any_audible {
+                MediaPlaybackStatus::Playing
+            } else {
+                MediaPlaybackStatus::Paused
+            });
+            if let Ok(updater) = controls.DisplayUpdater() {
+                if let Ok(props) = updater.MusicProperties() {
+                    let _ = props.SetTitle(&windows_core::HSTRING::from(title.as_str()));
+                    let _ = props.SetArtist(&windows_core::HSTRING::from("RustChrome"));
+                }
+                let _ = updater.Update();
+            }
+        }
+
+        /// Play/pause toggle from SMTC: pause the first playing
+        /// medium in the active tab (else any audible tab), else
+        /// play the first paused medium with a source.
+        fn toggle_media(&self) {
+            const TOGGLE_MEDIA_SCRIPT: &str = "(()=>{const els=[...document.querySelectorAll('video,audio')].filter(e=>!e.ended&&(e.currentSrc||e.src||e.srcObject));const playing=els.find(e=>!e.paused&&!e.muted);if(playing){playing.pause();return;}const p=els.find(e=>e.paused&&(e.currentSrc||e.src||e.srcObject));if(p){p.play().catch(()=>{});}})()";
+            let target = self
+                .active_tab()
+                .and_then(|t| t.webview.as_ref())
+                .or_else(|| {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.audible)
+                        .and_then(|t| t.webview.as_ref())
+                });
+            if let Some(wv) = target {
+                let _ = wv.evaluate_script(TOGGLE_MEDIA_SCRIPT);
+            }
         }
 
         fn sync_dl_prefs(&self) {
@@ -3714,6 +3820,7 @@ mod imp {
         /// (`push` / `replace` / `pop`). Mirrors the change into the
         /// host history stack so Back/Forward stay accurate on SPAs.
         fn on_url_change(&mut self, id: u64, kind: &str, url: &str) {
+            self.find_status.clear();
             let mut visit: Option<(String, String)> = None;
             if let Some(tab) = self.tab_mut(id) {
                 tab.url = url.to_string();
@@ -4023,12 +4130,33 @@ mod imp {
                 "find" => {
                     let query = value["query"].as_str().unwrap_or("");
                     let dir = value["dir"].as_i64().unwrap_or(0);
-                    if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                    if query.is_empty() {
+                        if !self.find_status.is_empty() {
+                            self.find_status.clear();
+                            self.push_state();
+                        }
+                    } else if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
                         let q = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
                         let backwards = dir < 0;
                         let _ = wv.evaluate_script(&format!(
                             "window.find({q}, false, {backwards}, true, false, false)"
                         ));
+                        // Chrome's find bar shows "current/total"
+                        // (or "No results"); window.find only
+                        // returns a bool, so count matches page-side
+                        // (TreeWalker over text nodes — same basis
+                        // as the selection find just made) and post
+                        // the status back through IPC.
+                        let mut count_script = String::from("(()=>{try{const q=");
+                        count_script.push_str(&q);
+                        count_script.push_str(".toLowerCase();let total=0,seen=0,current=0;if(q&&document.body){const sel=window.getSelection();const rng=sel&&sel.rangeCount?sel.getRangeAt(0):null;const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{acceptNode(n){return n.nodeValue&&n.nodeValue.trim()?1:2;}});let n;while(n=w.nextNode()){const t=n.nodeValue.toLowerCase();const c=t.split(q).length-1;if(rng&&!rng.collapsed&&rng.startContainer===n){current=seen+(t.slice(0,rng.startOffset).split(q).length-1)+1;}seen+=c;total+=c;}}const text=!q?'':(total?((current||1)+'/'+total):'No results');window.ipc&&window.ipc.postMessage(JSON.stringify({cmd:'find-count',text}));}catch(e){}})()");
+                        let _ = wv.evaluate_script(&count_script);
+                    }
+                }
+                "find-close" => {
+                    if !self.find_status.is_empty() {
+                        self.find_status.clear();
+                        self.push_state();
                     }
                 }
                 "bookmark-toggle" => {
@@ -4591,6 +4719,14 @@ mod imp {
                         tab.audible = audible;
                         self.push_state();
                     }
+                }
+                return;
+            }
+            if value["cmd"].as_str() == Some("find-count") {
+                let text = value["text"].as_str().unwrap_or("").to_string();
+                if self.find_status != text {
+                    self.find_status = text;
+                    self.push_state();
                 }
                 return;
             }
@@ -5225,6 +5361,9 @@ mod imp {
             bound_scale: 0.0,
             scale,
             bookmark_bar_visible: true,
+            find_status: String::new(),
+            smtc: None,
+            smtc_last: std::cell::RefCell::new(None),
             proxy: proxy.clone(),
             initialized: false,
             pending_urls: initial_urls,
@@ -5238,6 +5377,7 @@ mod imp {
                 profile_sync::webview_fallback_data_dir(),
             ))),
         };
+        app.init_smtc();
 
         // Sync thread: push a fresh snapshot whenever Chrome's profile
         // files change (also sends the first real snapshot promptly).
@@ -6176,6 +6316,9 @@ mod imp {
                     app.window.set_focus();
                     app.layout();
                     app.push_state();
+                }
+                Event::UserEvent(UserEvent::MediaToggle) => {
+                    app.toggle_media();
                 }
                 Event::UserEvent(UserEvent::ExtRecreateNow) => {
                     app.finish_ext_recreate();

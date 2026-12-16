@@ -766,13 +766,14 @@ dependencies = [
 
 [[package]]
 name = "google-chrome-rust"
-version = "1.0.59"
+version = "1.0.60"
 dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
  "tao",
  "webview2-com",
+ "windows",
  "windows-core",
  "wry",
 ]

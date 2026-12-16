@@ -404,6 +404,13 @@ svg { pointer-events: none; }
   padding: 0 10px;
   -webkit-user-select: text; user-select: text;
 }
+#find-count {
+  min-width: 44px;
+  padding: 0 4px;
+  color: var(--text-secondary, #5f6368);
+  font-size: 12px;
+  white-space: nowrap;
+}
 
 /* ---------- Popup menus ---------- */
 #menu-popup {
