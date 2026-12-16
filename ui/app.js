@@ -338,6 +338,7 @@ function hideTabTooltip() {
   tabTipTimer = 0;
   if (tabTipOpen) {
     tabTipOpen = false;
+    ungateReveal($("#tab-tooltip"));
     $("#tab-tooltip").hidden = true;
     syncPopupExpanded();
   }
@@ -359,6 +360,7 @@ function showTabTooltip(el) {
   urlEl.textContent = url;
   urlEl.style.display = url && url !== title ? "" : "none";
   tip.hidden = false;
+  gateUntilExpanded(tip);
   tabTipOpen = true;
   const r = el.getBoundingClientRect();
   const tw = tip.offsetWidth || 200;
@@ -815,18 +817,43 @@ function syncPopupExpanded() {
     }
   });
 }
+/* Reveal gating for every popup that extends below the chrome
+   strip (menu, context menu, omnibox dropdown, find bar, tab
+   search, tab tooltip). The host expands the UI surface in
+   response to syncPopupExpanded's IPC, which lands a task later;
+   painting in between shows the popup clipped at the strip
+   bottom (or vh-clamped to a stub then jumping) — the classic
+   one-frame flicker. So: while the surface is still strip-sized
+   (popupSentH === 0), keep the popup visibility-hidden until the
+   host's onPopupExpanded confirms the expand, then reposition
+   (menus) and reveal in the same frame. When the surface is
+   already expanded, paint immediately — no gating cost. A 250ms
+   fallback reveals in place if the host callback never arrives
+   (standalone preview, dropped eval during surface recreation). */
+const revealPendingEls = new Set();
+function gateUntilExpanded(el) {
+  if (!el || popupSentH !== 0) return;
+  revealPendingEls.add(el);
+  popupRevealPending = true;
+  el.style.visibility = "hidden";
+  clearTimeout(el._revealTimer);
+  el._revealTimer = setTimeout(() => ungateReveal(el), 250);
+}
+function ungateReveal(el) {
+  if (!el) return;
+  revealPendingEls.delete(el);
+  clearTimeout(el._revealTimer);
+  el._revealTimer = 0;
+  if (el.style.visibility === "hidden") el.style.visibility = "";
+  if (!revealPendingEls.size) popupRevealPending = false;
+}
 function armPopupReveal(el, apply) {
   popupPosFn = apply;
   popupRevealPending = true;
+  revealPendingEls.add(el);
   el.style.visibility = "hidden";
-  // Fallback (standalone preview / host never expands): reveal in
-  // place after a short grace period rather than staying invisible.
-  setTimeout(() => {
-    if (popupRevealPending && !el.hidden) {
-      el.style.visibility = "";
-      popupRevealPending = false;
-    }
-  }, 250);
+  clearTimeout(el._revealTimer);
+  el._revealTimer = setTimeout(() => ungateReveal(el), 250);
 }
 function closePopup() {
   popupGen++;
@@ -836,7 +863,7 @@ function closePopup() {
   p.innerHTML = "";
   popupPosFn = null;
   popupRevealPending = false;
-  p.style.visibility = "";
+  ungateReveal(p);
   syncPopupExpanded();
   if (popupAnchorCleanup) {
     popupAnchorCleanup();
@@ -2025,6 +2052,7 @@ function renderSuggestions() {
       <span class="omni-hint">${esc(sug.hint || "")}</span></div>`)
     .join("");
   omniDrop.hidden = false;
+  gateUntilExpanded(omniDrop);
   syncPopupExpanded();
   $$("[data-sug]", omniDrop).forEach((row) => {
     row.addEventListener("mousedown", (e) => {
@@ -2049,6 +2077,7 @@ function sugUrl(row) {
   return sug ? sug.url : "";
 }
 function hideSuggestions() {
+  ungateReveal(omniDrop);
   omniDrop.hidden = true;
   omniSelected = -1;
   syncPopupExpanded();
@@ -2259,6 +2288,7 @@ $("#win-close").addEventListener("click", () => send({ cmd: "close-window" }));
 function showFindBar(focus) {
   const bar = $("#find-bar");
   bar.hidden = false;
+  gateUntilExpanded(bar);
   syncPopupExpanded();
   const input = $("#find-input");
   if (focus) {
@@ -2267,6 +2297,7 @@ function showFindBar(focus) {
   }
 }
 function hideFindBar() {
+  ungateReveal($("#find-bar"));
   $("#find-bar").hidden = true;
   syncPopupExpanded();
   send({ cmd: "find-close" });
@@ -2352,6 +2383,7 @@ function openTabSearch() {
   p.style.top = chromeH + 4 + "px";
   p.style.left = "8px";
   p.hidden = false;
+  gateUntilExpanded(p);
   tsOpen = true;
   tsSelected = Math.max(0, (S.tabs || []).findIndex((t) => t.id === S.activeTabId));
   $("#tabsearch-input").value = "";
@@ -2362,6 +2394,7 @@ function openTabSearch() {
 }
 function closeTabSearch() {
   if (!tsOpen) return;
+  ungateReveal($("#tabsearch-popup"));
   tsOpen = false;
   $("#tabsearch-popup").hidden = true;
   document.removeEventListener("mousedown", tsOutside, true);
@@ -2816,9 +2849,14 @@ window.__chromeUi = {
   },
   onPopupExpanded() {
     const p = $("#menu-popup");
-    if (p.hidden) return;
-    if (popupPosFn) popupPosFn();
-    p.style.visibility = "";
+    if (!p.hidden && popupPosFn) popupPosFn();
+    for (const el of [...revealPendingEls]) {
+      if (el.hidden) { ungateReveal(el); continue; }
+      el.style.visibility = "";
+      revealPendingEls.delete(el);
+      clearTimeout(el._revealTimer);
+      el._revealTimer = 0;
+    }
     popupRevealPending = false;
   },
 };
