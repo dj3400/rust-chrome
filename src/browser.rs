@@ -66,15 +66,11 @@ mod imp {
       }
       document.addEventListener('keydown', (e) => {
         if (e.key === 'F11') {
+          // Chrome: F11 toggles browser (tab) fullscreen via the
+          // host. (The old element requestFullscreen here silently
+          // failed without user activation, so page F11 did nothing.)
           e.preventDefault();
-          if (document.fullscreenElement) {
-            document.exitFullscreen();
-          } else {
-            const v = document.querySelector('video');
-            const t = v ? (v.closest('.watch-video') || v.parentElement || document.documentElement) : document.documentElement;
-            const p = t.requestFullscreen ? t.requestFullscreen() : null;
-            if (p && p.catch) p.catch(() => { document.documentElement.requestFullscreen().catch(() => {}); });
-          }
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'toggle-fullscreen' }));
           return;
         }
         if (e.key === 'F5') {
@@ -101,6 +97,8 @@ mod imp {
         if ((k === '=' || k === '+')) action = 'zoom-in';
         if (k === '-') action = 'zoom-out';
         if (k === '0') action = 'zoom-reset';
+        if (e.key === 'Tab') action = e.shiftKey ? 'prev-tab' : 'next-tab';
+        if (/^[1-9]$/.test(k)) action = 'switch-tab-' + k;
         if (action) {
           e.preventDefault();
           window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action }));
@@ -4584,6 +4582,25 @@ mod imp {
                 "zoom-reset" => self.set_zoom(0.0, true),
                 "back" => self.history_go(-1),
                 "forward" => self.history_go(1),
+                "toggle-fullscreen" => {
+                    let _ = self.handle_ipc(r#"{"cmd":"toggle-fullscreen"}"#);
+                }
+                _ if action.starts_with("switch-tab-") => {
+                    if let Ok(n) = action["switch-tab-".len()..].parse::<usize>() {
+                        if (1..=9).contains(&n) {
+                            let target = if n == 9 {
+                                self.tabs.last().map(|t| t.id)
+                            } else {
+                                self.tabs.get(n - 1).map(|t| t.id)
+                            };
+                            if let Some(id) = target {
+                                let _ = self.handle_ipc(&format!(
+                                    r#"{{"cmd":"activate-tab","id":{id}}}"#
+                                ));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
