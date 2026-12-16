@@ -500,6 +500,73 @@ mod imp {
           })();
 "#;
 
+    fn percent_encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+
+    /// Search-suggestion endpoint for the configured search engine.
+    /// Returns (url, is_duckduckgo_shape).
+    fn suggest_endpoint(template: &str, q: &str) -> (String, bool) {
+        let enc = percent_encode(q);
+        let t = template.to_lowercase();
+        if t.contains("duckduckgo") {
+            (format!("https://duckduckgo.com/ac/?q={enc}"), true)
+        } else if t.contains("bing") {
+            (format!("https://www.bing.com/OSJSON.aspx?query={enc}"), false)
+        } else {
+            (
+                format!(
+                    "https://suggestqueries.google.com/complete/search?client=firefox&q={enc}"
+                ),
+                false,
+            )
+        }
+    }
+
+    fn parse_live_suggestions(body: &str, ddg: bool, query: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let Ok(v) = serde_json::from_str::<Value>(body) else {
+            return out;
+        };
+        let Some(arr) = v.as_array() else {
+            return out;
+        };
+        let push = |out: &mut Vec<String>, s: &str| {
+            let s = s.trim();
+            if s.is_empty() || s.eq_ignore_ascii_case(query) {
+                return;
+            }
+            if out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                return;
+            }
+            out.push(s.to_string());
+        };
+        if ddg {
+            for it in arr {
+                if let Some(p) = it.get("phrase").and_then(|x| x.as_str()) {
+                    push(&mut out, p);
+                }
+            }
+        } else if let Some(list) = arr.get(1).and_then(|x| x.as_array()) {
+            for it in list {
+                if let Some(s) = it.as_str() {
+                    push(&mut out, s);
+                }
+            }
+        }
+        out.truncate(6);
+        out
+    }
+
     #[derive(Debug)]
     enum UserEvent {
         Ipc(String),
@@ -536,6 +603,11 @@ mod imp {
             state: String,
             received: u64,
             total: u64,
+        },
+        /// Live omnibox search suggestions fetched for the UI.
+        LiveSuggestions {
+            id: u64,
+            items: Vec<String>,
         },
         ProfileSync(SyncSnapshot, String),
         ExtRestaged(Option<PathBuf>),
@@ -4177,6 +4249,59 @@ mod imp {
                         }
                     }
                 }
+                "omnibox-focus" => {
+                    // Session visits are merged into the snapshot
+                    // lazily (see record_visit); refresh now so
+                    // history suggestions include this session.
+                    debug_log(&format!(
+                        "omnibox-focus: dirty={} hist_after={}",
+                        self.history_dirty,
+                        self.snapshot.history.len()
+                    ));
+                    if self.history_dirty {
+                        self.refresh_snapshot();
+                        self.push_state();
+                    }
+                }
+                "suggest" => {
+                    if self.history_dirty {
+                        self.refresh_snapshot();
+                        self.push_state();
+                    }
+                    let id = value["id"].as_u64().unwrap_or(0);
+                    let q = value["q"].as_str().unwrap_or("").to_string();
+                    if id > 0 && !q.trim().is_empty() {
+                        let template =
+                            self.local.search_url_template.clone().unwrap_or_default();
+                        let (url, ddg) = suggest_endpoint(&template, &q);
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            let out = std::process::Command::new("curl.exe")
+                                .args([
+                                    "-s",
+                                    "--max-time",
+                                    "4",
+                                    "-A",
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                                    "--",
+                                    &url,
+                                ])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output();
+                            let items = match out {
+                                Ok(o) if o.status.success() => parse_live_suggestions(
+                                    &String::from_utf8_lossy(&o.stdout),
+                                    ddg,
+                                    &q,
+                                ),
+                                _ => Vec::new(),
+                            };
+                            let _ = proxy.send_event(UserEvent::LiveSuggestions { id, items });
+                        });
+                    }
+                }
                 "open-tab" => {
                     if let Some(url) = value["url"].as_str() {
                         let _ = self.create_tab(TabInit::Web(url.to_string()));
@@ -6610,6 +6735,16 @@ mod imp {
                     if notify || app.dl_push_at.elapsed() >= Duration::from_millis(400) {
                         app.dl_push_at = std::time::Instant::now();
                         app.push_state();
+                    }
+                }
+                Event::UserEvent(UserEvent::LiveSuggestions { id, items }) => {
+                    if let Some(ui) = &app.ui {
+                        let script = format!(
+                            "window.__chromeUi && window.__chromeUi.onLiveSuggestions({}, {});",
+                            id,
+                            serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+                        );
+                        let _ = ui.evaluate_script(&script);
                     }
                 }
                 Event::UserEvent(UserEvent::ProfileSync(snapshot, _sig)) => {

@@ -111,6 +111,9 @@ window.__chrome = {
       S.appVersion = state.appVersion;
     } else {
       S = state;
+      // A full push may carry fresher history (host refreshes the
+      // snapshot lazily); rebuild an open omnibox dropdown from it.
+      if (window.__omniReadyReady && !omniDrop.hidden) renderSuggestions();
     }
     renderAll();
   },
@@ -1912,6 +1915,7 @@ function wireSettings() {
 const omniInput = $("#omni-input");
 const omniBox = $("#omnibox");
 const omniDrop = $("#omni-dropdown");
+window.__omniReadyReady = true;
 
 function buildSuggestions(query) {
   const q = query.trim().toLowerCase();
@@ -1943,13 +1947,29 @@ function buildSuggestions(query) {
   return out;
 }
 
+/* Live search-engine suggestions (host-fetched; see "suggest" IPC). */
+let liveSuggestions = [];
+let liveForQuery = "";
+let suggestSeq = 0;
+let pendingSuggestId = 0;
+let pendingSuggestQ = "";
+let suggestTimer = 0;
 function renderSuggestions() {
   const q = omniInput.value;
   omniSuggestions = buildSuggestions(q);
+  if (liveForQuery === q && liveSuggestions.length) {
+    const seen = new Set(omniSuggestions.map((s) => (s.label || "").toLowerCase()));
+    for (const text of liveSuggestions) {
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      omniSuggestions.push({ kind: "live", label: text, url: resolveInput(text), hint: "" });
+    }
+  }
   if (omniSelected >= omniSuggestions.length) omniSelected = -1;
   omniDrop.innerHTML = omniSuggestions
     .map((sug, i) => `<div class="omni-row ${i === omniSelected ? "selected" : ""}" data-sug="${i}">
-      ${sug.kind === "search" ? icon("search", 16) : `<img src="${esc(faviconUrl(sug.url))}" alt="" onerror="this.remove()">`}
+      ${sug.kind === "search" || sug.kind === "live" ? icon("search", 16) : `<img src="${esc(faviconUrl(sug.url))}" alt="" onerror="this.remove()">`}
       <span class="omni-text">${esc(sug.label)}</span>
       <span class="omni-hint">${esc(sug.hint || "")}</span></div>`)
     .join("");
@@ -1990,6 +2010,7 @@ function navigateTo(url) {
 }
 
 omniInput.addEventListener("focus", () => {
+  send({ cmd: "omnibox-focus" });
   omniEditing = true;
   omniBox.classList.add("focused");
   omniInput.select();
@@ -2012,6 +2033,16 @@ document.addEventListener("mousedown", (e) => {
 omniInput.addEventListener("input", () => {
   omniSelected = -1;
   renderSuggestions();
+  clearTimeout(suggestTimer);
+  const q = omniInput.value;
+  if (q.trim().length < 2) return;
+  suggestTimer = setTimeout(() => {
+    if (omniInput.value !== q) return;
+    const id = ++suggestSeq;
+    pendingSuggestId = id;
+    pendingSuggestQ = q;
+    send({ cmd: "suggest", id, q });
+  }, 180);
 });
 omniInput.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -2691,6 +2722,14 @@ window.__chromeUi = {
   // Host forwards page link-hover targets here (Chrome status bar).
   setStatusText(t) {
     setStatus(t || "");
+  },
+  // Host fetched live search suggestions for the omnibox.
+  onLiveSuggestions(id, items) {
+    if (id !== pendingSuggestId) return;
+    if (omniInput.value !== pendingSuggestQ) return;
+    liveSuggestions = Array.isArray(items) ? items : [];
+    liveForQuery = omniInput.value;
+    if (!omniDrop.hidden) renderSuggestions();
   },
   focusOmnibox() {
     omniInput.focus();
