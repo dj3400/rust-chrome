@@ -307,18 +307,17 @@ function renderWindowControls() {
 
 let lastTabsSig = "";
 function renderTabs() {
-  // Structural sig only (no title/url): title ticks during a load
-  // and SPA route changes must not rebuild the strip — rebuilding
-  // recreated the favicon <img> (decode flash), restarted the
-  // loading spinner animation on every tick, and dropped clicks
-  // mid-rebuild. Title/favicon-only changes patch in place below.
-  // (can_back/zoom flips already excluded: not rendered here.)
-  const sig =
-    S.activeTabId +
-    "|" +
-    S.tabs
-      .map((t) => [t.id, t.loading ? 1 : 0, t.internal || "", t.discarded ? 1 : 0, t.pinned ? 1 : 0, t.audible ? 1 : 0].join(","))
-      .join(";");
+  // Structural sig: tab ids (in order), internal kind, pinned.
+  // Everything else — title, favicon, loading spinner, audible
+  // speaker, discarded fade, active highlight — patches in place
+  // below. Rebuilding the strip on loading/audio flips (every
+  // navigation, every play/pause) recreated favicon <img>s
+  // (decode flash), restarted spinners, dropped hover states,
+  // and destroyed a tab element mid-drag. Pinned stays
+  // structural because drag handlers close over tab.pinned.
+  const sig = S.tabs
+    .map((t) => [t.id, t.internal || "", t.pinned ? 1 : 0].join(","))
+    .join(";");
   if (sig === lastTabsSig) {
     const wrap0 = $("#tabs");
     let ok = true;
@@ -330,10 +329,29 @@ function renderTabs() {
       if (titleEl && titleEl.textContent !== wantTitle) titleEl.textContent = wantTitle;
       const wantTip = tab.title || "";
       if (el.title !== wantTip) el.title = wantTip;
-      const img = el.querySelector(".tab-favicon img");
-      if (img && tab.url) {
+      const isActive = tab.id === S.activeTabId;
+      el.classList.toggle("active", isActive);
+      el.setAttribute("aria-selected", isActive ? "true" : "false");
+      el.classList.toggle("tab-loading", !!tab.loading);
+      el.classList.toggle("discarded", !!tab.discarded);
+      el.classList.toggle("audible", !!tab.audible);
+      const fav = el.querySelector(".tab-favicon");
+      if (fav && tab.loading) {
+        if (!fav.querySelector(".spinner")) fav.innerHTML = `<span class="spinner"></span>`;
+      } else if (fav && tab.url && !tab.internal) {
         const wantFav = faviconUrl(tab.url);
-        if (el.dataset.fav !== wantFav) { el.dataset.fav = wantFav; img.src = wantFav; }
+        let img = fav.querySelector("img");
+        if (!img) {
+          fav.innerHTML = `<img src="${esc(wantFav)}" alt="">`;
+          img = fav.querySelector("img");
+          el.dataset.fav = wantFav;
+          img.addEventListener("error", () => {
+            img.parentNode.innerHTML = icon("globe", 16);
+          });
+        } else if (el.dataset.fav !== wantFav) {
+          el.dataset.fav = wantFav;
+          img.src = wantFav;
+        }
       }
     }
     if (ok) return;
@@ -620,6 +638,7 @@ function setStatus(text) {
 
 /* ------------------------------------------------------------- popups */
 let popupAnchorCleanup = null;
+let popupGen = 0;
 // Popups are positioned while visibility:hidden and only revealed
 // when the host confirms the UI layer expanded full-window
 // (__chromeUi.onPopupExpanded) — previously they flashed at a
@@ -666,6 +685,7 @@ function armPopupReveal(el, apply) {
   }, 250);
 }
 function closePopup() {
+  popupGen++;
   const p = $("#menu-popup");
   const wasOpen = !p.hidden;
   p.hidden = true;
@@ -681,6 +701,11 @@ function closePopup() {
 }
 function openPopup(html, anchorEl, alignRight) {
   hideSuggestions();
+  // Reopening without an intervening close must not leak the
+  // previous document-listener pair (the cleanup slot holds
+  // only the newest pair).
+  if (popupAnchorCleanup) { popupAnchorCleanup(); popupAnchorCleanup = null; }
+  const gen = ++popupGen;
   const p = $("#menu-popup");
   p.innerHTML = html;
   p.hidden = false;
@@ -705,6 +730,7 @@ function openPopup(html, anchorEl, alignRight) {
   // fires a resize in this webview, which used to instantly close
   // (and flicker-reopen) the very menu that caused it.
   setTimeout(() => {
+    if (gen !== popupGen) return; // closed/reopened before arming
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
   }, 0);
