@@ -504,6 +504,10 @@ mod imp {
         /// Last known cursor position in logical coords (for gating
         /// wheel forwarding to the page area only).
         cursor_logical: Option<(f64, f64)>,
+        /// Last drift-triggered layout time (unix ms); caps
+        /// drift-only GeomTick layouts at one per 2s so a surface
+        /// wry's subclass keeps resetting cannot storm layouts.
+        last_drift_layout_ms: u64,
         fullscreen_tab: Option<u64>,
         /// Live download preferences (dir, ask-where) shared with the
         /// download handler closures of every page webview.
@@ -539,6 +543,13 @@ mod imp {
         /// Fallback-context for extension-less retries on a separate data
         /// folder (see profile_sync::webview_fallback_data_dir).
         page_web_context_fallback: std::cell::RefCell<wry::WebContext>,
+    }
+
+    fn unix_now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 
     fn unix_now() -> u64 {
@@ -719,6 +730,56 @@ mod imp {
                 .unwrap_or(0);
             let _ = writeln!(f, "[{ts}] {msg}");
         }
+    }
+
+    /// Stall watchdog breadcrumbs: the UI thread stamps HEARTBEAT_MS
+    /// on every event-loop pass and records the phase it is
+    /// executing. A background thread checks the heartbeat; if the
+    /// main loop has not moved for >4s it logs which phase the UI
+    /// thread is stuck in — turning "the window froze" into a
+    /// pinpointed log line (layout, webview build, a COM call into
+    /// a wedged WebView2 process, ...). Phases are reset to IDLE at
+    /// the top of every loop pass, so the recorded phase is always
+    /// the innermost blocking operation in flight.
+    static HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    const PHASE_IDLE: u64 = 0;
+    const PHASE_LAYOUT: u64 = 1;
+    const PHASE_BUILD_TAB: u64 = 2;
+    const PHASE_BUILD_UI: u64 = 3;
+    const PHASE_REVIVE: u64 = 4;
+    const PHASE_IPC: u64 = 5;
+    const PHASE_PAGE_IPC: u64 = 6;
+    const PHASE_WHEEL: u64 = 7;
+    const PHASE_PUSH: u64 = 8;
+    const PHASE_DISCARD: u64 = 9;
+    const PHASE_GEOM: u64 = 10;
+    const PHASE_CTX_MENU: u64 = 11;
+
+    fn set_phase(p: u64) {
+        PHASE.store(p, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn phase_name(p: u64) -> &'static str {
+        match p {
+            PHASE_LAYOUT => "layout",
+            PHASE_BUILD_TAB => "build-tab",
+            PHASE_BUILD_UI => "build-ui",
+            PHASE_REVIVE => "revive-build",
+            PHASE_IPC => "ipc",
+            PHASE_PAGE_IPC => "page-ipc",
+            PHASE_WHEEL => "wheel",
+            PHASE_PUSH => "push-state",
+            PHASE_DISCARD => "discard-tab",
+            PHASE_GEOM => "geom-sync",
+            PHASE_CTX_MENU => "ctx-menu",
+            _ => "idle",
+        }
+    }
+
+    fn heartbeat() {
+        HEARTBEAT_MS.store(unix_now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
     #[repr(C)]
@@ -1416,8 +1477,22 @@ mod imp {
             // window itself reporting a resize.
             let bound = self.bound_factor();
             let bound_changed = (bound - self.bound_scale).abs() > 0.001;
-            if !scale_changed && !size_changed && !bound_changed && !self.surfaces_drifted() {
+            let is_drift = self.surfaces_drifted();
+            if !scale_changed && !size_changed && !bound_changed && !is_drift {
                 return false;
+            }
+            if is_drift && !scale_changed && !size_changed && !bound_changed {
+                // Drift-only layouts capped at 2s spacing: when wry's
+                // parent subclass keeps resetting a surface after our
+                // pass, fighting it on every 500ms tick is a perpetual
+                // layout/repaint storm (reads as frozen/janky). Real
+                // geometry changes still layout immediately; drift
+                // heals within the cap window.
+                let now_ms = unix_now_ms();
+                if now_ms.saturating_sub(self.last_drift_layout_ms) < 2000 {
+                    return false;
+                }
+                self.last_drift_layout_ms = now_ms;
             }
             self.bound_scale = bound;
             let old_logical = (self.width, self.height);
@@ -1588,6 +1663,7 @@ mod imp {
                 debug_log("popup-open: UI expanded full-window");
                 let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
                 let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
+                set_phase(PHASE_LAYOUT);
                 let expand_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Raise BEFORE expanding (rect still strip-sized);
                 // wry's set_bounds uses SWP_NOZORDER so it stays on top.
@@ -1662,6 +1738,7 @@ mod imp {
             // at the end always runs.
             let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
             let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
+            set_phase(PHASE_LAYOUT);
             // The unlock is guaranteed even if the body panics: a
             // skipped unlock leaves painting locked forever (window
             // looks frozen). catch_unwind, unlock, then resume.
@@ -1897,6 +1974,7 @@ mod imp {
                 "window.__chrome && window.__chrome.onState({});",
                 value.to_string()
             );
+            set_phase(PHASE_PUSH);
             let _ = ui.evaluate_script(&script);
         }
 
@@ -2293,6 +2371,7 @@ mod imp {
         }
 
         fn make_ui_webview(&self, profile_dir: Option<PathBuf>) -> Result<WebView, String> {
+            set_phase(PHASE_BUILD_UI);
             let proxy = self.proxy.clone();
             let mut ctx = self.web_context.borrow_mut();
             let builder = WebViewBuilder::new_with_web_context(&mut ctx)
@@ -2421,6 +2500,7 @@ mod imp {
             fallback_context: bool,
             born_hidden: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
+            set_phase(PHASE_BUILD_TAB);
             // Background tabs are born hidden at 1x1: a full-size
             // visible newborn surface paints one blank frame over
             // the current page before layout() hides it (the
@@ -2873,6 +2953,7 @@ mod imp {
                 }
                 return;
             }
+            set_phase(PHASE_REVIVE);
             match self.make_tracked_page_webview(id, &url, id != self.active_id) {
                 Ok((wv, fs, hwnd)) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -4000,6 +4081,7 @@ mod imp {
                     .find(|t| t.id == tab_id)
                     .and_then(|t| t.webview.as_ref())
                 {
+                    set_phase(PHASE_CTX_MENU);
                     let script = format!(
                         "window.__rustChromePageMenu && window.__rustChromePageMenu({x:.1},{y:.1},{items_json})"
                     );
@@ -4421,6 +4503,7 @@ mod imp {
             downloads: Vec::new(),
             closed_tabs: Vec::new(),
             cursor_logical: None,
+            last_drift_layout_ms: 0,
             fullscreen_tab: None,
             dl_prefs,
             ui_zoom_applied: -1.0,
@@ -4518,10 +4601,32 @@ mod imp {
         // fills the window exactly.
         {
             let geom_proxy = proxy.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(500));
-                if geom_proxy.send_event(UserEvent::GeomTick).is_err() {
-                    break;
+            std::thread::spawn(move || {
+                let mut stalled = false;
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    // Stall watchdog: if the main loop heartbeat has
+                    // not advanced for >4s the UI thread is blocked
+                    // somewhere — log the breadcrumb phase once per
+                    // stall episode so the next freeze is diagnosable
+                    // from popup-debug.log alone.
+                    let now_ms = unix_now_ms();
+                    let last_beat = HEARTBEAT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if last_beat > 0 && now_ms.saturating_sub(last_beat) > 4000 {
+                        if !stalled {
+                            stalled = true;
+                            popup_log(&format!(
+                                "STALL phase={} age_ms={} (main loop unresponsive)",
+                                phase_name(PHASE.load(std::sync::atomic::Ordering::Relaxed)),
+                                now_ms - last_beat
+                            ));
+                        }
+                    } else {
+                        stalled = false;
+                    }
+                    if geom_proxy.send_event(UserEvent::GeomTick).is_err() {
+                        break;
+                    }
                 }
             });
         }
@@ -4577,6 +4682,8 @@ mod imp {
 
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
+            heartbeat();
+            set_phase(PHASE_IDLE);
             match event {
                 Event::NewEvents(StartCause::Init) => {
                     debug_log("init event");
@@ -4800,6 +4907,7 @@ mod imp {
                     event: WindowEvent::MouseWheel { delta, .. },
                     ..
                 } => {
+                    set_phase(PHASE_WHEEL);
                     // Wheel messages go to the focus window. With several
                     // WebView2 surfaces in one frameless window the page
                     // surface often is not the focus window (wry's focus
@@ -4899,6 +5007,7 @@ mod imp {
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::Ipc(body)) => {
+                    set_phase(PHASE_IPC);
                     match app.handle_ipc(&body) {
                         Ok(true) => *control_flow = ControlFlow::Exit,
                         Ok(false) => {}
@@ -4906,6 +5015,7 @@ mod imp {
                     }
                 }
                 Event::UserEvent(UserEvent::PageShortcut(id, body)) => {
+                    set_phase(PHASE_PAGE_IPC);
                     let was_last = app.tabs.len() == 1;
                     app.handle_page_shortcut(id, &body);
                     if was_last && app.tabs.is_empty() {
@@ -5134,6 +5244,7 @@ mod imp {
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::GeomTick) => {
+                    set_phase(PHASE_GEOM);
                     app.sync_geometry();
                 }
                 Event::UserEvent(UserEvent::IdleTick) => {
@@ -5158,6 +5269,7 @@ mod imp {
                                 continue;
                             }
                             if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
+                                set_phase(PHASE_DISCARD);
                                 let _ = unsafe {
                                     core.remove_ContainsFullScreenElementChanged(token)
                                 };
