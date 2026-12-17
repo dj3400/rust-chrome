@@ -824,6 +824,15 @@ mod imp {
         /// BytesReceivedChanged flood to ~2.5 pushes/sec).
         dl_push_at: std::time::Instant,
         closed_tabs: Vec<ClosedTab>,
+        /// True while the user is editing in the omnibox. Set on
+        /// omnibox-focus, cleared only on an in-window blur
+        /// (NOT on Alt-Tab window blur): the host's Focused(true)
+        /// handler uses it to return keyboard focus to the UI
+        /// surface instead of stealing it to the page webview,
+        /// so an Alt-Tab round-trip keeps the omnibox edit
+        /// focused like Chrome (previously the unconditional
+        /// page focus() raced the UI's own refocus).
+        omni_editing: bool,
         /// Last known cursor position in logical coords (for gating
         /// wheel forwarding to the page area only).
         cursor_logical: Option<(f64, f64)>,
@@ -4364,7 +4373,11 @@ mod imp {
                         }
                     }
                 }
+                "omnibox-blur" => {
+                    self.omni_editing = false;
+                }
                 "omnibox-focus" => {
+                    self.omni_editing = true;
                     // Session visits are merged into the snapshot
                     // lazily (see record_visit); refresh now so
                     // history suggestions include this session.
@@ -5923,6 +5936,7 @@ mod imp {
             dl_ops: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             dl_push_at: std::time::Instant::now(),
             closed_tabs: Vec::new(),
+            omni_editing: false,
             cursor_logical: None,
             last_drift_layout_ms: 0,
             fullscreen_tab: None,
@@ -6442,7 +6456,17 @@ mod imp {
                         t.applied_visible = None;
                     }
                     app.layout();
-                    if let Some(wv) = app.active_tab().and_then(|t| t.webview.as_ref()) {
+                    if app.omni_editing {
+                        // The user was mid-edit in the omnibox when
+                        // the window lost activation (Alt-Tab):
+                        // return keyboard focus to the UI surface
+                        // so the edit (and its text) continues,
+                        // Chrome-style, instead of the page
+                        // webview stealing it.
+                        if let Some(ui) = &app.ui {
+                            let _ = ui.focus();
+                        }
+                    } else if let Some(wv) = app.active_tab().and_then(|t| t.webview.as_ref()) {
                         let _ = wv.focus();
                     }
                     if let Some(ui) = &app.ui {

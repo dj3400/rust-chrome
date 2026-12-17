@@ -2191,8 +2191,14 @@ omniInput.addEventListener("blur", () => {
   omniEditing = false;
   if (windowBlur) {
     omniWasEditingAtWindowBlur = true;
+    // Keep the host's editing flag set across the Alt-Tab: on
+    // return, the host focuses the UI surface (not the page)
+    // while this is true. (Focus event on return re-sends
+    // omnibox-focus via omniInput.focus() anyway.)
+    send({ cmd: "omnibox-focus" });
   } else {
     omniDirty = false;
+    send({ cmd: "omnibox-blur" });
   }
   omniBox.classList.remove("focused");
   setTimeout(hideSuggestions, 120);
