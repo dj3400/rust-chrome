@@ -475,6 +475,46 @@ mod imp {
       document.addEventListener('fullscreenchange', () => {
         window.ipc.postMessage(JSON.stringify({ cmd: 'fullscreen', active: !!document.fullscreenElement }));
       });
+      // Chrome shows a "site - To exit full screen, press Esc"
+      // bubble at the top of the screen while a page is in HTML5
+      // fullscreen (Chromium's exclusive-access hint). WebView2
+      // has no browser UI to draw it, so render the same hint
+      // inside the fullscreen element; it auto-hides after 4s and
+      // disappears as soon as fullscreen ends.
+      (() => {
+        let toast = null;
+        let timer = 0;
+        const hide = () => {
+          clearTimeout(timer);
+          timer = 0;
+          if (toast) {
+            try { toast.remove(); } catch (e) {}
+            toast = null;
+          }
+        };
+        const show = () => {
+          let isTop = false;
+          try { isTop = window.top === window; } catch (e) {}
+          if (!isTop) return;
+          const fsEl = document.fullscreenElement;
+          if (!fsEl) { hide(); return; }
+          hide();
+          toast = document.createElement('div');
+          toast.id = 'rc-fs-toast';
+          toast.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;display:block;background:rgba(32,33,36,0.92);color:#e8eaed;font:12.5px/1.4 system-ui,"Segoe UI",Roboto,sans-serif;padding:5px 12px;border-radius:4px;box-shadow:0 1px 4px rgba(0,0,0,0.4);white-space:nowrap;pointer-events:none;user-select:none;';
+          const label = document.createElement('span');
+          const host = location.hostname || String(location.protocol || '').replace(/:$/, '');
+          label.textContent = (host || 'This page') + ' - To exit full screen, press ';
+          toast.appendChild(label);
+          const key = document.createElement('span');
+          key.textContent = 'Esc';
+          key.style.cssText = 'display:inline-block;padding:0 5px;border:1px solid #9aa0a6;border-radius:3px;font-size:11px;line-height:16px;vertical-align:middle;';
+          toast.appendChild(key);
+          try { fsEl.appendChild(toast); } catch (e) { document.documentElement.appendChild(toast); }
+          timer = setTimeout(hide, 4000);
+        };
+        document.addEventListener('fullscreenchange', show);
+      })();
       // Fullscreen diagnostics (host log only): report requests,
       // changes, and rejections so failures (e.g. Netflix) are
       // diagnosable from CHROME_RUST_LOG.
@@ -807,6 +847,13 @@ mod imp {
         url: String,
         title: String,
         internal: Option<String>,
+        /// Tabs sharing a group id closed together and restore
+        /// together as one entry (a closed window/previous session).
+        group: u32,
+        /// Tab that was active in its group.
+        active: bool,
+        /// Group came from the previous browsing session.
+        session: bool,
     }
 
     struct App {
@@ -902,6 +949,8 @@ mod imp {
         /// BytesReceivedChanged flood to ~2.5 pushes/sec).
         dl_push_at: std::time::Instant,
         closed_tabs: Vec<ClosedTab>,
+        /// Next unique group id for newly closed tabs/sessions.
+        next_closed_group: u32,
         /// True while the user is editing in the omnibox. Set on
         /// omnibox-focus, cleared only on an in-window blur
         /// (NOT on Alt-Tab window blur): the host's Focused(true)
@@ -2543,22 +2592,36 @@ mod imp {
             let tabs_json = json!(tabs).to_string();
             let downloads_json =
                 serde_json::to_string(&self.downloads).unwrap_or_default();
-            // Recently-closed stack for the menu (most recent
-            // first, index 0 = Ctrl+Shift+T target).
-            let closed_list: Vec<Value> = self
-                .closed_tabs
+            // Recently-closed entries for the UI (Chrome's History
+            // menu / tab search / History page): newest first, index
+            // 0 = Ctrl+Shift+T target. Each entry groups tabs closed
+            // together (a single tab, or a whole previous session).
+            let closed_groups = self.closed_entries_newest_first();
+            let closed_entry_count = closed_groups.len();
+            let closed_entries: Vec<Value> = closed_groups
                 .iter()
-                .rev()
-                .take(10)
-                .map(|c| {
+                .take(12)
+                .map(|entry| {
+                    let tabs: Vec<Value> = entry
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "url": c.url,
+                                "title": c.title,
+                                "internal": c.internal,
+                                "active": c.active,
+                            })
+                        })
+                        .collect();
                     json!({
-                        "url": c.url,
-                        "title": c.title,
-                        "internal": c.internal,
+                        "group": entry[0].group,
+                        "session": entry.iter().any(|c| c.session),
+                        "count": entry.len(),
+                        "tabs": tabs,
                     })
                 })
                 .collect();
-            let closed_json = serde_json::to_string(&closed_list).unwrap_or_default();
+            let closed_json = serde_json::to_string(&closed_entries).unwrap_or_default();
             // Skip redundant pushes entirely: during page loads the
             // same state is pushed many times a second, and every
             // push used to rebuild the whole UI DOM (visible flicker).
@@ -2572,7 +2635,7 @@ mod imp {
                 downloads_json,
                 self.find_status,
                 closed_json,
-                self.closed_tabs.len()
+                closed_entry_count
             );
             {
                 let mut last = self.last_push_sig.borrow_mut();
@@ -2601,8 +2664,8 @@ mod imp {
                 obj.insert("activeTabId".into(), json!(self.active_id));
                 obj.insert("maximized".into(), json!(self.window.is_maximized()));
                 obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
-                obj.insert("closedTabs".into(), json!(closed_list));
-                obj.insert("closedCount".into(), json!(self.closed_tabs.len()));
+                obj.insert("closedEntries".into(), json!(closed_entries));
+                obj.insert("closedCount".into(), json!(closed_entry_count));
                 obj.insert("findStatus".into(), json!(self.find_status));
                 obj.insert("downloads".into(), json!(self.downloads));
                 // Cap the history shipped to the UI: serializing the full
@@ -2626,8 +2689,8 @@ mod imp {
                     "activeTabId": self.active_id,
                     "maximized": self.window.is_maximized(),
                     "bookmarkBarVisible": self.bookmark_bar_visible,
-                    "closedTabs": closed_list,
-                    "closedCount": self.closed_tabs.len(),
+                    "closedEntries": closed_entries,
+                    "closedCount": closed_entry_count,
                     "findStatus": self.find_status,
                     "downloads": self.downloads,
                     "appVersion": env!("CARGO_PKG_VERSION"),
@@ -2857,6 +2920,9 @@ mod imp {
                     url: c.url.clone(),
                     title: c.title.clone(),
                     internal: c.internal.clone(),
+                    group: c.group,
+                    active: c.active,
+                    session: c.session,
                 })
                 .collect();
             if let Err(e) = profile_sync::save_local_state(&self.local) {
@@ -2864,50 +2930,107 @@ mod imp {
             }
         }
 
-        /// Restore the closed tab `from_top` entries deep in the
-        /// stack (0 = most recent, Ctrl+Shift+T). Chrome restores
-        /// the tab at its old position and makes it active;
-        /// create_tab appends+activates, matching the visible
-        /// result for the common cases.
+        /// Recently-closed entries newest first: each entry is the
+        /// tabs sharing one group id (a single closed tab, or a whole
+        /// previous session/window restored together like Chrome's
+        /// session service). Tabs within a group stay in their
+        /// original order.
+        fn closed_entries_newest_first(&self) -> Vec<Vec<ClosedTab>> {
+            let mut groups: Vec<u32> = Vec::new();
+            for c in self.closed_tabs.iter().rev() {
+                if !groups.contains(&c.group) {
+                    groups.push(c.group);
+                }
+            }
+            groups
+                .into_iter()
+                .map(|g| {
+                    self.closed_tabs
+                        .iter()
+                        .filter(|c| c.group == g)
+                        .cloned()
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// Restore the recently-closed ENTRY `from_top` deep in the
+        /// list (0 = most recent, Ctrl+Shift+T). An entry is a group
+        /// of tabs closed together: a single tab, or all tabs of the
+        /// previous session/window, matching Chrome where one
+        /// Ctrl+Shift+T brings a closed window's tabs back together.
         fn reopen_closed_at(&mut self, from_top: usize) -> Result<bool, String> {
-            if from_top >= self.closed_tabs.len() {
+            let entries = self.closed_entries_newest_first();
+            let Some(entry) = entries.get(from_top) else {
+                return Ok(false);
+            };
+            let group = entry[0].group;
+            let active_idx = entry
+                .iter()
+                .position(|c| c.active)
+                .unwrap_or(entry.len().saturating_sub(1));
+            let to_restore = entry.clone();
+            self.closed_tabs.retain(|c| c.group != group);
+            self.persist_closed_tabs();
+            let active_pos = active_idx.min(to_restore.len().saturating_sub(1));
+            let mut target: Option<u64> = None;
+            let mut restored_any = false;
+            for (i, closed) in to_restore.iter().enumerate() {
+                let is_active = i == active_pos;
+                let init = match closed.internal.clone() {
+                    Some(kind) => TabInit::Internal(kind),
+                    None if !closed.url.is_empty() => {
+                        if is_active {
+                            TabInit::Web(closed.url.clone())
+                        } else {
+                            // Background tabs of a restored group stay
+                            // discarded (Chrome lazy-restores window
+                            // tabs) and load on first activation.
+                            TabInit::WebDeferred(
+                                closed.url.clone(),
+                                Some(closed.title.clone()).filter(|t| !t.is_empty()),
+                            )
+                        }
+                    }
+                    None => TabInit::Internal("newtab".into()),
+                };
+                if let Ok(id) = self.create_tab_inner(init, !is_active) {
+                    restored_any = true;
+                    if is_active {
+                        target = Some(id);
+                    }
+                }
+            }
+            if !restored_any {
                 return Ok(false);
             }
-            let pos = self.closed_tabs.len() - 1 - from_top;
-            let closed = self.closed_tabs.remove(pos);
-            self.persist_closed_tabs();
-            let init = match closed.internal.clone() {
-                Some(kind) => TabInit::Internal(kind),
-                None if !closed.url.is_empty() => TabInit::Web(closed.url.clone()),
-                None => TabInit::Internal("newtab".into()),
-            };
-            self.create_tab(init)?;
+            // Chrome re-activates the tab that was active in the
+            // restored window rather than whichever tab happened to
+            // load last.
+            if let Some(id) = target {
+                if id != self.active_id && self.tabs.iter().any(|t| t.id == id) {
+                    self.activate_tab_by_id(id);
+                }
+            }
             Ok(true)
         }
 
-        /// Restore every tab on the closed stack, oldest first
-        /// (close order, or the previous session's tab order when
-        /// seeded at startup), leaving the most recently closed
-        /// tab active. Backs Chrome's "Restore pages" button,
-        /// our New Tab restore banner, and "Restore all tabs".
-        fn restore_all_closed(&mut self) -> Result<bool, String> {
-            if self.closed_tabs.is_empty() {
-                return Ok(false);
+        /// Make `id` the active tab (layout, revive, focus, state,
+        /// session persistence), shared by tab clicks and restore.
+        fn activate_tab_by_id(&mut self, id: u64) {
+            if !self.tabs.iter().any(|t| t.id == id) {
+                return;
             }
-            let stack = std::mem::take(&mut self.closed_tabs);
-            self.persist_closed_tabs();
-            let mut restored = false;
-            for closed in stack {
-                let init = match closed.internal.clone() {
-                    Some(kind) => TabInit::Internal(kind),
-                    None if !closed.url.is_empty() => TabInit::Web(closed.url.clone()),
-                    None => continue,
-                };
-                if self.create_tab(init).is_ok() {
-                    restored = true;
-                }
+            self.active_id = id;
+            self.dismiss_ui_popups();
+            self.revive_tab_if_discarded(id);
+            self.touch_tab_activity(id);
+            self.layout();
+            self.push_state();
+            self.persist_session();
+            if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                let _ = wv.focus();
             }
-            Ok(restored)
         }
 
         fn persist_session(&mut self) {
@@ -3929,10 +4052,15 @@ mod imp {
             let is_blank_ntp = tab.url.is_empty()
                 && matches!(tab.internal.as_deref(), None | Some("newtab"));
             if !is_blank_ntp && !tab.incognito {
+                let group = self.next_closed_group.max(1);
+                self.next_closed_group = group.saturating_add(1);
                 self.closed_tabs.push(ClosedTab {
                     url: tab.url.clone(),
                     title: tab.title.clone(),
                     internal: tab.internal.clone(),
+                    group,
+                    active: true,
+                    session: false,
                 });
                 if self.closed_tabs.len() > 25 {
                     self.closed_tabs.remove(0);
@@ -4549,18 +4677,7 @@ mod imp {
                 }
                 "activate-tab" => {
                     if let Some(id) = value["id"].as_u64() {
-                        if self.tabs.iter().any(|t| t.id == id) {
-                            self.active_id = id;
-                            self.dismiss_ui_popups();
-                            self.revive_tab_if_discarded(id);
-                            self.touch_tab_activity(id);
-                            self.layout();
-                            self.push_state();
-                            self.persist_session();
-                            if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
-                                let _ = wv.focus();
-                            }
-                        }
+                        self.activate_tab_by_id(id);
                     }
                 }
                 "omnibox-blur" => {
@@ -4907,9 +5024,27 @@ mod imp {
                                 json!({"label":"Reload tab","action":"reload-tab","arg":id}),
                             ]
                         }
-                        "tabstrip" => vec![
-                            json!({"label":"New tab","action":"new-tab-page","shortcut":"Ctrl+T"}),
-                        ],
+                        "tabstrip" => {
+                            let mut items = vec![
+                                json!({"label":"New tab","action":"new-tab-page","shortcut":"Ctrl+T"}),
+                            ];
+                            if self.closed_tabs.is_empty() {
+                                items.push(json!({
+                                    "label":"Reopen closed tab",
+                                    "action":"reopen-closed",
+                                    "shortcut":"Ctrl+Shift+T",
+                                    "disabled":true,
+                                }));
+                            } else {
+                                items.push(json!({"sep":true}));
+                                items.push(json!({
+                                    "label":"Reopen closed tab",
+                                    "action":"reopen-closed",
+                                    "shortcut":"Ctrl+Shift+T",
+                                }));
+                            }
+                            items
+                        }
                         "bookmark" => {
                             let guid = value["guid"].as_str().unwrap_or("");
                             let url = value["url"].as_str().unwrap_or("");
@@ -5329,9 +5464,6 @@ mod imp {
                 "reopen-closed-index" => {
                     let idx = value["index"].as_u64().unwrap_or(0) as usize;
                     self.reopen_closed_at(idx)?;
-                }
-                "restore-all-closed" => {
-                    self.restore_all_closed()?;
                 }
                 "open-path" => {
                     if let Some(path) = value["path"].as_str() {
@@ -6159,6 +6291,7 @@ mod imp {
             dl_ops: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             dl_push_at: std::time::Instant::now(),
             closed_tabs: Vec::new(),
+            next_closed_group: 1,
             omni_editing: false,
             cursor_logical: None,
             last_drift_layout_ms: 0,
@@ -6473,23 +6606,45 @@ mod imp {
                             Vec::new()
                         };
                         let skip_saved = startup_mode == "newtab" || !startup_urls.is_empty();
-                        // Load the persisted closed-tab stack; when
-                        // the previous session isn't being reopened,
-                        // its tabs join the stack (oldest first, so
-                        // the last tab is the first Ctrl+Shift+T
-                        // restores) instead of being thrown away.
-                        app.closed_tabs = app
-                            .local
-                            .closed_tabs
-                            .iter()
-                            .map(|c| ClosedTab {
+                        // Load the persisted Recently-closed entries.
+                        // Each entry groups tabs closed together;
+                        // legacy entries (group 0, from older builds)
+                        // get their own group. When the previous
+                        // session isn't being reopened, its tabs are
+                        // appended as ONE grouped entry (like Chrome's
+                        // closed window / "Restore pages?" session) so
+                        // one Ctrl+Shift+T / Restore button brings the
+                        // whole session back together.
+                        let mut loaded_closed: Vec<ClosedTab> = Vec::new();
+                        let mut next_group = 1u32;
+                        for c in &app.local.closed_tabs {
+                            if c.group >= next_group {
+                                next_group = c.group.saturating_add(1).max(1);
+                            }
+                        }
+                        for c in &app.local.closed_tabs {
+                            let group = if c.group == 0 {
+                                let g = next_group;
+                                next_group = next_group.saturating_add(1).max(1);
+                                g
+                            } else {
+                                c.group
+                            };
+                            loaded_closed.push(ClosedTab {
                                 url: c.url.clone(),
                                 title: c.title.clone(),
                                 internal: c.internal.clone(),
-                            })
-                            .collect();
+                                group,
+                                active: c.active,
+                                session: c.session,
+                            });
+                        }
+                        app.closed_tabs = loaded_closed;
                         if skip_saved {
-                            for st in &saved_tabs {
+                            let session_group = next_group;
+                            next_group = next_group.saturating_add(1).max(1);
+                            let mut added = 0usize;
+                            for (orig_idx, st) in saved_tabs.iter().enumerate() {
                                 if is_transient_popup_url(&st.url) {
                                     continue;
                                 }
@@ -6502,13 +6657,31 @@ mod imp {
                                     url: st.url.clone(),
                                     title: st.title.clone().unwrap_or_default(),
                                     internal: st.internal.clone(),
+                                    group: session_group,
+                                    active: orig_idx == saved_active,
+                                    session: true,
                                 });
+                                added += 1;
                             }
-                            while app.closed_tabs.len() > 25 {
-                                app.closed_tabs.remove(0);
+                            if added > 0 {
+                                if !app
+                                    .closed_tabs
+                                    .iter()
+                                    .rev()
+                                    .take(added)
+                                    .any(|c| c.active)
+                                {
+                                    if let Some(last) = app.closed_tabs.last_mut() {
+                                        last.active = true;
+                                    }
+                                }
+                                while app.closed_tabs.len() > 25 {
+                                    app.closed_tabs.remove(0);
+                                }
+                                app.persist_closed_tabs();
                             }
-                            app.persist_closed_tabs();
                         }
+                        app.next_closed_group = next_group.max(1);
                         let mut created = 0usize;
                         for st in &saved_tabs {
                             if skip_saved {

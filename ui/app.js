@@ -45,6 +45,7 @@ const PATHS = {
   chevronUp: "M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z",
   print: "M19 8H5c-1.66 0-3 1.34-3 3v6h4v4h12v-4h4v-6c0-1.66-1.34-3-3-3zm-3 11H8v-5h8v5zm3-7c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm-1-9H6v4h12V3z",
   zoomIn: "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14zm2.5-4h-2v2H8v-2H6v-2h2V6h2v2h2v2z",
+  zoomOut: "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14zM7 9h5v2H7z",
   sync: "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z",
   pin: "M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4v2h6v6l1.5 1.5L13 20v-6h6v-2h-1c-1.66 0-3-1.34-3-3z",
   speaker: "M3 9v6h4l5 5V4L3 9zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z",
@@ -52,6 +53,7 @@ const PATHS = {
   info: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z",
   external: "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z",
   restoreIcon: "M19 3h-4.18C14.4 1.84 13.3 1 12 1c-3.31 0-6 2.69-6 6 0 .34.03.67.08 1H5c-1.1 0-2 .9-2 2v9c0 1.1.9 2 2 2h9c1.1 0 2-.9 2-2v-1.08C17.16 17.4 18 16.27 18 15V4c0-1.1-.9-2-2-2h-4zM12 3c2.76 0 5 2.24 5 5v11H5V9h1.9a7.7 7.7 0 0 1-.1-1C6.8 5.24 9.04 3 12 3z",
+  tabStack: "M3 4h12v2H5v10H3V4zm4 4h14v12H7V8zm2 2v8h10v-8H9z",
   maximizeIcon: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
   incognito: "M12 3.5c3.5 0 6 2.6 6.3 6H5.7C6 6.6 8.5 3.5 12 3.5zM2 10.8h20v2.4H2zM5.8 15.6h4.4v1.8c0 1.2-1 2.1-2.2 2.1s-2.2-.9-2.2-2.1v-1.8zm8 0h4.4v1.8c0 1.2-1 2.1-2.2 2.1s-2.2-.9-2.2-2.1v-1.8z",
 };
@@ -117,7 +119,7 @@ window.__chrome = {
       S.activeTabId = state.activeTabId;
       S.maximized = state.maximized;
       S.bookmarkBarVisible = state.bookmarkBarVisible;
-      S.closedTabs = state.closedTabs;
+      S.closedEntries = state.closedEntries;
       S.closedCount = state.closedCount;
       S.downloads = state.downloads;
       S.findStatus = state.findStatus;
@@ -181,6 +183,7 @@ function applyTheme(colorHex, darkHint) {
     set("--surface-2", mix(mix(frame, "#202124", 0.5), "#ffffff", 0.06));
     set("--menu-bg", mix(toolbar, "#000000", 0.12));
     set("--accent", "#8ab4f8");
+    set("--accent-fg", "#202124");
   } else {
     const frame = mix(base, "#dee1e6", 0.45);
     const toolbar = mix(frame, "#ffffff", 0.75);
@@ -200,6 +203,7 @@ function applyTheme(colorHex, darkHint) {
     set("--surface-2", mix(frame, "#ffffff", 0.55));
     set("--menu-bg", "#ffffff");
     set("--accent", "#1a73e8");
+    set("--accent-fg", "#ffffff");
   }
 }
 
@@ -300,6 +304,48 @@ function activeTab() {
   if (!S) return null;
   return S.tabs.find((t) => t.id === S.activeTabId) || S.tabs[0] || null;
 }
+
+/* Chrome-style "Recently closed" entries. The host groups tabs that
+   were closed together (a single tab, or the previous session /
+   window) and each entry is restored as a unit, newest first. */
+function closedEntriesList() {
+  if (S && Array.isArray(S.closedEntries)) return S.closedEntries;
+  const legacy = (S && (S.closedTabs || [])) || [];
+  return legacy.map((c) => ({ count: 1, session: false, tabs: [c] }));
+}
+function closedEntryTabLabel(c) {
+  if (!c) return "";
+  return c.internal ? internalTitle(c.internal) : (c.title || hostOf(c.url) || c.url || "New Tab");
+}
+function closedEntryLabel(e) {
+  if (!e) return "";
+  const n = e.count || (e.tabs || []).length || 0;
+  if (n > 1) return `${n} tabs`;
+  return closedEntryTabLabel((e.tabs || [])[0]);
+}
+function closedEntryTooltip(e) {
+  return ((e && e.tabs) || []).map(closedEntryTabLabel).filter(Boolean).join("\n");
+}
+function closedEntryFavHtml(e, cls) {
+  const tabs = (e && e.tabs) || [];
+  const n = (e && e.count) || tabs.length || 0;
+  let inner = "";
+  if (n > 1) {
+    inner = icon("tabStack", 16);
+  } else {
+    const c = tabs[0] || {};
+    inner = c.internal
+      ? internalIcon(c.internal)
+      : `<img src="${esc(faviconUrl(c.url || ""))}" alt="" onerror="this.remove()">`;
+  }
+  return `<span class="closed-fav${cls ? " " + cls : ""}">${inner}</span>`;
+}
+function closedEntriesSig() {
+  return JSON.stringify(closedEntriesList().map((e) => [
+    e.count, !!e.session,
+    (e.tabs || []).map((t) => [t.url || "", t.internal || "", t.title || ""]),
+  ]));
+}
 function flattenBookmarks(nodes, out) {
   out = out || [];
   for (const n of nodes || []) {
@@ -332,9 +378,55 @@ function renderAll() {
   renderToolbar();
   renderBookmarkBar();
   renderInternal();
+  renderRestoreBubble();
   renderWindowControls();
   const tab = activeTab();
   document.title = tab ? tab.title : "Google Chrome";
+}
+
+/* Chrome's "Restore pages?" bubble (shown after the previous session
+   wasn't reopened): top-right of the content area, with a Restore
+   button and X. Restores the previous-session entry as one unit. */
+let restoreDismissed = false;
+function renderRestoreBubble() {
+  const el = $("#restore-bubble");
+  if (!el) return;
+  const tab = activeTab();
+  const entries = closedEntriesList();
+  const si = entries.findIndex((e) => e && e.session);
+  if (!entries.length) restoreDismissed = false;
+  if (!tab || !tab.internal || si < 0 || restoreDismissed) {
+    if (!el.hidden) {
+      el.hidden = true;
+      el.innerHTML = "";
+      delete el.dataset.sig;
+    }
+    return;
+  }
+  const sig = si + "|" + closedEntriesSig();
+  if (!el.hidden && el.dataset.sig === sig) return;
+  el.dataset.sig = sig;
+  el.hidden = false;
+  el.innerHTML = `
+    <div class="rb-head">
+      <div class="rb-title">Restore pages?</div>
+      <button id="restore-close" class="rb-x" type="button" title="Close" aria-label="Close">${icon("close", 16)}</button>
+    </div>
+    <div class="rb-body">Chrome didn't shut down correctly.</div>
+    <div class="rb-actions">
+      <button id="restore-btn" class="rb-btn" type="button">Restore</button>
+    </div>`;
+  $("#restore-close").addEventListener("click", () => {
+    restoreDismissed = true;
+    renderRestoreBubble();
+  });
+  $("#restore-btn").addEventListener("click", () => {
+    restoreDismissed = true;
+    const idx = closedEntriesList().findIndex((e) => e && e.session);
+    if (idx >= 0) send({ cmd: "reopen-closed-index", index: idx });
+    else send({ cmd: "reopen-closed" });
+    renderRestoreBubble();
+  });
 }
 
 function renderWindowControls() {
@@ -1026,27 +1118,32 @@ function showFolderMenu(stack, anchorEl) {
 }
 
 /* ------------------------------------------------------------- menus */
-function showMainMenu(anchor) {
+function closedEntryMenuItem(e, i) {
+  const arg = esc(encodeURIComponent(JSON.stringify(i)));
+  return `<div class="menu-item closed-entry" data-action="reopen-closed-index" data-arg="${arg}" title="${esc(closedEntryTooltip(e))}">${closedEntryFavHtml(e)}<span class="menu-label">${esc(closedEntryLabel(e))}</span></div>`;
+}
+function historySubmenuHtml() {
+  const entries = closedEntriesList();
+  const closedRows = entries.slice(0, 8).map((e, i) => closedEntryMenuItem(e, i)).join("");
+  return `
+    <div class="menu-item" data-action="history-menu-back">${icon("back", 18)}<span class="menu-label">History</span></div>
+    <div class="menu-separator"></div>
+    ${entries.length ? `<div class="menu-section-title">Recently closed</div>${closedRows}<div class="menu-separator"></div>` : ""}
+    ${menuItem("history", "History", "open-internal", "history", "Ctrl+H")}`;
+}
+function showMainMenu(anchor, view) {
+  if (view === "history") {
+    openPopup(historySubmenuHtml(), anchor, true);
+    return;
+  }
   const tab = activeTab();
   const zoomPct = Math.round(((tab && tab.zoom) || 1) * 100);
-  // Chrome's History menu lists recently closed tabs here;
-  // entries restore that specific tab (index 0 = most recent).
-  const closedTabs = S.closedTabs || [];
-  const closedHtml = closedTabs.slice(0, 6).map((c, i) => {
-    const label = c.internal ? internalTitle(c.internal) : (c.title || hostOf(c.url));
-    return menuItem("restoreIcon", label, "reopen-closed-index", i);
-  }).join(`'
-    `);
   const html = `
     ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
     ${menuItem("incognito", "New incognito tab", "new-incognito", null, "Ctrl+Shift+N")}
     ${menuItem("restoreIcon", "New window", "new-window")}
     <div class="menu-separator"></div>
-    ${menuItem("history", "History", "open-internal", "history", "Ctrl+H")}
-    ${closedTabs.length ? `
-    <div class="menu-section-title">Recently closed</div>
-    ${menuItem("restoreIcon", "Restore all tabs", "restore-all-closed")}
-    ${closedHtml}` : ""}
+    <div class="menu-item" data-action="history-menu">${icon("history", 18)}<span class="menu-label">History</span><span class="menu-chevron">${icon("chevronRight", 16)}</span></div>
     ${menuItem("download", "Downloads", "open-internal", "downloads", "Ctrl+J")}
     ${menuItem("bookmark", "Bookmarks manager", "open-internal", "bookmarks", "Ctrl+Shift+O")}
     ${menuItem("puzzle", "Extensions", "open-internal", "extensions")}
@@ -1060,9 +1157,6 @@ function showMainMenu(anchor) {
     ${menuItem("search", "Find…", "find", null, "Ctrl+F")}
     <div class="menu-separator"></div>
     <div class="menu-item" data-action="toggle-bookmark-bar"><span class="menu-label" style="padding-left:30px">Show bookmarks bar</span><span class="switch ${S.profile.bookmark_bar_shown ? "on" : ""}"></span></div>
-    ${closedTabs.length
-      ? menuItem("restoreIcon", "Reopen closed tab", "reopen-closed", null, "Ctrl+Shift+T")
-      : `<div class="menu-item disabled">${icon("restoreIcon", 18)}<span class="menu-label">Reopen closed tab</span><span class="menu-shortcut">Ctrl+Shift+T</span></div>`}
     <div class="menu-separator"></div>
     ${menuItem("close", "Exit", "close-window")}`;
   openPopup(html, anchor, true);
@@ -1142,7 +1236,7 @@ document.addEventListener("click", (e) => {
   const action = el.dataset.action;
   const arg = decodeArg(el);
   const keepOpen = ["ext-toggle"].includes(action);
-  if (!keepOpen && !["folder-open", "folder-back", "ext-popup"].includes(action)) {
+  if (!keepOpen && !["folder-open", "folder-back", "ext-popup", "history-menu", "history-menu-back"].includes(action)) {
     if (!el.closest("#menu-popup")) return;
     closePopup();
   }
@@ -1163,7 +1257,8 @@ document.addEventListener("click", (e) => {
       break;
     case "reopen-closed": send({ cmd: "reopen-closed" }); break;
     case "reopen-closed-index": send({ cmd: "reopen-closed-index", index: arg }); break;
-    case "restore-all-closed": send({ cmd: "restore-all-closed" }); break;
+    case "history-menu": showMainMenu($("#menu-btn"), "history"); break;
+    case "history-menu-back": showMainMenu($("#menu-btn"), "main"); break;
     case "folder-open": showFolderMenu([...folderStack, arg], el.closest(".menu-item") || el); break;
     case "folder-back": {
       const stack = folderStack.slice(0, -1);
@@ -1242,7 +1337,7 @@ function internalSignature(tab) {
     case "history": {
       const h = S.history || [];
       const last = h[h.length - 1] || {};
-      return [internalState.historyQuery, h.length, (h[0] && h[0].url) || "", last.url || "", last.title || ""].join("|");
+      return [internalState.historyQuery, h.length, (h[0] && h[0].url) || "", last.url || "", last.title || "", closedEntriesSig()].join("|");
     }
     case "bookmarks": {
       let count = 0;
@@ -1263,8 +1358,7 @@ function internalSignature(tab) {
       return JSON.stringify(S.downloads || []);
     case "newtab":
       return JSON.stringify((S.top_sites || []).slice(0, 10).map((s) => s.url)) + "|" + p.name +
-        "|" + Math.max(S.closedCount ?? 0, (S.closedTabs || []).length) +
-        "|" + (S.closedTabs || []).map((c) => c.url || c.internal || "").join(",");
+        "|" + (S.sync_ok ? 1 : 0) + "|" + (S.bookmark_count ?? 0) + "|" + (S.extensions || []).length;
     default:
       return tab.internal || "";
   }
@@ -1332,16 +1426,6 @@ function renderIncognito() {
   </div>`;
 }
 function renderNewTab() {
-  const closedCount = Math.max(S.closedCount ?? 0, (S.closedTabs || []).length);
-  const lastClosed = (S.closedTabs || [])[0];
-  const restoreBanner = closedCount > 0
-    ? `<div id="ntp-restore" role="button" title="Restore closed tabs">
-        ${icon("restoreIcon", 18)}
-        <span class="ntp-restore-text">Restore ${closedCount} closed tab${closedCount === 1 ? "" : "s"}${lastClosed && !lastClosed.internal ? ` \u2014 ${esc(lastClosed.title || hostOf(lastClosed.url))}` : ""}</span>
-        <button id="ntp-restore-btn" type="button">Restore tabs</button>
-        <button id="ntp-restore-x" type="button" title="Dismiss" aria-label="Dismiss">${icon("close", 14)}</button>
-      </div>`
-    : "";
   const sites = (S.top_sites || []).slice(0, 10);
   const tiles = sites
     .map((s) => `<div class="ntp-tile" data-ntp-url="${esc(s.url)}" title="${esc(s.title)}">
@@ -1351,7 +1435,6 @@ function renderNewTab() {
   return `<div id="ntp">
     <div id="ntp-logo" aria-label="Google"><span class="l1">G</span><span class="l2">o</span><span class="l3">o</span><span class="l4">g</span><span class="l5">l</span><span class="l6">e</span></div>
     <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off"></form>
-    ${restoreBanner}
     <div id="ntp-shortcuts">${tiles}</div>
     ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions</span></div>` : ""}
   </div>`;
@@ -1365,12 +1448,6 @@ function wireNewTab() {
   $$(".ntp-tile").forEach((t) =>
     t.addEventListener("click", () => send({ cmd: "navigate", url: t.dataset.ntpUrl }))
   );
-  const rb = $("#ntp-restore-btn");
-  if (rb) rb.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); send({ cmd: "restore-all-closed" }); });
-  const rx = $("#ntp-restore-x");
-  if (rx) rx.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); const b = $("#ntp-restore"); if (b) b.remove(); });
-  const rwrap = $("#ntp-restore");
-  if (rwrap) rwrap.addEventListener("click", () => send({ cmd: "restore-all-closed" }));
 }
 
 function fmtTime(unixSecs) {
@@ -1380,6 +1457,25 @@ function fmtTime(unixSecs) {
   const sameDay = d.toDateString() === today.toDateString();
   const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   return sameDay ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+function recentlyClosedCardHtml(limit) {
+  const entries = closedEntriesList();
+  if (!entries.length) return "";
+  const rows = entries.slice(0, limit).map((e, i) => {
+    const single = (e.count || (e.tabs || []).length || 0) <= 1;
+    const t = (e.tabs || [])[0] || {};
+    const sub = single ? (t.internal ? "" : (t.url || "")) : (e.tabs || []).map(closedEntryTabLabel).join(" • ");
+    return `<div class="list-row rc-row" data-reopen-index="${i}" title="${esc(closedEntryTooltip(e))}">
+        ${closedEntryFavHtml(e)}
+        <div class="row-main"><div class="row-title">${esc(closedEntryLabel(e))}</div>${sub ? `<div class="row-sub">${esc(sub)}</div>` : ""}</div>
+        <button class="btn small rc-restore" type="button">Restore</button>
+      </div>`;
+  }).join("");
+  return `<div class="rc-block">
+    <div class="rc-heading">Recently closed</div>
+    <div class="card">${rows}</div>
+  </div>`;
 }
 
 function renderHistory() {
@@ -1396,9 +1492,11 @@ function renderHistory() {
         <div class="row-sub">${esc(h.url)}</div></div>
         <span class="row-time">${fmtTime(h.last_visit_unix)}</span></div>`)
     .join("");
+  const rcHtml = q ? "" : recentlyClosedCardHtml(8);
   return `<div class="page-wrap">
     <div class="page-title">History</div>
     <div class="page-sub">Synced from your Chrome profile history. Clearing here hides entries in this browser's synced view; real Chrome keeps its own history.${S.history_total > (S.history || []).length ? ` Only the most recent ${(S.history || []).length} of ${S.history_total} visits are kept in this view.` : ""}</div>
+    ${rcHtml}
     <div class="search-box">${icon("search", 18)}<input id="history-search" type="text" placeholder="Search history" value="${esc(internalState.historyQuery)}"></div>
     <div style="margin-bottom:16px"><button class="btn" id="clear-history-btn">${icon("trash", 16)} Clear synced history view</button></div>
     <div class="card">${rows || `<div class="empty-state">No history found.<br>Pages you visit in Chrome will appear here.</div>`}${items.length > shown.length ? `<div class="empty-state">Showing latest ${shown.length} of ${items.length} matching entries — refine your search to find older pages.</div>` : ""}</div>
@@ -1416,6 +1514,9 @@ function wireHistory() {
   $("#clear-history-btn").addEventListener("click", () => send({ cmd: "clear-history" }));
   $$("[data-history-url]").forEach((r) =>
     r.addEventListener("click", () => send({ cmd: "navigate", url: r.dataset.historyUrl }))
+  );
+  $$("#internal-content [data-reopen-index]").forEach((r) =>
+    r.addEventListener("click", () => send({ cmd: "reopen-closed-index", index: Number(r.dataset.reopenIndex) }))
   );
 }
 
@@ -2504,12 +2605,32 @@ function tsFiltered() {
     (t) => !q || (t.title || "").toLowerCase().includes(q) || (t.url || "").toLowerCase().includes(q)
   );
 }
+function tsClosedFiltered() {
+  const q = (($("#tabsearch-input") || {}).value || "").toLowerCase();
+  const out = [];
+  closedEntriesList().forEach((e, idx) => {
+    if (!q || (e.tabs || []).some((t) => {
+      const label = closedEntryTabLabel(t).toLowerCase();
+      return label.includes(q) || (t.url || "").toLowerCase().includes(q);
+    })) {
+      out.push({ e, idx });
+    }
+  });
+  return out;
+}
+function tsClosedShown() {
+  return tsClosedFiltered().slice(0, 8);
+}
 function renderTabSearch() {
   const list = $("#tabsearch-list");
+  if (!list) return;
   const items = tsFiltered();
-  if (tsSelected >= items.length) tsSelected = Math.max(0, items.length - 1);
+  const closedAll = tsClosedFiltered();
+  const closedShown = closedAll.slice(0, 8);
+  const total = items.length + closedShown.length;
+  if (tsSelected >= total) tsSelected = Math.max(0, total - 1);
   list.innerHTML = "";
-  if (!items.length) {
+  if (!total) {
     const d = document.createElement("div");
     d.className = "ts-empty";
     d.textContent = "No tabs match";
@@ -2545,32 +2666,36 @@ function renderTabSearch() {
     });
     list.appendChild(row);
   });
-  // Chrome parity: recently closed tabs below the open ones
-  // (click to restore; keyboard selection stays on open tabs).
-  const closed = S.closedTabs || [];
-  const tsq = (($("#tabsearch-input") || {}).value || "").toLowerCase();
-  if (!tsq && closed.length) {
+  // Chrome parity: Recently closed entries below the open tabs.
+  // Grouped entries restore together (a closed tab or whole session)
+  // and keyboard selection includes them.
+  if (closedShown.length) {
     const hd = document.createElement("div");
     hd.className = "ts-section";
     hd.textContent = "Recently closed";
     list.appendChild(hd);
-    closed.slice(0, 8).forEach((c, i) => {
+    closedShown.forEach(({ e, idx }, j) => {
+      const sel = items.length + j;
+      const single = (e.count || (e.tabs || []).length || 0) <= 1;
+      const t = (e.tabs || [])[0] || {};
       const row = document.createElement("div");
-      row.className = "ts-item ts-closed";
+      row.className = "ts-item ts-closed" + (sel === tsSelected ? " selected" : "");
+      row.setAttribute("role", "option");
       row.innerHTML =
-        (c.internal
-          ? `<span class="ts-favicon">${internalIcon(c.internal)}</span>`
-          : `<img src="${esc(faviconUrl(c.url || ""))}" alt="" onerror="this.remove()">`) +
-        `<span class="ts-title">${esc(c.internal ? internalTitle(c.internal) : (c.title || hostOf(c.url)))}</span>` +
-        `<span class="ts-url">${esc(c.internal ? "" : tsHost(c.url || ""))}</span>`;
+        closedEntryFavHtml(e) +
+        `<span class="ts-title">${esc(closedEntryLabel(e))}</span>` +
+        `<span class="ts-url">${esc(single && !t.internal ? tsHost(t.url || "") : "")}</span>`;
       row.addEventListener("click", () => {
-        send({ cmd: "reopen-closed-index", index: i });
+        send({ cmd: "reopen-closed-index", index: idx });
         closeTabSearch();
+      });
+      row.addEventListener("mouseenter", () => {
+        if (tsSelected !== sel) { tsSelected = sel; renderTabSearch(); }
       });
       list.appendChild(row);
     });
   }
-  const sel = list.children[tsSelected];
+  const sel = list.querySelector(".ts-item.selected");
   if (sel) sel.scrollIntoView({ block: "nearest" });
 }
 function tsOutside(e) {
@@ -2613,20 +2738,30 @@ $("#tabsearch-input").addEventListener("input", () => {
   syncPopupExpanded();
 });
 $("#tabsearch-input").addEventListener("keydown", (e) => {
-  const items = tsFiltered();
+  const openItems = tsFiltered();
+  const closedShown = tsClosedShown();
+  const total = openItems.length + closedShown.length;
   if (e.key === "ArrowDown") {
     e.preventDefault();
-    tsSelected = Math.min(items.length - 1, tsSelected + 1);
+    tsSelected = Math.min(Math.max(0, total - 1), tsSelected + 1);
     renderTabSearch();
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
     tsSelected = Math.max(0, tsSelected - 1);
     renderTabSearch();
   } else if (e.key === "Enter") {
-    const t = items[tsSelected];
-    if (t) {
-      send({ cmd: "activate-tab", id: t.id });
-      closeTabSearch();
+    if (tsSelected < openItems.length) {
+      const t = openItems[tsSelected];
+      if (t) {
+        send({ cmd: "activate-tab", id: t.id });
+        closeTabSearch();
+      }
+    } else {
+      const c = closedShown[tsSelected - openItems.length];
+      if (c) {
+        send({ cmd: "reopen-closed-index", index: c.idx });
+        closeTabSearch();
+      }
     }
   } else if (e.key === "Escape") {
     closeTabSearch();
@@ -2696,11 +2831,20 @@ document.addEventListener("contextmenu", (e) => {
     return;
   }
   // Chrome: right-clicking the empty tab strip (or the + button)
-  // shows a one-item "New tab" menu.
+  // shows "New tab" and "Reopen closed tab" (plus a separator when
+  // a closed entry is available).
   if (!e.target.closest("#window-controls") && e.target.closest("#tabstrip-spacer, #newtab-btn")) {
     e.preventDefault();
     if (onWebPage) send({ cmd: "context-menu-request", kind: "tabstrip", x: e.clientX, y: e.clientY });
-    else openContextPopup(menuItem("plus", "New tab", "new-tab", null, "Ctrl+T"), e.clientX, e.clientY);
+    else {
+      const hasClosed = closedEntriesList().length > 0;
+      let html = menuItem("plus", "New tab", "new-tab", null, "Ctrl+T");
+      html += `<div class="menu-separator"></div>`;
+      html += hasClosed
+        ? menuItem("restoreIcon", "Reopen closed tab", "reopen-closed", null, "Ctrl+Shift+T")
+        : `<div class="menu-item disabled">${icon("restoreIcon", 18)}<span class="menu-label">Reopen closed tab</span><span class="menu-shortcut">Ctrl+Shift+T</span></div>`;
+      openContextPopup(html, e.clientX, e.clientY);
+    }
     return;
   }
   // Internal pages render in this surface: images/selection get the

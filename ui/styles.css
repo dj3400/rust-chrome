@@ -1004,28 +1004,59 @@ select {
   color: var(--text-dim); font-size: 12px;
 }
 #ntp-sync-chip svg { width: 15px; height: 15px; fill: var(--accent); }
-#ntp-restore {
-  margin-top: 24px;
-  display: inline-flex; align-items: center; gap: 10px;
-  padding: 8px 10px 8px 16px;
-  border-radius: 20px;
-  background: var(--surface-2);
-  color: var(--text); font-size: 13px;
-  cursor: pointer;
+/* Chrome "Restore pages?" bubble */
+#restore-bubble {
+  position: fixed;
+  top: calc(var(--chrome-offset, 92px) + 12px);
+  right: 16px;
+  z-index: 80;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  background: var(--menu-bg);
+  color: var(--text);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.3);
+  padding: 14px 16px 12px;
+  font-size: 13px;
 }
-#ntp-restore > svg { fill: var(--accent); flex: none; }
-.ntp-restore-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
-#ntp-restore-btn {
-  border: none; border-radius: 14px; padding: 5px 14px;
-  background: var(--accent); color: #202124;
-  font-family: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; flex: none;
+#restore-bubble[hidden] { display: none; }
+.rb-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.rb-title { font-size: 14px; font-weight: 500; line-height: 20px; }
+.rb-x {
+  width: 24px; height: 24px; border-radius: 50%;
+  color: var(--text-dim); flex: none; margin: -3px -4px 0 0;
 }
-#ntp-restore-btn:hover { filter: brightness(1.08); }
-#ntp-restore-x {
-  border: none; background: none; color: var(--text-dim);
-  display: inline-flex; padding: 4px; border-radius: 50%; cursor: pointer; flex: none;
+.rb-x:hover { background: var(--hover); color: var(--text); }
+.rb-x svg { width: 16px; height: 16px; fill: currentColor; }
+.rb-body { margin: 6px 0 14px; color: var(--text-dim); font-size: 13px; line-height: 1.45; }
+.rb-actions { display: flex; justify-content: flex-end; }
+.rb-btn {
+  height: 30px; padding: 0 16px; border-radius: 15px;
+  background: var(--accent); color: var(--accent-fg, #202124);
+  font: inherit; font-size: 13px; font-weight: 500;
 }
-#ntp-restore-x:hover { background: var(--hover); color: var(--text); }
+.rb-btn:hover { filter: brightness(1.08); }
+
+.rc-heading {
+  font-size: 15px; font-weight: 500;
+  margin: 0 0 10px;
+  color: var(--text);
+}
+.rc-block { margin-bottom: 20px; }
+.rc-row { cursor: pointer; }
+.rc-row .rc-restore { flex: none; }
+.closed-fav {
+  width: 16px; height: 16px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.closed-fav img { width: 16px; height: 16px; object-fit: contain; border-radius: 2px; }
+.closed-fav svg { width: 16px; height: 16px; fill: currentColor; }
+.menu-item .closed-fav { width: 18px; height: 18px; color: var(--text-dim); }
+.menu-chevron { display: inline-flex; color: var(--text-dim); margin-left: 8px; }
+.menu-item .menu-chevron svg { width: 16px; height: 16px; }
+.btn.small { height: 26px; padding: 0 12px; font-size: 12px; border-radius: 13px; }
+.ts-closed .ts-title { color: var(--text-dim); }
+.ts-item .closed-fav { width: 16px; height: 16px; color: var(--text-dim); }
 .ts-section {
   padding: 10px 14px 4px; font-size: 11px; font-weight: 600;
   letter-spacing: 0.4px; text-transform: uppercase; color: var(--text-dim);

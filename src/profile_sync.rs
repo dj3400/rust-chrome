@@ -221,6 +221,18 @@ pub struct ClosedTabState {
     pub title: String,
     #[serde(default)]
     pub internal: Option<String>,
+    /// Group id: tabs closed together (e.g. a whole previous
+    /// session/window) restore together as one "Recently closed"
+    /// entry, like Chrome's closed window/tab group. 0 = legacy
+    /// entry, migrated to its own group when loaded.
+    #[serde(default)]
+    pub group: u32,
+    /// Tab that was active within its closed group.
+    #[serde(default)]
+    pub active: bool,
+    /// True when the group came from the previous browsing session.
+    #[serde(default)]
+    pub session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
