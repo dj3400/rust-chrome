@@ -448,6 +448,16 @@ mod imp {
         if (e.button !== 1) return;
         if (linkHref(e.target)) e.preventDefault();
       }, true);
+      // Chrome: mouse side buttons (X1=3 back, X2=4 forward).
+      // Bubble phase (not capture) so page handlers get first claim;
+      // if one already preventDefaulted, respect it.
+      document.addEventListener('mousedown', (e) => {
+        if (e.defaultPrevented) return;
+        if (e.button === 3 || e.button === 4) {
+          e.preventDefault();
+          window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: e.button === 3 ? 'back' : 'forward' }));
+        }
+      });
       // Track last cursor position in page coords so the host can
       // forward wheel events to the scroll container under the cursor.
       window.__rustChromeMouse = { x: innerWidth / 2, y: innerHeight / 2 };

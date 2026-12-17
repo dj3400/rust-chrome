@@ -2271,6 +2271,25 @@ omniInput.addEventListener("keydown", (e) => {
     renderToolbar();
   }
 });
+omniInput.addEventListener("paste", (e) => {
+  // Chrome: Ctrl+Shift+V in the omnibox pastes and goes.
+  if (!(e.ctrlKey && e.shiftKey)) return;
+  const t = e.clipboardData ? e.clipboardData.getData("text") : "";
+  const url = resolveInput(t || "");
+  if (!url) return;
+  e.preventDefault();
+  omniInput.value = t;
+  hideSuggestions();
+  navigateTo(url);
+});
+document.addEventListener("mousedown", (e) => {
+  // Chrome: mouse X1/X2 (side buttons) navigate back/forward,
+  // including over the browser chrome itself. Bubble phase so a
+  // page/UI handler that already claimed the press wins.
+  if (e.defaultPrevented) return;
+  if (e.button === 3) { e.preventDefault(); send({ cmd: "back" }); }
+  else if (e.button === 4) { e.preventDefault(); send({ cmd: "forward" }); }
+});
 omniBox.addEventListener("mousedown", (e) => {
   if (e.target === omniBox) {
     // Clicking the pill padding focuses the input like Chrome.
