@@ -412,10 +412,10 @@ mod imp {
         document.addEventListener('mousedown', onDown, true);
         document.addEventListener('keydown', onKey, true);
       };
-      document.addEventListener('mousedown', (e) => {
-        if (e.button >= 1) window.ipc.postMessage(JSON.stringify({ cmd: 'fs-debug', msg: 'mousedown button=' + e.button + ' href=' + (linkHref(e.target) || '') }));
-      }, true);
       document.addEventListener('click', (e) => {
+        // Middle-click activation keys off mouseup (handled below);
+        // belt-and-suspenders: never let a button-1 click default.
+        if (e.button === 1 && linkHref(e.target)) e.preventDefault();
         if (!e.ctrlKey && !e.metaKey) return;
         const href = linkHref(e.target);
         if (href) {
@@ -431,6 +431,22 @@ mod imp {
           e.stopPropagation();
           window.ipc.postMessage(JSON.stringify({ cmd: 'open-tab-bg', url: href }));
         }
+      }, true);
+      // Chromium activates middle-clicks on mouseup, so preventing
+      // mousedown alone was not enough: the mouseup default opened a
+      // SECOND (foreground) tab via NewWindowRequested. Prevent the
+      // mouseup default too (capture phase, no stopPropagation so
+      // page mouseup handlers still run).
+      document.addEventListener('mouseup', (e) => {
+        if (e.button !== 1) return;
+        if (linkHref(e.target)) e.preventDefault();
+      }, true);
+      // The native middle-click new-tab activation rides the
+      // auxclick event (no click fires for button 1) — cancel it
+      // here or WebView2 opens a second, foreground tab.
+      document.addEventListener('auxclick', (e) => {
+        if (e.button !== 1) return;
+        if (linkHref(e.target)) e.preventDefault();
       }, true);
       // Track last cursor position in page coords so the host can
       // forward wheel events to the scroll container under the cursor.
@@ -1547,6 +1563,11 @@ mod imp {
     fn debug_log(msg: &str) {
         if log_enabled() {
             let path = std::env::var("CHROME_RUST_LOG").unwrap_or_default();
+            // Cap diagnostic log growth: a long debugging session
+            // used to append forever. Restart the file past ~4MB.
+            if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4 * 1024 * 1024 {
+                let _ = std::fs::write(&path, "");
+            }
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)

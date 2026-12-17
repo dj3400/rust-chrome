@@ -70,6 +70,30 @@ fn stop_running() {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
+/// Manual upgrade swaps leave `google-chrome*.old-<version>` backups
+/// next to the payload; dozens of releases accumulated ~180MB of
+/// stale executables. Keep only the three newest, delete the rest.
+fn prune_old_backups(dir: &PathBuf) {
+    let mut backups: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("google-chrome") && name.contains(".old-") {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            backups.push((modified, entry.path()));
+        }
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in backups.into_iter().skip(3) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn run_payload(exe: &PathBuf, arg: &str) -> Result<(), String> {
     let status = Command::new(exe)
         .arg(arg)
@@ -108,6 +132,8 @@ fn do_work(uninstall: bool, quiet: bool, no_launch: bool) -> Result<(), String> 
         );
         return Ok(());
     }
+
+    prune_old_backups(&dir);
 
     run_payload(&dest_exe, "--install")?;
 
