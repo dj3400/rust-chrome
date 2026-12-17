@@ -237,6 +237,7 @@ mod imp {
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
+        if (e.ctrlKey && e.shiftKey && k === 'n') action = 'new-incognito';
         if (e.ctrlKey && e.shiftKey && k === 'g') action = 'find-prev';
         if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
         if (e.ctrlKey && e.shiftKey && k === 'q') action = 'quit';
@@ -789,6 +790,10 @@ mod imp {
         /// Playing media is muted (speaker-with-slash indicator;
         /// clicking it toggles tab mute like Chrome).
         muted: bool,
+        /// Incognito tab: lives in the ephemeral WebContext, is
+        /// never persisted to the session/closed stack, and its
+        /// navigations are not recorded in history (Chrome).
+        incognito: bool,
         /// Current document is a view-source: rendering of `url`'s
         /// underlying page. WebView2 load events report the stripped
         /// underlying URL, so this flag (set at navigation initiation)
@@ -958,6 +963,30 @@ mod imp {
         /// Fallback-context for extension-less retries on a separate data
         /// folder (see profile_sync::webview_fallback_data_dir).
         page_web_context_fallback: std::cell::RefCell<wry::WebContext>,
+        /// Ephemeral WebContext for incognito tabs (temp-dir data
+        /// folder, deleted when the last incognito tab closes).
+        incognito_context: std::cell::RefCell<Option<wry::WebContext>>,
+        incognito_dir: std::cell::RefCell<Option<std::path::PathBuf>>,
+    }
+
+    /// Remove leftover incognito temp profile dirs from
+    /// crashed/exited runs older than an hour.
+    fn sweep_stale_incognito_dirs() {
+        let Ok(entries) = std::env::temp_dir().read_dir() else { return };
+        let now = unix_now_ms();
+        for ent in entries.flatten() {
+            if !ent.file_name().to_string_lossy().starts_with("RustChromeIncognito-") {
+                continue;
+            }
+            let Some(mtime) = ent.metadata().ok().and_then(|m| m.modified().ok()) else { continue };
+            let age_ms = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| now.saturating_sub(d.as_millis() as u64))
+                .unwrap_or(u64::MAX);
+            if age_ms > 3_600_000 {
+                let _ = std::fs::remove_dir_all(ent.path());
+            }
+        }
     }
 
     fn unix_now_ms() -> u64 {
@@ -1613,6 +1642,7 @@ mod imp {
             "extensions" => "Extensions",
             "downloads" => "Downloads",
             "settings" => "Settings",
+            "incognito" => "Incognito",
             _ => "New Tab",
         }
     }
@@ -2502,6 +2532,7 @@ mod imp {
                         "pinned": t.pinned,
                         "audible": t.audible,
                         "muted": t.muted,
+                        "incognito": t.incognito,
                         "discarded": t.webview.is_none()
                             && t.internal.is_none()
                             && !t.url.is_empty()
@@ -2855,7 +2886,7 @@ mod imp {
             let kept: Vec<(u64, profile_sync::SessionTab)> = self
                 .tabs
                 .iter()
-                .filter(|t| !is_transient_popup_url(&t.url))
+                .filter(|t| !is_transient_popup_url(&t.url) && !t.incognito)
                 .map(|t| {
                     (
                         t.id,
@@ -3127,7 +3158,7 @@ mod imp {
                 if self.tab_mut(id).is_none() {
                     continue;
                 }
-                match self.make_tracked_page_webview(id, &url, id != self.active_id) {
+                match self.make_tracked_page_webview(id, &url, id != self.active_id, false) {
                     Ok((wv, fs, hwnd)) => {
                         let zoom = self.page_zoom(self.tabs.iter().find(|t| t.id == id).map(|t| t.zoom).unwrap_or(1.0));
                         let _ = wv.zoom(zoom);
@@ -3229,14 +3260,54 @@ mod imp {
         /// the geometry watchdog could not see the drift, so a
         /// revived tab's surface stretched over the whole window
         /// (covering the Chrome UI) after minimize/restore.
+        fn tab_incognito(&self, id: u64) -> bool {
+            self.tabs.iter().find(|t| t.id == id).map(|t| t.incognito).unwrap_or(false)
+        }
+
+        fn incognito_context(&self) -> std::cell::RefMut<'_, wry::WebContext> {
+            {
+                let mut slot = self.incognito_context.borrow_mut();
+                if slot.is_none() {
+                    let dir = std::env::temp_dir().join(format!(
+                        "RustChromeIncognito-{}-{}",
+                        std::process::id(),
+                        unix_now_ms()
+                    ));
+                    let _ = std::fs::create_dir_all(&dir);
+                    *slot = Some(wry::WebContext::new(Some(dir.clone())));
+                    *self.incognito_dir.borrow_mut() = Some(dir);
+                }
+            }
+            std::cell::RefMut::map(
+                self.incognito_context.borrow_mut(),
+                |o| o.as_mut().expect("incognito context just created"),
+            )
+        }
+
+        fn maybe_drop_incognito_context(&mut self) {
+            if self.tabs.iter().any(|t| t.incognito) {
+                return;
+            }
+            let had = self.incognito_context.borrow_mut().take();
+            if let Some(ctx) = had {
+                let dir = self.incognito_dir.borrow_mut().take();
+                drop(ctx);
+                if let Some(d) = dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+            }
+        }
+
         fn make_tracked_page_webview(
             &self,
             tab_id: u64,
             url: &str,
             born_hidden: bool,
+            incognito: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>, Option<isize>), String> {
+            let incognito = incognito || self.tab_incognito(tab_id);
             let before = webview_child_handles(self.window_hwnd());
-            let (wv, fs) = self.make_page_webview(tab_id, url, born_hidden)?;
+            let (wv, fs) = self.make_page_webview(tab_id, url, born_hidden, incognito)?;
             let hwnd = webview_child_handles(self.window_hwnd())
                 .into_iter()
                 .find(|h| !before.contains(h));
@@ -3248,6 +3319,7 @@ mod imp {
             tab_id: u64,
             url: &str,
             born_hidden: bool,
+            incognito: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
             // Try with the synced Chrome extensions staged for WebView2;
             // if the runtime rejects them (error or panic inside wry's
@@ -3257,22 +3329,24 @@ mod imp {
                 "make_page_webview tab={tab_id} ext={:?} url={url}",
                 self.extensions_path.as_ref().map(|p| p.display().to_string())
             ));
+            // Incognito: no extensions, ephemeral context.
+            let ext_path = if incognito { None } else { self.extensions_path.as_deref() };
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.make_page_webview_with(tab_id, url, self.extensions_path.as_deref(), false, born_hidden)
+                self.make_page_webview_with(tab_id, url, ext_path, false, born_hidden, incognito)
             }));
             match attempt {
                 Ok(Ok(wv)) => Ok(wv),
                 Ok(Err(e)) => {
-                    if self.extensions_path.is_some() {
+                    if ext_path.is_some() {
                         debug_log(&format!("page webview with extensions failed ({e}); retrying without"));
-                        self.make_page_webview_with(tab_id, url, None, true, born_hidden)
+                        self.make_page_webview_with(tab_id, url, None, true, born_hidden, incognito)
                     } else {
                         Err(e)
                     }
                 }
                 Err(_) => {
                     debug_log("page webview with extensions PANICKED; retrying without");
-                    self.make_page_webview_with(tab_id, url, None, true, born_hidden)
+                    self.make_page_webview_with(tab_id, url, None, true, born_hidden, incognito)
                 }
             }
         }
@@ -3284,6 +3358,7 @@ mod imp {
             extensions_path: Option<&Path>,
             fallback_context: bool,
             born_hidden: bool,
+            incognito: bool,
         ) -> Result<(WebView, Option<(ICoreWebView2, i64)>), String> {
             set_phase(PHASE_BUILD_TAB);
             // Background tabs are born hidden at 1x1: a full-size
@@ -3305,7 +3380,9 @@ mod imp {
             let hwnd_isize = self.window_hwnd();
             let ipc_proxy = self.proxy.clone();
 
-            let mut ctx_guard = if fallback_context {
+            let mut ctx_guard = if incognito {
+                self.incognito_context()
+            } else if fallback_context {
                 self.page_web_context_fallback.borrow_mut()
             } else {
                 self.page_web_context.borrow_mut()
@@ -3598,7 +3675,7 @@ mod imp {
             let id = self.next_id;
             self.next_id += 1;
             let (title, url, internal) = match &init {
-                TabInit::Web(u) => {
+                TabInit::Web(u) | TabInit::WebIncognito(u) => {
                     let host = host_of(u);
                     (if host.is_empty() { u.clone() } else { host }, u.clone(), None)
                 }
@@ -3614,6 +3691,8 @@ mod imp {
                     (internal_label(kind).to_string(), String::new(), Some(kind.clone()))
                 }
             };
+            let incognito = matches!(init, TabInit::WebIncognito(_))
+                || matches!(&init, TabInit::Internal(k) if k == "incognito");
             let mut tab = Tab {
                 id,
                 webview: None,
@@ -3638,10 +3717,11 @@ mod imp {
                 pinned: false,
                 audible: false,
                 muted: false,
+                incognito,
                 view_source: false,
             };
             tab.view_source = tab.url.starts_with("view-source:");
-            if let TabInit::Web(u) = &init {
+            if let TabInit::Web(u) | TabInit::WebIncognito(u) = &init {
                 if let Some(jobs) = self.ext_recreate_pending.as_mut() {
                     // Extension-toggle reload in flight: building a
                     // webview right now could hang against the folder
@@ -3650,7 +3730,7 @@ mod imp {
                     jobs.push((id, u.clone(), 0));
                     tab.loading = true;
                 } else {
-                    let (wv, fs, hwnd) = self.make_tracked_page_webview(id, u, background)?;
+                    let (wv, fs, hwnd) = self.make_tracked_page_webview(id, u, background, incognito)?;
                     tab.hwnd = hwnd;
                     tab.webview = Some(wv);
                     if let Some((core, token)) = fs {
@@ -3820,7 +3900,7 @@ mod imp {
             // Recently closed; skip empty NTP closes.
             let is_blank_ntp = tab.url.is_empty()
                 && matches!(tab.internal.as_deref(), None | Some("newtab"));
-            if !is_blank_ntp {
+            if !is_blank_ntp && !tab.incognito {
                 self.closed_tabs.push(ClosedTab {
                     url: tab.url.clone(),
                     title: tab.title.clone(),
@@ -3831,6 +3911,7 @@ mod imp {
                 }
                 self.persist_closed_tabs();
             }
+            self.maybe_drop_incognito_context();
             if self.tabs.is_empty() {
                 self.persist_session();
                 return true;
@@ -3900,7 +3981,7 @@ mod imp {
                 return;
             }
             set_phase(PHASE_REVIVE);
-            match self.make_tracked_page_webview(id, &url, id != self.active_id) {
+            match self.make_tracked_page_webview(id, &url, id != self.active_id, false) {
                 Ok((wv, fs, hwnd)) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                         // Discarded/deferred tabs keep their per-tab
@@ -4190,7 +4271,7 @@ mod imp {
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             if needs_webview {
-                let (wv, fs, hwnd) = self.make_tracked_page_webview(active_id, url, false)?;
+                let (wv, fs, hwnd) = self.make_tracked_page_webview(active_id, url, false, false)?;
                 if let Some(tab) = self.tab_mut(active_id) {
                     // Same re-apply as revive: the tab may carry a
                     // zoom from before it was converted to an
@@ -4388,7 +4469,7 @@ mod imp {
                         }
                     }
                 }
-                if kind == "push" {
+                if kind == "push" && !tab.incognito {
                     visit = Some((tab.url.clone(), tab.title.clone()));
                 }
                 if log_enabled() {
@@ -4521,6 +4602,14 @@ mod imp {
                     if let Some(url) = value["url"].as_str() {
                         self.open_tab_background(url.to_string());
                     }
+                }
+                "open-incognito" => {
+                    if let Some(url) = value["url"].as_str() {
+                        let _ = self.create_tab(TabInit::WebIncognito(url.to_string()));
+                    }
+                }
+                "new-incognito" => {
+                    let _ = self.create_tab(TabInit::Internal("incognito".into()));
                 }
                 "move-tab" => {
                     if let (Some(id), Some(to)) =
@@ -5696,6 +5785,9 @@ mod imp {
                 "new-tab" => {
                     let _ = self.create_tab(TabInit::Internal("newtab".into()));
                 }
+                "new-incognito" => {
+                    let _ = self.create_tab(TabInit::Internal("incognito".into()));
+                }
                 "close-tab" => {
                     let id = self.active_id;
                     if !self.close_tab(id) {
@@ -5822,6 +5914,8 @@ mod imp {
 
     enum TabInit {
         Web(String),
+        /// Web tab in the ephemeral incognito context.
+        WebIncognito(String),
         /// Restored tab whose webview is created lazily on first
         /// activation (Chrome's discarded-session-tab behavior):
         /// url plus the title it had when the session was saved.
@@ -6063,7 +6157,10 @@ mod imp {
             page_web_context_fallback: std::cell::RefCell::new(wry::WebContext::new(Some(
                 profile_sync::webview_fallback_data_dir(),
             ))),
+            incognito_context: std::cell::RefCell::new(None),
+            incognito_dir: std::cell::RefCell::new(None),
         };
+        sweep_stale_incognito_dirs();
         app.init_smtc();
 
         // Sync thread: push a fresh snapshot whenever Chrome's profile
@@ -6877,7 +6974,9 @@ mod imp {
                         if tab.title.is_empty() || tab.title == host_of(&url) {
                             tab.title = host_of(&url);
                         }
-                        visit = Some((tab.url.clone(), tab.title.clone()));
+                        if !tab.incognito {
+                            visit = Some((tab.url.clone(), tab.title.clone()));
+                        }
                     }
                     if let Some((u, t)) = &visit {
                         if !u.starts_with("view-source:") {

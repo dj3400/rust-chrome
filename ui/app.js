@@ -53,6 +53,7 @@ const PATHS = {
   external: "M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z",
   restoreIcon: "M19 3h-4.18C14.4 1.84 13.3 1 12 1c-3.31 0-6 2.69-6 6 0 .34.03.67.08 1H5c-1.1 0-2 .9-2 2v9c0 1.1.9 2 2 2h9c1.1 0 2-.9 2-2v-1.08C17.16 17.4 18 16.27 18 15V4c0-1.1-.9-2-2-2h-4zM12 3c2.76 0 5 2.24 5 5v11H5V9h1.9a7.7 7.7 0 0 1-.1-1C6.8 5.24 9.04 3 12 3z",
   maximizeIcon: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
+  incognito: "M12 3.5c3.5 0 6 2.6 6.3 6H5.7C6 6.6 8.5 3.5 12 3.5zM2 10.8h20v2.4H2zM5.8 15.6h4.4v1.8c0 1.2-1 2.1-2.2 2.1s-2.2-.9-2.2-2.1v-1.8zm8 0h4.4v1.8c0 1.2-1 2.1-2.2 2.1s-2.2-.9-2.2-2.1v-1.8z",
 };
 function icon(name, size) {
   const p = PATHS[name] || PATHS.globe;
@@ -267,8 +268,13 @@ function resolveInput(text) {
   }
   return template.replace("{searchTerms}", encodeURIComponent(t));
 }
+function incognitoSvg(size) {
+  const s = size || 16;
+  return `<svg viewBox="0 0 24 24" style="width:${s}px;height:${s}px" fill="currentColor" aria-hidden="true"><path d="M12 3.5c3.5 0 6 2.6 6.3 6H5.7C6 6.6 8.5 3.5 12 3.5zM2 10.8h20v2.4H2zM5.8 15.6h4.4v1.8c0 1.2-1 2.1-2.2 2.1s-2.2-.9-2.2-2.1v-1.8zm8 0h4.4v1.8c0 1.2-1 2.1-2.2 2.1s-2.2-.9-2.2-2.1v-1.8z"/></svg>`;
+}
 function internalIcon(kind) {
   switch (kind) {
+    case "incognito": return incognitoSvg(16);
     case "newtab": return chromeLogoSvg(16);
     case "history": return icon("history", 16);
     case "bookmarks": return icon("bookmark", 16);
@@ -281,6 +287,7 @@ function internalIcon(kind) {
 function internalTitle(kind) {
   return {
     newtab: "New Tab",
+    incognito: "New Tab",
     history: "History",
     bookmarks: "Bookmarks",
     extensions: "Extensions",
@@ -466,7 +473,7 @@ function renderTabs() {
   wrap.innerHTML = "";
   for (const tab of S.tabs) {
     const el = document.createElement("div");
-    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "") + (tab.pinned ? " pinned" : "") + (tab.audible ? " audible" : "") + (tab.muted ? " muted" : "");
+    el.className = "tab" + (tab.id === S.activeTabId ? " active" : "") + (tab.loading ? " tab-loading" : "") + (tab.discarded ? " discarded" : "") + (tab.pinned ? " pinned" : "") + (tab.audible ? " audible" : "") + (tab.muted ? " muted" : "") + (tab.incognito ? " incognito" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === S.activeTabId ? "true" : "false");
     el.dataset.tabId = tab.id;
@@ -1031,6 +1038,7 @@ function showMainMenu(anchor) {
     `);
   const html = `
     ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
+    ${menuItem("incognito", "New incognito tab", "new-incognito", null, "Ctrl+Shift+N")}
     ${menuItem("restoreIcon", "New window", "new-window")}
     <div class="menu-separator"></div>
     ${menuItem("history", "History", "open-internal", "history", "Ctrl+H")}
@@ -1181,6 +1189,7 @@ document.addEventListener("click", (e) => {
       if (arg) send({ cmd: "open-path", path: arg });
       break;
     case "ctx-open-tab-bg": send({ cmd: "open-tab-bg", url: arg }); break;
+    case "ctx-open-incognito": send({ cmd: "open-incognito", url: arg }); break;
     case "ctx-open-tab": send({ cmd: "open-tab", url: arg }); break;
     case "ctx-copy": send({ cmd: "copy-text", text: arg }); break;
     case "ctx-save-image": send({ cmd: "save-image-url", url: arg }); break;
@@ -1280,6 +1289,7 @@ function renderInternal() {
   const selStart = ae && typeof ae.selectionStart === "number" ? ae.selectionStart : null;
   const c = $("#internal-content");
   switch (tab.internal) {
+    case "incognito": c.innerHTML = renderIncognito(); break;
     case "newtab": c.innerHTML = renderNewTab(); wireNewTab(); break;
     case "history": c.innerHTML = renderHistory(); wireHistory(); break;
     case "bookmarks": c.innerHTML = renderBookmarksManager(); wireBookmarksManager(); break;
@@ -1302,6 +1312,18 @@ function renderInternal() {
   }
 }
 
+function renderIncognito() {
+  return `<div class="incognito-page">
+    <div class="incognito-hat">${incognitoSvg(72)}</div>
+    <h1>You've gone incognito</h1>
+    <p class="incognito-sub">Now you can browse privately, and other people who use this device won't see your activity. Your downloads and bookmarks will be saved.</p>
+    <ul class="incognito-points">
+      <li>Chrome won't save your browsing history, cookies and site data, or information you enter in forms</li>
+      <li>Your activity might still be visible to websites you visit, your employer or school, and your internet service provider</li>
+      <li>Downloads and bookmarks will be saved</li>
+    </ul>
+  </div>`;
+}
 function renderNewTab() {
   const sites = (S.top_sites || []).slice(0, 10);
   const tiles = sites
@@ -2740,6 +2762,7 @@ window.__rustChromeContextMenu = (x, y, href) => {
   let html = "";
   if (href) {
     html += menuItem("plus", "Open link in new tab", "ctx-open-tab-bg", href);
+    html += menuItem("incognito", "Open link in Incognito tab", "ctx-open-incognito", href);
     html += menuItem("restoreIcon", "Open link in new window", "ctx-open-tab", href);
     html += `<div class="menu-separator"></div>`;
     html += menuItem("external", "Copy link address", "ctx-copy", href);
@@ -2832,6 +2855,7 @@ document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   if (mod && e.shiftKey && key === "t") { e.preventDefault(); send({ cmd: "reopen-closed" }); }
+  else if (mod && e.shiftKey && key === "n") { e.preventDefault(); send({ cmd: "new-incognito" }); }
   else if (mod && e.shiftKey && key === "o") { e.preventDefault(); send({ cmd: "open-internal", page: "bookmarks" }); }
   else if (mod && key === "t") { e.preventDefault(); send({ cmd: "new-tab" }); }
   else if (mod && e.shiftKey && key === "w") { e.preventDefault(); send({ cmd: "close-window" }); }
