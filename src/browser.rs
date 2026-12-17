@@ -773,6 +773,11 @@ mod imp {
         ProfileSync(SyncSnapshot, String),
         ExtRestaged(Option<PathBuf>),
         PageScroll(u64, i64),
+        /// Fallback timer for the extension-toggle scroll collection:
+        /// starts phase 1 even if a page never answers (crashed/loading
+        /// webview or closed tab), so the toggle can never hang with
+        /// every page webview dropped.
+        ExtScrollTimeout(u64),
         ExtRecreateNow,
         IdleTick,
         ShowMainWindow,
@@ -937,6 +942,9 @@ mod imp {
         ext_restage_pending: bool,
         ext_scroll_pending: std::collections::HashSet<u64>,
         ext_scroll_y: std::collections::HashMap<u64, i64>,
+        /// Generation for the extension-toggle scroll timeout thread;
+        /// stale timers from a superseded toggle are ignored.
+        ext_scroll_gen: u64,
         /// Some(jobs) while an extension-toggle reload is in flight:
         /// webviews are dropped and the old WebView2 environment is
         /// closing; new page webviews must wait for ExtRecreateNow.
@@ -1301,6 +1309,7 @@ mod imp {
 
     fn phase_name(p: u64) -> &'static str {
         match p {
+            PHASE_IDLE => "idle",
             PHASE_LAYOUT => "layout",
             PHASE_BUILD_TAB => "build-tab",
             PHASE_BUILD_UI => "build-ui",
@@ -3177,6 +3186,19 @@ mod imp {
             }
         }
 
+        /// Flush every piece of runtime-owned local state to disk before
+        /// exit (throttled session URL/title drift, recorded history,
+        /// last window placement, migrated/trimmed closed entries).
+        fn flush_local_state(&mut self) {
+            self.capture_window_placement();
+            self.save_window_placement();
+            self.persist_session();
+            self.history_dirty = false;
+            if let Err(e) = profile_sync::save_local_state(&self.local) {
+                debug_log(&format!("exit state flush failed: {e}"));
+            }
+        }
+
         /// Save the overlay at most every ~20 seconds (used by the
         /// per-navigation history recording path).
         fn maybe_save_state_throttled(&mut self) {
@@ -3299,7 +3321,10 @@ mod imp {
         /// back as UserEvent::PageScroll; when all have answered (or
         /// there are no page webviews) the webviews are recreated.
         fn begin_ext_recreate(&mut self) {
-            if self.ext_recreate_pending.is_some() {
+            // Ignore a superseding toggle while one reload's scroll
+            // collection is still in flight: the pending reload already
+            // rebuilds against the latest staged extension set.
+            if self.ext_recreate_pending.is_some() || !self.ext_scroll_pending.is_empty() {
                 return;
             }
             let ids: Vec<u64> = self
@@ -3323,6 +3348,13 @@ mod imp {
                     }
                 }
             }
+            self.ext_scroll_gen = self.ext_scroll_gen.wrapping_add(1);
+            let gen = self.ext_scroll_gen;
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let _ = proxy.send_event(UserEvent::ExtScrollTimeout(gen));
+            });
         }
 
         /// Phase 1 of an extension-toggle reload: drop every page
@@ -3339,9 +3371,28 @@ mod imp {
             if self.ext_recreate_pending.is_some() {
                 return;
             }
+            // Leaving the old webviews fullscreen while replacing them
+            // would keep the new page in host fullscreen with the Chrome
+            // UI hidden. Exit first; the rebuilt page starts windowed.
+            if self.fullscreen_tab.is_some() {
+                self.fullscreen_tab = None;
+                self.window.set_fullscreen(None);
+            }
             let mut jobs: Vec<(u64, String, i64)> = Vec::new();
             for tab in self.tabs.iter_mut() {
                 if tab.webview.is_some() {
+                    // The fullscreen handler closure holds a clone of the
+                    // CoreWebView2 it is registered on; removing the token
+                    // breaks that COM reference cycle before the webview is
+                    // dropped (otherwise the old controller/environment is
+                    // never released and the next environment can hang).
+                    if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
+                        let _ = unsafe {
+                            core.remove_ContainsFullScreenElementChanged(token)
+                        };
+                    }
+                    tab.fs_core = None;
+                    tab.fs_token = None;
                     if let Some(wv) = &tab.webview {
                         retire_surface(wv, tab.hwnd);
                     }
@@ -3352,8 +3403,6 @@ mod imp {
                     tab.applied_dsf = 0.0;
                     tab.audible = false;
                     tab.muted = false;
-                    tab.fs_core = None;
-                    tab.fs_token = None;
                     let y = self.ext_scroll_y.remove(&tab.id).unwrap_or(0);
                     jobs.push((tab.id, tab.url.clone(), y));
                 }
@@ -3519,7 +3568,21 @@ mod imp {
                 let dir = self.incognito_dir.borrow_mut().take();
                 drop(ctx);
                 if let Some(d) = dir {
-                    let _ = std::fs::remove_dir_all(d);
+                    // WebView2's browser child releases its file handles
+                    // asynchronously after the context drop, so an immediate
+                    // remove often fails and used to leave the temp profile
+                    // behind until a much later startup sweep. Retry briefly
+                    // on a background thread (without blocking the UI loop).
+                    if std::fs::remove_dir_all(&d).is_err() {
+                        std::thread::spawn(move || {
+                            for _ in 0..20 {
+                                std::thread::sleep(Duration::from_millis(500));
+                                if !d.exists() || std::fs::remove_dir_all(&d).is_ok() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3817,8 +3880,25 @@ mod imp {
                                                 pw.0 as *const std::ffi::c_void,
                                             ));
                                         }
-                                        if !path.is_empty() {
+                                        // Keep only active/paused downloads in
+                                        // the map: completed operations are
+                                        // dropped (and re-inserting them on the
+                                        // final progress callback would keep the
+                                        // operation + its event handlers alive
+                                        // for the rest of the session).
+                                        if st.0 == 2 {
                                             if let Ok(mut m) = dl_ops.lock() {
+                                                m.remove(&uri);
+                                                if !path.is_empty() {
+                                                    m.remove(&path);
+                                                }
+                                            }
+                                        } else if !path.is_empty() {
+                                            if let Ok(mut m) = dl_ops.lock() {
+                                                // Re-key from URI to the result
+                                                // path once WebView2 knows it,
+                                                // keeping one entry per op.
+                                                m.remove(&uri);
                                                 m.insert(path.clone(), op.clone());
                                             }
                                         }
@@ -4112,11 +4192,11 @@ mod imp {
                 return false; // pinned tabs close only after unpinning
             }
             let tab = self.tabs.remove(pos);
-            if let Some(wv) = &tab.webview {
-                retire_surface(wv, tab.hwnd);
-            }
             if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
                 let _ = unsafe { core.remove_ContainsFullScreenElementChanged(token) };
+            }
+            if let Some(wv) = &tab.webview {
+                retire_surface(wv, tab.hwnd);
             }
             if self.fullscreen_tab == Some(id) {
                 self.fullscreen_tab = None;
@@ -4148,7 +4228,10 @@ mod imp {
                 return true;
             }
             if self.active_id == id {
-                let next = self.tabs.get(pos).or_else(|| self.tabs.last()).unwrap();
+                let Some(next) = self.tabs.get(pos).or_else(|| self.tabs.last()) else {
+                    self.persist_session();
+                    return true;
+                };
                 self.active_id = next.id;
             }
             let nid = self.active_id;
@@ -4240,6 +4323,17 @@ mod imp {
 
         fn convert_active_to_internal(&mut self, kind: &str) {
             if let Some(tab) = self.active_tab_mut() {
+                // Break the fullscreen-handler COM reference cycle and
+                // forget the old core before dropping this webview so it
+                // does not keep a stale CoreWebView2 alive (or let later
+                // fullscreen events query the dead surface).
+                if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
+                    let _ = unsafe {
+                        core.remove_ContainsFullScreenElementChanged(token)
+                    };
+                }
+                tab.fs_core = None;
+                tab.fs_token = None;
                 if let Some(wv) = &tab.webview {
                     retire_surface(wv, tab.hwnd);
                 }
@@ -4250,6 +4344,7 @@ mod imp {
                 tab.applied_dsf = 0.0;
                 tab.audible = false;
                 tab.muted = false;
+                tab.pending_scroll = None;
                 tab.internal = Some(kind.to_string());
                 tab.title = internal_label(kind).to_string();
                 tab.url = String::new();
@@ -4871,6 +4966,7 @@ mod imp {
                 "close-tab" => {
                     if let Some(id) = value["id"].as_u64() {
                         if self.close_tab(id) {
+                            self.flush_local_state();
                             return Ok(true);
                         }
                     }
@@ -4975,7 +5071,16 @@ mod imp {
                     let next = !self.window.is_maximized();
                     self.window.set_maximized(next);
                 }
-                "close-window" => return Ok(true),
+                "close-window" => {
+                    // Same path as the OS close button: persist everything
+                    // first, and honour background mode instead of exiting.
+                    self.flush_local_state();
+                    if self.local.background_mode.unwrap_or(false) {
+                        self.window.set_visible(false);
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
                 "drag" => {
                     let _ = self.window.drag_window();
                 }
@@ -5660,6 +5765,14 @@ mod imp {
         /// in the event arm); idempotent.
         fn set_tab_fullscreen(&mut self, id: u64, active: bool) {
             if active {
+                // Only the live active tab may put the window in
+                // fullscreen: stale events from a closed/replaced webview
+                // or a background tab must never hide the Chrome UI.
+                if self.active_id != id
+                    || !self.tabs.iter().any(|t| t.id == id)
+                {
+                    return;
+                }
                 if self.fullscreen_tab == Some(id) {
                     return;
                 }
@@ -5682,6 +5795,16 @@ mod imp {
             if value["cmd"].as_str() == Some("scrollpos") {
                 let y = value["y"].as_i64().unwrap_or(0);
                 let _ = self.proxy.send_event(UserEvent::PageScroll(tab_id, y));
+                return;
+            }
+            // Drop queued IPC from a closed/replaced page webview: a stale
+            // shortcut (e.g. close-tab) used to act on whatever tab is active
+            // now, and stale context-menu items could mutate the wrong tab.
+            if !self.tabs.iter().any(|t| t.id == tab_id) {
+                debug_log(&format!(
+                    "page ipc tab={tab_id} ignored (tab closed) cmd={}",
+                    value["cmd"].as_str().unwrap_or("")
+                ));
                 return;
             }
             if value["cmd"].as_str() == Some("url-change") {
@@ -5994,6 +6117,8 @@ mod imp {
                 if let Some(t) = self.tab_mut(tab_id) {
                     t.fs_js_state = Some(active);
                     t.fs_js_unix = unix_now();
+                } else {
+                    return; // stale IPC from a closed tab/webview
                 }
                 self.set_tab_fullscreen(tab_id, active);
                 return;
@@ -6361,6 +6486,7 @@ mod imp {
             ext_restage_pending: false,
             ext_scroll_pending: std::collections::HashSet::new(),
             ext_scroll_y: std::collections::HashMap::new(),
+            ext_scroll_gen: 0,
             ext_recreate_pending: None,
             downloads: Vec::new(),
             dl_ops: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -6717,6 +6843,14 @@ mod imp {
                             });
                         }
                         app.closed_tabs = loaded_closed;
+                        // Enforce the entry cap even for restored/migrated
+                        // persisted state (a corrupt or older state file
+                        // could otherwise leave an unbounded list).
+                        let closed_before_trim = app.closed_tabs.len();
+                        app.trim_closed_tabs(25);
+                        if app.closed_tabs.len() != closed_before_trim {
+                            app.persist_closed_tabs();
+                        }
                         if skip_saved {
                             // Seed the previous session as ONE exact group
                             // (same tabs, order, active tab, pinned/zoom) so
@@ -6770,18 +6904,17 @@ mod imp {
                             }
                         }
                         app.next_closed_group = next_group.max(1);
-                        let mut created = 0usize;
-                        for st in &saved_tabs {
+                        let mut restored_active_id: Option<u64> = None;
+                        for (orig_idx, st) in saved_tabs.iter().enumerate() {
                             if skip_saved {
                                 break;
                             }
                             if is_transient_popup_url(&st.url) {
                                 continue;
                             }
-                            let result = match &st.internal {
-                                Some(kind) => {
-                                    app.create_tab(TabInit::Internal(kind.clone()))
-                                }
+                            let is_active_tab = orig_idx == saved_active;
+                            let init = match &st.internal {
+                                Some(kind) => TabInit::Internal(kind.clone()),
                                 None if !st.url.is_empty() => {
                                     // Chrome-like restore: only the
                                     // active tab gets a webview now;
@@ -6793,21 +6926,29 @@ mod imp {
                                     // the exception: Chrome loads
                                     // them at startup, so they stay
                                     // live across restarts.
-                                    if created == saved_active || st.pinned {
-                                        app.create_tab(TabInit::Web(st.url.clone()))
+                                    if is_active_tab || st.pinned {
+                                        TabInit::Web(st.url.clone())
                                     } else {
-                                        app.create_tab(TabInit::WebDeferred(
+                                        TabInit::WebDeferred(
                                             st.url.clone(),
                                             st.title.clone(),
-                                        ))
+                                        )
                                     }
                                 }
                                 None => continue,
                             };
+                            // Build background tabs hidden so startup does
+                            // not flip the active tab/surface for every
+                            // restored tab (exact active uses orig_idx, not
+                            // the post-skip creation count).
+                            let result =
+                                app.create_tab_inner(init, !is_active_tab);
                             match result {
                                 Ok(new_id) => {
                                     created_any = true;
-                                    created += 1;
+                                    if is_active_tab {
+                                        restored_active_id = Some(new_id);
+                                    }
                                     if let Some(t) =
                                         app.tabs.iter_mut().find(|t| t.id == new_id)
                                     {
@@ -6830,10 +6971,9 @@ mod imp {
                             // deferred (index shift from skipped
                             // entries) — make sure the active tab
                             // actually has a webview before showing.
-                            let id = app
-                                .tabs
-                                .get(saved_active)
-                                .map(|t| t.id)
+                            let id = restored_active_id
+                                .filter(|id| app.tabs.iter().any(|t| t.id == *id))
+                                .or_else(|| app.tabs.last().map(|t| t.id))
                                 .unwrap_or(app.active_id);
                             app.active_id = id;
                             app.revive_tab_if_discarded(id);
@@ -6875,9 +7015,7 @@ mod imp {
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
-                    app.capture_window_placement();
-                    app.save_window_placement();
-                    app.persist_session();
+                    app.flush_local_state();
                     if app.local.background_mode.unwrap_or(false) {
                         // Keep running in the background (like Chrome's
                         // background apps mode); relaunching Rust Chrome
@@ -7111,42 +7249,52 @@ mod imp {
                     let was_last = app.tabs.len() == 1;
                     app.handle_page_shortcut(id, &body);
                     if was_last && app.tabs.is_empty() {
+                        app.flush_local_state();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
                 Event::UserEvent(UserEvent::FullscreenChanged(id, reported)) => {
-                    // The report is a snapshot from event time; re-query
-                    // the live state so a stale event can't undo a newer
-                    // enter/exit (events can queue behind each other).
-                    let live = app
-                        .tab_mut(id)
-                        .and_then(|t| t.fs_core.clone())
-                        .map(|core| {
-                            let mut contains = Default::default();
-                            let _ = unsafe { core.ContainsFullScreenElement(&mut contains) };
-                            contains.as_bool()
-                        })
-                        .unwrap_or(reported);
-                    let recent_js = app.tab_mut(id).and_then(|t| {
-                        if t.fs_js_state.is_some() && unix_now().saturating_sub(t.fs_js_unix) <= 2 {
-                            t.fs_js_state
+                    // Ignore events from tabs/webviews that no longer exist
+                    // (queued before close/navigation); set_tab_fullscreen
+                    // also refuses stale/non-active tabs.
+                    if app.tab_mut(id).is_none() {
+                        debug_log(&format!(
+                            "fs changed id={id} reported={reported} ignored (tab closed)"
+                        ));
+                    } else {
+                        // The report is a snapshot from event time; re-query
+                        // the live state so a stale event can't undo a newer
+                        // enter/exit (events can queue behind each other).
+                        let live = app
+                            .tab_mut(id)
+                            .and_then(|t| t.fs_core.clone())
+                            .map(|core| {
+                                let mut contains = Default::default();
+                                let _ = unsafe { core.ContainsFullScreenElement(&mut contains) };
+                                contains.as_bool()
+                            })
+                            .unwrap_or(reported);
+                        let recent_js = app.tab_mut(id).and_then(|t| {
+                            if t.fs_js_state.is_some() && unix_now().saturating_sub(t.fs_js_unix) <= 2 {
+                                t.fs_js_state
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(js) = recent_js {
+                            if js != live {
+                                debug_log(&format!(
+                                    "fs changed id={id} reported={reported} live={live} ignored (page js={js})"
+                                ));
+                            } else {
+                                app.set_tab_fullscreen(id, live);
+                            }
                         } else {
-                            None
-                        }
-                    });
-                    if let Some(js) = recent_js {
-                        if js != live {
                             debug_log(&format!(
-                                "fs changed id={id} reported={reported} live={live} ignored (page js={js})"
+                                "fs changed id={id} reported={reported} live={live}"
                             ));
-                        } else {
                             app.set_tab_fullscreen(id, live);
                         }
-                    } else {
-                        debug_log(&format!(
-                            "fs changed id={id} reported={reported} live={live}"
-                        ));
-                        app.set_tab_fullscreen(id, live);
                     }
                 }
                 Event::UserEvent(UserEvent::TabTitle(id, title)) => {
@@ -7217,11 +7365,12 @@ mod imp {
                             // navigation; recording it would make the first
                             // Back press land on a blank page.
                         } else if pending_ok {
-                            let pending = tab.pending_hist.take().unwrap();
-                            tab.hist_index = Some(pending);
-                            if tab.history.get(pending) != Some(&hist_url) {
-                                if let Some(slot) = tab.history.get_mut(pending) {
-                                    *slot = hist_url.clone();
+                            if let Some(pending) = tab.pending_hist.take() {
+                                tab.hist_index = Some(pending);
+                                if tab.history.get(pending) != Some(&hist_url) {
+                                    if let Some(slot) = tab.history.get_mut(pending) {
+                                        *slot = hist_url.clone();
+                                    }
                                 }
                             }
                         } else {
@@ -7381,11 +7530,14 @@ mod imp {
                                 entry.path = Some(p.display().to_string());
                             }
                         }
-                        if let Some(p) = &path {
-                            if let Ok(mut m) = app.dl_ops.lock() {
+                        if let Ok(mut m) = app.dl_ops.lock() {
+                            if let Some(p) = &path {
                                 m.remove(&p.display().to_string());
-                                m.remove(&url);
                             }
+                            // Always drop the URI key too: wry can report a
+                            // failed/cancelled download with path=None, which
+                            // previously left the operation in the map.
+                            m.remove(&url);
                         }
                     }
                     app.push_state();
@@ -7447,8 +7599,12 @@ mod imp {
                         snapshot.bookmarks.len(),
                         snapshot.sync_ok
                     ));
+                    // Keep the in-memory local state: this instance owns it
+                    // and may hold throttled session/URL/history/placement
+                    // edits not yet on disk. Reloading the file here used to
+                    // silently clobber those unsaved edits whenever Chrome's
+                    // profile files changed.
                     app.base_snapshot = snapshot;
-                    app.local = profile_sync::load_local_state();
                     app.refresh_snapshot();
                     // Only resize the webviews when the bookmark-bar
                     // strip actually appears/disappears — resizing on
@@ -7540,6 +7696,18 @@ mod imp {
                 }
                 Event::UserEvent(UserEvent::MediaToggle) => {
                     app.toggle_media();
+                }
+                Event::UserEvent(UserEvent::ExtScrollTimeout(gen)) => {
+                    if app.ext_scroll_gen == gen
+                        && app.ext_recreate_pending.is_none()
+                        && !app.ext_scroll_pending.is_empty()
+                    {
+                        debug_log(&format!(
+                            "ext-toggle scroll collection timed out ({} pending)",
+                            app.ext_scroll_pending.len()
+                        ));
+                        app.start_ext_recreate_phase1();
+                    }
                 }
                 Event::UserEvent(UserEvent::ExtRecreateNow) => {
                     app.finish_ext_recreate();

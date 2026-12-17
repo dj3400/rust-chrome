@@ -1070,14 +1070,22 @@ fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
     // file mid-read by the other yielded a torn DB with 2 rows.
     let stem = format!("History-{}.db", std::process::id());
     let copy_db = tmp_dir.join(&stem);
-    for (src_name, dst_name) in [
-        ("History", &stem),
-        ("History-wal", &format!("{stem}-wal")),
-        ("History-shm", &format!("{stem}-shm")),
+    let copy_wal = tmp_dir.join(format!("{stem}-wal"));
+    let copy_shm = tmp_dir.join(format!("{stem}-shm"));
+    // Never reuse a previous sync's sidecar files: a stale -wal/-shm
+    // left over from an earlier read must not be applied to a fresh
+    // main DB copy (SQLite can replay old frames into the new db).
+    let _ = std::fs::remove_file(&copy_db);
+    let _ = std::fs::remove_file(&copy_wal);
+    let _ = std::fs::remove_file(&copy_shm);
+    for (src_name, dst) in [
+        ("History", &copy_db),
+        ("History-wal", &copy_wal),
+        ("History-shm", &copy_shm),
     ] {
         let src = profile_dir.join(src_name);
         if src.exists() {
-            let _ = std::fs::copy(&src, tmp_dir.join(dst_name));
+            let _ = std::fs::copy(&src, dst);
         }
     }
     let copy_size = std::fs::metadata(&copy_db).map(|m| m.len()).unwrap_or(0);
@@ -1089,6 +1097,10 @@ fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
     ));
     let Ok(conn) = rusqlite::Connection::open(&copy_db) else {
         sync_debug_log("read_history: open failed");
+        // Don't leave the temp copy/sidecars behind on open failure.
+        let _ = std::fs::remove_file(&copy_db);
+        let _ = std::fs::remove_file(&copy_wal);
+        let _ = std::fs::remove_file(&copy_shm);
         return Vec::new();
     };
     let query = |sql: &str| -> Vec<HistoryItem> {
@@ -1127,8 +1139,8 @@ fn read_history(profile_dir: &Path) -> Vec<HistoryItem> {
     // Best-effort cleanup of the pid-unique temp copy.
     drop(conn);
     let _ = std::fs::remove_file(&copy_db);
-    let _ = std::fs::remove_file(format!("{}-wal", copy_db.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", copy_db.display()));
+    let _ = std::fs::remove_file(&copy_wal);
+    let _ = std::fs::remove_file(&copy_shm);
     items
 }
 

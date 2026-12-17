@@ -540,17 +540,25 @@ function renderTabs() {
         if (!fav.querySelector(".spinner")) fav.innerHTML = `<span class="spinner"></span>`;
       } else if (fav && tab.url && !tab.internal) {
         const wantFav = faviconUrl(tab.url);
-        let img = fav.querySelector("img");
-        if (!img) {
+        const img = fav.querySelector("img");
+        if (img) {
+          if (el.dataset.fav !== wantFav) {
+            el.dataset.fav = wantFav;
+            img.src = wantFav;
+          }
+        } else if (el.dataset.fav !== wantFav || fav.querySelector(".spinner")) {
+          // New URL (or replaced the loading spinner): create the favicon.
+          // If the favicon already failed for this exact URL the cell holds
+          // the globe fallback and dataset.fav matches — keep it instead of
+          // recreating the failing <img> on every state push.
+          el.dataset.fav = wantFav;
           fav.innerHTML = `<img src="${esc(wantFav)}" alt="">`;
-          img = fav.querySelector("img");
-          el.dataset.fav = wantFav;
-          img.addEventListener("error", () => {
-            img.parentNode.innerHTML = icon("globe", 16);
-          });
-        } else if (el.dataset.fav !== wantFav) {
-          el.dataset.fav = wantFav;
-          img.src = wantFav;
+          const nimg = fav.querySelector("img");
+          if (nimg) {
+            nimg.addEventListener("error", () => {
+              if (nimg.parentNode === fav) fav.innerHTML = icon("globe", 16);
+            });
+          }
         }
       }
     }
@@ -660,9 +668,11 @@ function renderTabs() {
         // and kept transforming the tab on every later move
         // (phantom drag ghost). Siblings have transitions armed,
         // so clearing transforms animates everything home.
+        try { el.releasePointerCapture(e.pointerId); } catch (err) {}
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
         document.removeEventListener("pointercancel", cancel);
+        window.removeEventListener("blur", cancel);
         el.classList.remove("tab-dragging");
         for (const h of homes) {
           if (h.el !== el) h.el.style.transform = "";
@@ -673,9 +683,11 @@ function renderTabs() {
         setTimeout(clearAnim, 200);
       };
       const up = (ev) => {
+        try { el.releasePointerCapture(e.pointerId); } catch (err) {}
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
         document.removeEventListener("pointercancel", cancel);
+        window.removeEventListener("blur", cancel);
         if (!dragging) return;
         justDragged = true;
         setTimeout(() => { justDragged = false; }, 80);
@@ -696,16 +708,24 @@ function renderTabs() {
         for (const h of homes) h.el.style.transition = "";
         send({ cmd: "move-tab", id: tab.id, toIndex: insertBefore });
       };
+      // Capture the pointer so a drag that leaves the window still
+      // receives pointerup/pointercancel — otherwise the document
+      // listeners and the translated tab could be left behind. The
+      // window blur fallback covers OS-level cancels that drop capture.
+      try { el.setPointerCapture(e.pointerId); } catch (err) {}
       document.addEventListener("pointermove", move);
       document.addEventListener("pointerup", up);
       document.addEventListener("pointercancel", cancel);
+      window.addEventListener("blur", cancel);
     });
     const favImg = el.querySelector(".tab-favicon img");
     if (favImg) {
       el.dataset.fav = faviconUrl(tab.url);
       favImg.addEventListener("error", () => {
-        favImg.parentNode.innerHTML = icon("globe", 16);
+        if (favImg.parentNode) favImg.parentNode.innerHTML = icon("globe", 16);
       });
+    } else if (tab.url && !tab.internal && !tab.loading) {
+      el.dataset.fav = faviconUrl(tab.url);
     }
     el.querySelector(".tab-close").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -1044,6 +1064,7 @@ function closePopup() {
   }
 }
 function openPopup(html, anchorEl, alignRight) {
+  if (tsOpen) closeTabSearch();
   hideSuggestions();
   // Reopening without an intervening close must not leak the
   // previous document-listener pair (the cleanup slot holds
@@ -2718,7 +2739,11 @@ function openTabSearch() {
   renderTabSearch();
   syncPopupExpanded();
   $("#tabsearch-input").focus();
-  setTimeout(() => document.addEventListener("mousedown", tsOutside, true), 0);
+  // Guard the deferred attach: closing the popup before this timer runs
+  // must not leave tsOutside registered on document after it closed.
+  setTimeout(() => {
+    if (tsOpen) document.addEventListener("mousedown", tsOutside, true);
+  }, 0);
 }
 function closeTabSearch() {
   if (!tsOpen) return;
@@ -2873,11 +2898,15 @@ document.addEventListener("contextmenu", (e) => {
 }, true);
 
 function openContextPopup(html, x, y) {
+  if (tsOpen) closeTabSearch();
   hideSuggestions();
   const p = $("#menu-popup");
   // Silently clear any previous popup WITHOUT notifying the host
   // (a popup-closed -> collapse -> popup-open cycle flickered).
   if (popupAnchorCleanup) { popupAnchorCleanup(); popupAnchorCleanup = null; }
+  // Invalidate any pending deferred listener attach from an earlier
+  // context popup (same leak class closePopup guards against).
+  const gen = ++popupGen;
   p.hidden = true;
   p.innerHTML = "";
   p.innerHTML = html;
@@ -2898,6 +2927,7 @@ function openContextPopup(html, x, y) {
   };
   const onKey = (ev) => { if (ev.key === "Escape") closePopup(); };
   setTimeout(() => {
+    if (gen !== popupGen) return;
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
   }, 0);
@@ -2970,9 +3000,6 @@ window.__rustChromeContextMenu = (x, y, href) => {
   }
   openContextPopup(html, x, y);
 };
-document.addEventListener("click", (e) => {
-}, true);
-
 /* File drops anywhere on the chrome UI must never navigate the
    UI document to a file:// URL (Chrome's tab strip opens dropped
    files in a new tab instead; here we at least keep the UI intact).
