@@ -224,6 +224,7 @@ mod imp {
           if (e.key === 'ArrowLeft') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'back' })); }
           else if (e.key === 'ArrowRight') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'forward' })); }
           else if (e.key.toLowerCase() === 'd') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'focus-omnibox' })); }
+          else if (e.key.toLowerCase() === 'f') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'open-menu' })); }
           else if (e.key === 'Home') { e.preventDefault(); window.ipc.postMessage(JSON.stringify({ cmd: 'shortcut', action: 'home' })); }
           return;
         }
@@ -5702,6 +5703,7 @@ mod imp {
                     }
                 }
                 "focus-omnibox" => ui_script(self, "window.__chromeUi && window.__chromeUi.focusOmnibox()"),
+                "open-menu" => ui_script(self, "window.__chromeUi && window.__chromeUi.openMainMenu && window.__chromeUi.openMainMenu()"),
                 "find" => {
                     ui_script(self, "window.__chromeUi && window.__chromeUi.showFind()");
                     if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {

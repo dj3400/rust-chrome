@@ -1382,6 +1382,15 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
 
     // Merge locally-starred pages into the bookmarks bar.
     if !local.starred.is_empty() {
+        // A profile with no readable Chrome roots (fresh/iso)
+        // still needs somewhere for starred pages to land.
+        if !bookmarks.iter().any(|r| r.key == "bookmark_bar") {
+            bookmarks.push(BookmarkRoot {
+                key: "bookmark_bar".into(),
+                label: "Bookmarks bar".into(),
+                children: Vec::new(),
+            });
+        }
         if let Some(bar) = bookmarks.iter_mut().find(|r| r.key == "bookmark_bar") {
             let existing: std::collections::HashSet<String> = bar
                 .children

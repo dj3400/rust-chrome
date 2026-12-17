@@ -2767,6 +2767,59 @@ window.addEventListener("dragover", (e) => {
 window.addEventListener("drop", (e) => {
   if (e.dataTransfer && e.dataTransfer.types.includes("Files")) e.preventDefault();
 }, true);
+/* Chrome: dropping a link/URL on the tab strip opens it in a
+   background tab (dropping onto an existing tab navigates that
+   tab); on the bookmarks bar it bookmarks the URL; on the
+   omnibox it fills the omnibox with the dropped text. */
+function dropText(e) {
+  if (!e.dataTransfer) return "";
+  let raw = "";
+  try { raw = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain"); } catch (err) {}
+  const lines = (raw || "").split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
+  return lines[0] || "";
+}
+function urlBookmarked(url) {
+  const walk = (nodes) => (nodes || []).some((n) => n.url === url || walk(n.children));
+  return walk(S && S.bookmarks);
+}
+window.addEventListener("dragover", (e) => {
+  const t = e.dataTransfer && e.dataTransfer.types;
+  if (t && (t.includes("text/uri-list") || t.includes("text/plain"))) e.preventDefault();
+}, true);
+window.addEventListener("drop", (e) => {
+  const raw = dropText(e);
+  if (!raw) return;
+  const el = e.target && e.target.closest ? e.target : null;
+  if (!el) return;
+  if (el.closest("#omnibox-wrap")) {
+    // Dragging the omnibox's own selection within itself: let the
+    // native text-move happen instead of replacing the value.
+    if (e.target === omniInput && omniInput.selectionStart < omniInput.selectionEnd &&
+        omniInput.value.slice(omniInput.selectionStart, omniInput.selectionEnd) === raw) return;
+    e.preventDefault();
+    omniInput.value = raw;
+    omniInput.focus();
+    return;
+  }
+  const url = resolveInput(raw);
+  if (!url) return;
+  const tabEl = el.closest(".tab");
+  if (tabEl && tabEl.dataset.tabId) {
+    e.preventDefault();
+    send({ cmd: "activate-tab", id: Number(tabEl.dataset.tabId) });
+    send({ cmd: "navigate", url });
+    return;
+  }
+  if (el.closest("#bookmark-bar")) {
+    e.preventDefault();
+    if (!urlBookmarked(url)) send({ cmd: "bookmark-toggle", url, title: url });
+    return;
+  }
+  if (el.closest("#tabstrip")) {
+    e.preventDefault();
+    send({ cmd: "open-tab-bg", url });
+  }
+}, true);
 
 /* ------------------------------------------------------------- keyboard */
 function cycleTab(delta) {
@@ -2829,6 +2882,7 @@ document.addEventListener("keydown", (e) => {
   else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); send({ cmd: "forward" }); }
   else if (e.key === "F6") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (e.altKey && key === "d") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
+  else if (e.altKey && key === "f") { e.preventDefault(); showMainMenu($("#menu-btn")); }
   else if (e.altKey && e.key === "Home") { e.preventDefault(); send({ cmd: "home" }); }
   else if (e.key === "F12") { e.preventDefault(); send({ cmd: "devtools" }); }
   else if (e.key === "F11") { e.preventDefault(); send({ cmd: "toggle-fullscreen" }); }
@@ -2968,6 +3022,9 @@ window.__chromeUi = {
   },
   openTabSearch() {
     openTabSearch();
+  },
+  openMainMenu() {
+    showMainMenu($("#menu-btn"));
   },
   closeAllPopups() {
     closePopup();
