@@ -107,6 +107,51 @@ mod imp {
       })();
     "#;
 
+    /// Merge Chromium switch tokens with any user-supplied
+    /// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, guaranteeing the audio
+    /// service runs IN the browser process (--disable-features=
+    /// AudioServiceOutOfProcess). Windows process-loopback capture
+    /// (how Discord's application-audio sharing hears us) only
+    /// reaches the target process and its DIRECT children: with the
+    /// out-of-process audio service at depth 2 from our window pid,
+    /// capture from the window pid returns pure silence while media
+    /// plays fine locally. In-process audio puts the session at
+    /// depth 1 (the browser child) — the same depth real Chrome has
+    /// — and window-pid capture then receives the full signal.
+    /// Verified by measurement with a process-loopback probe.
+    /// Duplicate --disable-features switches are unioned into one
+    /// token because Chromium keeps only the last occurrence.
+    fn merge_browser_args(extra: &[String]) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+        if let Ok(v) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+            tokens.extend(v.split_whitespace().map(|s| s.to_string()));
+        }
+        for t in extra {
+            if !tokens.iter().any(|x| x == t) {
+                tokens.push(t.clone());
+            }
+        }
+        let mut disabled: Vec<String> = Vec::new();
+        tokens.retain(|t| {
+            if let Some(v) = t.strip_prefix("--disable-features=") {
+                for f in v.split(',') {
+                    let f = f.trim();
+                    if !f.is_empty() && !disabled.iter().any(|x| x == f) {
+                        disabled.push(f.to_string());
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !disabled.iter().any(|x| x == "AudioServiceOutOfProcess") {
+            disabled.push("AudioServiceOutOfProcess".to_string());
+        }
+        tokens.push(format!("--disable-features={}", disabled.join(",")));
+        tokens.join(" ")
+    }
+
     /// Injected into every web page: forward browser shortcuts that fire
     /// while a page (not the UI surface) has focus.
     const PAGE_KEY_SCRIPT: &str = r#"
@@ -3105,16 +3150,17 @@ mod imp {
                         }
                     }
                 });
-            let builder = if self.local.hw_accel.unwrap_or(true) {
-                builder
-            } else {
+            let mut ui_args: Vec<String> = Vec::new();
+            if !self.local.hw_accel.unwrap_or(true) {
                 // Software rendering via SwiftShader: --disable-gpu
                 // leaves WebView2 video (Netflix) black and breaks
                 // its fullscreen, SwiftShader keeps GL compositing.
-                builder.with_additional_browser_args(
-                    "--use-angle=swiftshader --autoplay-policy=no-user-gesture-required",
-                )
-            };
+                ui_args.push("--use-angle=swiftshader".to_string());
+                ui_args.push("--autoplay-policy=no-user-gesture-required".to_string());
+            }
+            // Always explicit (merged with any user env args) so the
+            // in-process-audio flag is present in this environment too.
+            let builder = builder.with_additional_browser_args(merge_browser_args(&ui_args));
             // Optional separate CDP port for the UI webview (test
             // harness drives the chrome UI via DevTools without
             // stealing the real foreground from the user session).
@@ -3324,11 +3370,12 @@ mod imp {
                     port.to_string_lossy()
                 ));
             }
-            let builder = if extra_args.is_empty() {
-                builder
-            } else {
-                builder.with_additional_browser_args(extra_args.join(" "))
-            };
+            // Always explicit: merge_browser_args adds the
+            // in-process-audio flag that makes window-pid audio
+            // capture (Discord share) work, and preserves any
+            // user-supplied WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS.
+            let builder =
+                builder.with_additional_browser_args(merge_browser_args(&extra_args));
             let builder = if yt_nudge_dismissed_marker() {
                 builder.with_initialization_script("window.__rcYtDismissed = true;")
             } else {
