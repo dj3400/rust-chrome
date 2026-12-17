@@ -233,6 +233,11 @@ pub struct ClosedTabState {
     /// True when the group came from the previous browsing session.
     #[serde(default)]
     pub session: bool,
+    /// Tabs restored with their pinned/zoom state like Chrome.
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

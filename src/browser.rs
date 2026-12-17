@@ -854,6 +854,9 @@ mod imp {
         active: bool,
         /// Group came from the previous browsing session.
         session: bool,
+        /// Restored tab properties (Chrome preserves these).
+        pinned: bool,
+        zoom: f64,
     }
 
     struct App {
@@ -2923,10 +2926,31 @@ mod imp {
                     group: c.group,
                     active: c.active,
                     session: c.session,
+                    pinned: c.pinned,
+                    zoom: c.zoom,
                 })
                 .collect();
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("closed-tabs persist failed: {e}"));
+            }
+        }
+
+        /// Cap the recently-closed stack by ENTRY count without ever
+        /// splitting a closed group (a previous session/window must
+        /// stay restorable as one exact unit, even with many tabs).
+        fn trim_closed_tabs(&mut self, max_entries: usize) {
+            loop {
+                let mut groups: Vec<u32> = Vec::new();
+                for c in self.closed_tabs.iter().rev() {
+                    if !groups.contains(&c.group) {
+                        groups.push(c.group);
+                    }
+                }
+                if groups.len() <= max_entries {
+                    break;
+                }
+                let oldest = groups[groups.len() - 1];
+                self.closed_tabs.retain(|c| c.group != oldest);
             }
         }
 
@@ -2965,6 +2989,7 @@ mod imp {
                 return Ok(false);
             };
             let group = entry[0].group;
+            let restoring_session = entry.iter().any(|c| c.session);
             let active_idx = entry
                 .iter()
                 .position(|c| c.active)
@@ -2972,6 +2997,24 @@ mod imp {
             let to_restore = entry.clone();
             self.closed_tabs.retain(|c| c.group != group);
             self.persist_closed_tabs();
+            // Chrome's previous-session restore replaces the untouched
+            // startup New Tab instead of stacking restored tabs after
+            // it, so the tab strip ends up with EXACTLY the last
+            // session's tabs (same count, order and active tab). If the
+            // user already opened/navigated tabs, keep them and append.
+            let is_blank_newtab = |t: &Tab| {
+                !t.incognito
+                    && t.url.is_empty()
+                    && matches!(t.internal.as_deref(), None | Some("newtab"))
+            };
+            let blank_ids: Vec<u64> = if restoring_session
+                && !self.tabs.is_empty()
+                && self.tabs.iter().all(is_blank_newtab)
+            {
+                self.tabs.iter().map(|t| t.id).collect()
+            } else {
+                Vec::new()
+            };
             let active_pos = active_idx.min(to_restore.len().saturating_sub(1));
             let mut target: Option<u64> = None;
             let mut restored_any = false;
@@ -2980,7 +3023,7 @@ mod imp {
                 let init = match closed.internal.clone() {
                     Some(kind) => TabInit::Internal(kind),
                     None if !closed.url.is_empty() => {
-                        if is_active {
+                        if is_active || closed.pinned {
                             TabInit::Web(closed.url.clone())
                         } else {
                             // Background tabs of a restored group stay
@@ -2996,6 +3039,18 @@ mod imp {
                 };
                 if let Ok(id) = self.create_tab_inner(init, !is_active) {
                     restored_any = true;
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.pinned = closed.pinned;
+                        if closed.zoom > 0.0 {
+                            t.zoom = closed.zoom;
+                        }
+                        if closed.internal.is_none() && !closed.title.is_empty() {
+                            t.title = closed.title.clone();
+                        }
+                        if let Some(wv) = &t.webview {
+                            let _ = wv.zoom(t.zoom);
+                        }
+                    }
                     if is_active {
                         target = Some(id);
                     }
@@ -3004,13 +3059,33 @@ mod imp {
             if !restored_any {
                 return Ok(false);
             }
+            // Drop the untouched startup New Tab(s) only after the
+            // restored tabs exist, so a failed restore never leaves the
+            // window empty.
+            for id in &blank_ids {
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == *id) {
+                    let tab = self.tabs.remove(pos);
+                    if let Some(wv) = &tab.webview {
+                        retire_surface(wv, tab.hwnd);
+                    }
+                }
+            }
             // Chrome re-activates the tab that was active in the
             // restored window rather than whichever tab happened to
-            // load last.
-            if let Some(id) = target {
-                if id != self.active_id && self.tabs.iter().any(|t| t.id == id) {
-                    self.activate_tab_by_id(id);
+            // load last; flush restored titles/pin/zoom/order to UI
+            // and the persisted session.
+            if let Some(id) = target.or_else(|| self.tabs.last().map(|t| t.id)) {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    self.active_id = id;
+                    self.revive_tab_if_discarded(id);
                 }
+            }
+            self.dismiss_ui_popups();
+            self.layout();
+            self.push_state();
+            self.persist_session();
+            if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref()) {
+                let _ = wv.focus();
             }
             Ok(true)
         }
@@ -4061,10 +4136,10 @@ mod imp {
                     group,
                     active: true,
                     session: false,
+                    pinned: tab.pinned,
+                    zoom: if tab.zoom > 0.0 { tab.zoom } else { 1.0 },
                 });
-                if self.closed_tabs.len() > 25 {
-                    self.closed_tabs.remove(0);
-                }
+                self.trim_closed_tabs(25);
                 self.persist_closed_tabs();
             }
             self.maybe_drop_incognito_context();
@@ -6637,48 +6712,61 @@ mod imp {
                                 group,
                                 active: c.active,
                                 session: c.session,
+                                pinned: c.pinned,
+                                zoom: if c.zoom > 0.0 { c.zoom } else { 1.0 },
                             });
                         }
                         app.closed_tabs = loaded_closed;
                         if skip_saved {
-                            let session_group = next_group;
-                            next_group = next_group.saturating_add(1).max(1);
-                            let mut added = 0usize;
-                            for (orig_idx, st) in saved_tabs.iter().enumerate() {
-                                if is_transient_popup_url(&st.url) {
-                                    continue;
-                                }
-                                if st.url.is_empty()
+                            // Seed the previous session as ONE exact group
+                            // (same tabs, order, active tab, pinned/zoom) so
+                            // restoring brings back exactly the last tabs
+                            // that were open. Blank New Tab placeholders are
+                            // preserved when they were part of a real
+                            // session; a session that was only a blank New
+                            // Tab is not restorable (no noisy restore bubble).
+                            let is_blank_ntp_tab = |st: &profile_sync::SessionTab| {
+                                st.url.is_empty()
                                     && matches!(st.internal.as_deref(), None | Some("newtab"))
-                                {
-                                    continue;
-                                }
-                                app.closed_tabs.push(ClosedTab {
-                                    url: st.url.clone(),
-                                    title: st.title.clone().unwrap_or_default(),
-                                    internal: st.internal.clone(),
-                                    group: session_group,
-                                    active: orig_idx == saved_active,
-                                    session: true,
-                                });
-                                added += 1;
-                            }
-                            if added > 0 {
-                                if !app
-                                    .closed_tabs
-                                    .iter()
-                                    .rev()
-                                    .take(added)
-                                    .any(|c| c.active)
-                                {
-                                    if let Some(last) = app.closed_tabs.last_mut() {
-                                        last.active = true;
+                            };
+                            let has_meaningful = saved_tabs
+                                .iter()
+                                .any(|st| !is_transient_popup_url(&st.url) && !is_blank_ntp_tab(st));
+                            if has_meaningful {
+                                let session_group = next_group;
+                                next_group = next_group.saturating_add(1).max(1);
+                                let mut added = 0usize;
+                                for (orig_idx, st) in saved_tabs.iter().enumerate() {
+                                    if is_transient_popup_url(&st.url) {
+                                        continue;
                                     }
+                                    app.closed_tabs.push(ClosedTab {
+                                        url: st.url.clone(),
+                                        title: st.title.clone().unwrap_or_default(),
+                                        internal: st.internal.clone(),
+                                        group: session_group,
+                                        active: orig_idx == saved_active,
+                                        session: true,
+                                        pinned: st.pinned,
+                                        zoom: if st.zoom > 0.0 { st.zoom } else { 1.0 },
+                                    });
+                                    added += 1;
                                 }
-                                while app.closed_tabs.len() > 25 {
-                                    app.closed_tabs.remove(0);
+                                if added > 0 {
+                                    if !app
+                                        .closed_tabs
+                                        .iter()
+                                        .rev()
+                                        .take(added)
+                                        .any(|c| c.active)
+                                    {
+                                        if let Some(last) = app.closed_tabs.last_mut() {
+                                            last.active = true;
+                                        }
+                                    }
+                                    app.trim_closed_tabs(25);
+                                    app.persist_closed_tabs();
                                 }
-                                app.persist_closed_tabs();
                             }
                         }
                         app.next_closed_group = next_group.max(1);
