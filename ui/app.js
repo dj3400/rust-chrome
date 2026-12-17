@@ -118,6 +118,7 @@ window.__chrome = {
       S.maximized = state.maximized;
       S.bookmarkBarVisible = state.bookmarkBarVisible;
       S.closedTabs = state.closedTabs;
+      S.closedCount = state.closedCount;
       S.downloads = state.downloads;
       S.findStatus = state.findStatus;
       S.appVersion = state.appVersion;
@@ -1042,7 +1043,10 @@ function showMainMenu(anchor) {
     ${menuItem("restoreIcon", "New window", "new-window")}
     <div class="menu-separator"></div>
     ${menuItem("history", "History", "open-internal", "history", "Ctrl+H")}
-    ${closedHtml}
+    ${closedTabs.length ? `
+    <div class="menu-section-title">Recently closed</div>
+    ${menuItem("restoreIcon", "Restore all tabs", "restore-all-closed")}
+    ${closedHtml}` : ""}
     ${menuItem("download", "Downloads", "open-internal", "downloads", "Ctrl+J")}
     ${menuItem("bookmark", "Bookmarks manager", "open-internal", "bookmarks", "Ctrl+Shift+O")}
     ${menuItem("puzzle", "Extensions", "open-internal", "extensions")}
@@ -1159,6 +1163,7 @@ document.addEventListener("click", (e) => {
       break;
     case "reopen-closed": send({ cmd: "reopen-closed" }); break;
     case "reopen-closed-index": send({ cmd: "reopen-closed-index", index: arg }); break;
+    case "restore-all-closed": send({ cmd: "restore-all-closed" }); break;
     case "folder-open": showFolderMenu([...folderStack, arg], el.closest(".menu-item") || el); break;
     case "folder-back": {
       const stack = folderStack.slice(0, -1);
@@ -1257,7 +1262,9 @@ function internalSignature(tab) {
     case "downloads":
       return JSON.stringify(S.downloads || []);
     case "newtab":
-      return JSON.stringify((S.top_sites || []).slice(0, 10).map((s) => s.url)) + "|" + p.name;
+      return JSON.stringify((S.top_sites || []).slice(0, 10).map((s) => s.url)) + "|" + p.name +
+        "|" + Math.max(S.closedCount ?? 0, (S.closedTabs || []).length) +
+        "|" + (S.closedTabs || []).map((c) => c.url || c.internal || "").join(",");
     default:
       return tab.internal || "";
   }
@@ -1325,6 +1332,16 @@ function renderIncognito() {
   </div>`;
 }
 function renderNewTab() {
+  const closedCount = Math.max(S.closedCount ?? 0, (S.closedTabs || []).length);
+  const lastClosed = (S.closedTabs || [])[0];
+  const restoreBanner = closedCount > 0
+    ? `<div id="ntp-restore" role="button" title="Restore closed tabs">
+        ${icon("restoreIcon", 18)}
+        <span class="ntp-restore-text">Restore ${closedCount} closed tab${closedCount === 1 ? "" : "s"}${lastClosed && !lastClosed.internal ? ` \u2014 ${esc(lastClosed.title || hostOf(lastClosed.url))}` : ""}</span>
+        <button id="ntp-restore-btn" type="button">Restore tabs</button>
+        <button id="ntp-restore-x" type="button" title="Dismiss" aria-label="Dismiss">${icon("close", 14)}</button>
+      </div>`
+    : "";
   const sites = (S.top_sites || []).slice(0, 10);
   const tiles = sites
     .map((s) => `<div class="ntp-tile" data-ntp-url="${esc(s.url)}" title="${esc(s.title)}">
@@ -1334,6 +1351,7 @@ function renderNewTab() {
   return `<div id="ntp">
     <div id="ntp-logo" aria-label="Google"><span class="l1">G</span><span class="l2">o</span><span class="l3">o</span><span class="l4">g</span><span class="l5">l</span><span class="l6">e</span></div>
     <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off"></form>
+    ${restoreBanner}
     <div id="ntp-shortcuts">${tiles}</div>
     ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions</span></div>` : ""}
   </div>`;
@@ -1347,6 +1365,12 @@ function wireNewTab() {
   $$(".ntp-tile").forEach((t) =>
     t.addEventListener("click", () => send({ cmd: "navigate", url: t.dataset.ntpUrl }))
   );
+  const rb = $("#ntp-restore-btn");
+  if (rb) rb.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); send({ cmd: "restore-all-closed" }); });
+  const rx = $("#ntp-restore-x");
+  if (rx) rx.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); const b = $("#ntp-restore"); if (b) b.remove(); });
+  const rwrap = $("#ntp-restore");
+  if (rwrap) rwrap.addEventListener("click", () => send({ cmd: "restore-all-closed" }));
 }
 
 function fmtTime(unixSecs) {
@@ -2521,6 +2545,31 @@ function renderTabSearch() {
     });
     list.appendChild(row);
   });
+  // Chrome parity: recently closed tabs below the open ones
+  // (click to restore; keyboard selection stays on open tabs).
+  const closed = S.closedTabs || [];
+  const tsq = (($("#tabsearch-input") || {}).value || "").toLowerCase();
+  if (!tsq && closed.length) {
+    const hd = document.createElement("div");
+    hd.className = "ts-section";
+    hd.textContent = "Recently closed";
+    list.appendChild(hd);
+    closed.slice(0, 8).forEach((c, i) => {
+      const row = document.createElement("div");
+      row.className = "ts-item ts-closed";
+      row.innerHTML =
+        (c.internal
+          ? `<span class="ts-favicon">${internalIcon(c.internal)}</span>`
+          : `<img src="${esc(faviconUrl(c.url || ""))}" alt="" onerror="this.remove()">`) +
+        `<span class="ts-title">${esc(c.internal ? internalTitle(c.internal) : (c.title || hostOf(c.url)))}</span>` +
+        `<span class="ts-url">${esc(c.internal ? "" : tsHost(c.url || ""))}</span>`;
+      row.addEventListener("click", () => {
+        send({ cmd: "reopen-closed-index", index: i });
+        closeTabSearch();
+      });
+      list.appendChild(row);
+    });
+  }
   const sel = list.children[tsSelected];
   if (sel) sel.scrollIntoView({ block: "nearest" });
 }

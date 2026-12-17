@@ -2563,7 +2563,7 @@ mod imp {
             // same state is pushed many times a second, and every
             // push used to rebuild the whole UI DOM (visible flicker).
             let sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 self.snapshot_version,
                 tabs_json,
                 self.active_id,
@@ -2571,7 +2571,8 @@ mod imp {
                 self.window.is_maximized(),
                 downloads_json,
                 self.find_status,
-                closed_json
+                closed_json,
+                self.closed_tabs.len()
             );
             {
                 let mut last = self.last_push_sig.borrow_mut();
@@ -2601,6 +2602,7 @@ mod imp {
                 obj.insert("maximized".into(), json!(self.window.is_maximized()));
                 obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
                 obj.insert("closedTabs".into(), json!(closed_list));
+                obj.insert("closedCount".into(), json!(self.closed_tabs.len()));
                 obj.insert("findStatus".into(), json!(self.find_status));
                 obj.insert("downloads".into(), json!(self.downloads));
                 // Cap the history shipped to the UI: serializing the full
@@ -2625,6 +2627,7 @@ mod imp {
                     "maximized": self.window.is_maximized(),
                     "bookmarkBarVisible": self.bookmark_bar_visible,
                     "closedTabs": closed_list,
+                    "closedCount": self.closed_tabs.len(),
                     "findStatus": self.find_status,
                     "downloads": self.downloads,
                     "appVersion": env!("CARGO_PKG_VERSION"),
@@ -2880,6 +2883,31 @@ mod imp {
             };
             self.create_tab(init)?;
             Ok(true)
+        }
+
+        /// Restore every tab on the closed stack, oldest first
+        /// (close order, or the previous session's tab order when
+        /// seeded at startup), leaving the most recently closed
+        /// tab active. Backs Chrome's "Restore pages" button,
+        /// our New Tab restore banner, and "Restore all tabs".
+        fn restore_all_closed(&mut self) -> Result<bool, String> {
+            if self.closed_tabs.is_empty() {
+                return Ok(false);
+            }
+            let stack = std::mem::take(&mut self.closed_tabs);
+            self.persist_closed_tabs();
+            let mut restored = false;
+            for closed in stack {
+                let init = match closed.internal.clone() {
+                    Some(kind) => TabInit::Internal(kind),
+                    None if !closed.url.is_empty() => TabInit::Web(closed.url.clone()),
+                    None => continue,
+                };
+                if self.create_tab(init).is_ok() {
+                    restored = true;
+                }
+            }
+            Ok(restored)
         }
 
         fn persist_session(&mut self) {
@@ -5301,6 +5329,9 @@ mod imp {
                 "reopen-closed-index" => {
                     let idx = value["index"].as_u64().unwrap_or(0) as usize;
                     self.reopen_closed_at(idx)?;
+                }
+                "restore-all-closed" => {
+                    self.restore_all_closed()?;
                 }
                 "open-path" => {
                     if let Some(path) = value["path"].as_str() {
