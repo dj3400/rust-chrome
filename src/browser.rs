@@ -232,10 +232,11 @@ mod imp {
         const map = {
           t: 'new-tab', w: 'close-tab', l: 'focus-omnibox', f: 'find',
           d: 'bookmark', r: 'reload', p: 'print', h: 'history', j: 'downloads', s: 'save-page',
-          u: 'view-source', e: 'focus-omnibox', k: 'focus-omnibox',
+          u: 'view-source', e: 'focus-omnibox', k: 'focus-omnibox', g: 'find-next', m: 'mute-tab',
         };
         let action = map[k];
         if (e.ctrlKey && e.shiftKey && k === 't') action = 'reopen-closed';
+        if (e.ctrlKey && e.shiftKey && k === 'g') action = 'find-prev';
         if (e.ctrlKey && e.shiftKey && k === 'w') action = 'close-window';
         if (e.ctrlKey && e.shiftKey && k === 'q') action = 'quit';
         if (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) action = 'devtools';
@@ -936,6 +937,7 @@ mod imp {
         /// Find-bar match status text ("3/12" / "No results"),
         /// pushed to the UI with every state snapshot.
         find_status: String,
+        last_find_query: String,
         /// SMTC (media keys / OS media overlay) registration for
         /// the main window; None when registration failed.
         smtc: Option<windows::Media::SystemMediaTransportControls>,
@@ -4693,6 +4695,9 @@ mod imp {
                 "find" => {
                     let query = value["query"].as_str().unwrap_or("");
                     let dir = value["dir"].as_i64().unwrap_or(0);
+                    if !query.is_empty() {
+                        self.last_find_query = query.to_string();
+                    }
                     if query.is_empty() {
                         if !self.find_status.is_empty() {
                             self.find_status.clear();
@@ -5703,6 +5708,19 @@ mod imp {
                         let _ = wv.focus_parent();
                     }
                 }
+                "find-next" | "find-prev" => {
+                    // Chrome Ctrl+G / Ctrl+Shift+G: next/previous
+                    // match of the last query; reopen the find bar.
+                    if !self.last_find_query.is_empty() {
+                        ui_script(self, "window.__chromeUi && window.__chromeUi.showFind()");
+                        let q = serde_json::to_string(&self.last_find_query).unwrap_or_else(|_| "\"\"".into());
+                        let dir = if action == "find-prev" { -1 } else { 1 };
+                        let _ = self.handle_ipc(&format!(r#"{{"cmd":"find","query":{},"dir":{}}}"#, q, dir));
+                    }
+                }
+                "mute-tab" => {
+                    let _ = self.handle_ipc(&format!(r#"{{"cmd":"mute-tab","id":{}}}"#, self.active_id));
+                }
                 "bookmark" => {
                     if let Some(tab) = self.active_tab() {
                         if tab.internal.is_none() && !tab.url.is_empty() {
@@ -6028,6 +6046,7 @@ mod imp {
             scale,
             bookmark_bar_visible: true,
             find_status: String::new(),
+            last_find_query: String::new(),
             smtc: None,
             smtc_last: std::cell::RefCell::new(None),
             proxy: proxy.clone(),

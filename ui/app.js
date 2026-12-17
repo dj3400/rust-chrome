@@ -2820,6 +2820,8 @@ document.addEventListener("keydown", (e) => {
   else if (mod && key === "e") { e.preventDefault(); omniInput.focus(); omniInput.select(); }
   else if (mod && key === "s") { e.preventDefault(); send({ cmd: "save-page" }); }
   else if (mod && key === "p") { e.preventDefault(); send({ cmd: "print" }); }
+  else if (mod && key === "g") { e.preventDefault(); showFindBar(true); doFind(e.shiftKey ? -1 : 1); }
+  else if (mod && key === "m") { e.preventDefault(); const t = activeTab(); if (t) send({ cmd: "mute-tab", id: t.id }); }
   else if (mod && (key === "=" || key === "+")) { e.preventDefault(); send({ cmd: "zoom", delta: 0.1 }); }
   else if (mod && key === "-") { e.preventDefault(); send({ cmd: "zoom", delta: -0.1 }); }
   else if (mod && key === "0") { e.preventDefault(); send({ cmd: "zoom", reset: true }); }
