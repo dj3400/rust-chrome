@@ -199,12 +199,28 @@ pub struct LocalState {
     pub memory_saver: Option<bool>,
     #[serde(default)]
     pub memory_saver_minutes: Option<u32>,
+    /// Recently closed tabs, persisted across restarts like
+    /// Chrome's session service: Ctrl+Shift+T and the menu's
+    /// "Recently closed" list restore from here. Previous-
+    /// session tabs land here when startup mode doesn't reopen
+    /// them automatically.
+    #[serde(default)]
+    pub closed_tabs: Vec<ClosedTabState>,
     /// Last window placement (physical outer rect x,y,w,h), restored
     /// on next launch like Chrome restores its window.
     #[serde(default)]
     pub window_rect: Option<[i32; 4]>,
     #[serde(default)]
     pub window_maximized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedTabState {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub internal: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1185,6 +1201,32 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
         .filter(|s| s.contains("{searchTerms}"))
         .unwrap_or_else(|| "https://www.google.com/search?q={searchTerms}".to_string());
 
+    // Chrome's "On startup" setting (session.restore_on_startup:
+    // 5/4 = continue where you left off, 1 = open specific pages,
+    // anything else/absent = open the New Tab page, Chrome's
+    // default). Mirrored from the real profile instead of always
+    // reopening every previous tab.
+    let (startup_mode, startup_urls) = match prefs
+        .as_ref()
+        .and_then(|p| p["session"]["restore_on_startup"].as_i64())
+    {
+        Some(5) | Some(4) => ("restore".to_string(), Vec::new()),
+        Some(1) => (
+            "urls".to_string(),
+            prefs
+                .as_ref()
+                .and_then(|p| p["session"]["startup_urls"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        _ => ("newtab".to_string(), Vec::new()),
+    };
+
     ProfileInfo {
         name,
         avatar_url: "/avatar.png".to_string(),
@@ -1197,8 +1239,8 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
         profile_source: "Google Chrome profile (synced read-only)".to_string(),
         search_url_template: search_template,
         font_size: "medium".to_string(),
-        startup_mode: "restore".to_string(),
-        startup_urls: Vec::new(),
+        startup_mode,
+        startup_urls,
         download_dir: String::new(),
         ask_where_download: false,
         homepage: String::new(),
@@ -1230,7 +1272,9 @@ pub fn read_base_snapshot(profile_dir: Option<&Path>) -> SyncSnapshot {
                 search_url_template:
                     "https://www.google.com/search?q={searchTerms}".to_string(),
                 font_size: "medium".to_string(),
-                startup_mode: "restore".to_string(),
+                // No Chrome profile: Chrome's own default is the
+                // New Tab page, not a session restore.
+                startup_mode: "newtab".to_string(),
                 startup_urls: Vec::new(),
                 download_dir: String::new(),
                 ask_where_download: false,
@@ -1308,7 +1352,12 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
     if let Some(m) = &local.startup_mode {
         profile.startup_mode = m.clone();
     }
-    profile.startup_urls = local.startup_urls.clone();
+    // Local startup URLs replace Chrome's only when the user set
+    // them here (or explicitly chose the "urls" startup mode);
+    // otherwise Chrome's own startup pages survive the merge.
+    if !local.startup_urls.is_empty() || local.startup_mode.as_deref() == Some("urls") {
+        profile.startup_urls = local.startup_urls.clone();
+    }
     profile.download_dir = local.download_dir.clone().unwrap_or_default();
     profile.ask_where_download = local.ask_where_download;
     profile.homepage = local.homepage.clone().unwrap_or_default();

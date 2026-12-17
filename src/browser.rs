@@ -727,6 +727,7 @@ mod imp {
     #[derive(Clone)]
     struct ClosedTab {
         url: String,
+        title: String,
         internal: Option<String>,
     }
 
@@ -2423,18 +2424,35 @@ mod imp {
             let tabs_json = json!(tabs).to_string();
             let downloads_json =
                 serde_json::to_string(&self.downloads).unwrap_or_default();
+            // Recently-closed stack for the menu (most recent
+            // first, index 0 = Ctrl+Shift+T target).
+            let closed_list: Vec<Value> = self
+                .closed_tabs
+                .iter()
+                .rev()
+                .take(10)
+                .map(|c| {
+                    json!({
+                        "url": c.url,
+                        "title": c.title,
+                        "internal": c.internal,
+                    })
+                })
+                .collect();
+            let closed_json = serde_json::to_string(&closed_list).unwrap_or_default();
             // Skip redundant pushes entirely: during page loads the
             // same state is pushed many times a second, and every
             // push used to rebuild the whole UI DOM (visible flicker).
             let sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}",
                 self.snapshot_version,
                 tabs_json,
                 self.active_id,
                 self.bookmark_bar_visible,
                 self.window.is_maximized(),
                 downloads_json,
-                self.find_status
+                self.find_status,
+                closed_json
             );
             {
                 let mut last = self.last_push_sig.borrow_mut();
@@ -2463,6 +2481,7 @@ mod imp {
                 obj.insert("activeTabId".into(), json!(self.active_id));
                 obj.insert("maximized".into(), json!(self.window.is_maximized()));
                 obj.insert("bookmarkBarVisible".into(), json!(self.bookmark_bar_visible));
+                obj.insert("closedTabs".into(), json!(closed_list));
                 obj.insert("findStatus".into(), json!(self.find_status));
                 obj.insert("downloads".into(), json!(self.downloads));
                 // Cap the history shipped to the UI: serializing the full
@@ -2486,6 +2505,7 @@ mod imp {
                     "activeTabId": self.active_id,
                     "maximized": self.window.is_maximized(),
                     "bookmarkBarVisible": self.bookmark_bar_visible,
+                    "closedTabs": closed_list,
                     "findStatus": self.find_status,
                     "downloads": self.downloads,
                     "appVersion": env!("CARGO_PKG_VERSION"),
@@ -2701,6 +2721,46 @@ mod imp {
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("window placement save failed: {e}"));
             }
+        }
+
+        /// Mirror the in-memory closed-tab stack into the local
+        /// overlay and save it (Chrome's session service keeps
+        /// recently-closed tabs/previous sessions restorable
+        /// across restarts via Ctrl+Shift+T).
+        fn persist_closed_tabs(&mut self) {
+            self.local.closed_tabs = self
+                .closed_tabs
+                .iter()
+                .map(|c| profile_sync::ClosedTabState {
+                    url: c.url.clone(),
+                    title: c.title.clone(),
+                    internal: c.internal.clone(),
+                })
+                .collect();
+            if let Err(e) = profile_sync::save_local_state(&self.local) {
+                debug_log(&format!("closed-tabs persist failed: {e}"));
+            }
+        }
+
+        /// Restore the closed tab `from_top` entries deep in the
+        /// stack (0 = most recent, Ctrl+Shift+T). Chrome restores
+        /// the tab at its old position and makes it active;
+        /// create_tab appends+activates, matching the visible
+        /// result for the common cases.
+        fn reopen_closed_at(&mut self, from_top: usize) -> Result<bool, String> {
+            if from_top >= self.closed_tabs.len() {
+                return Ok(false);
+            }
+            let pos = self.closed_tabs.len() - 1 - from_top;
+            let closed = self.closed_tabs.remove(pos);
+            self.persist_closed_tabs();
+            let init = match closed.internal.clone() {
+                Some(kind) => TabInit::Internal(kind),
+                None if !closed.url.is_empty() => TabInit::Web(closed.url.clone()),
+                None => TabInit::Internal("newtab".into()),
+            };
+            self.create_tab(init)?;
+            Ok(true)
         }
 
         fn persist_session(&mut self) {
@@ -3666,12 +3726,20 @@ mod imp {
                 self.fullscreen_tab = None;
                 self.window.set_fullscreen(None);
             }
-            self.closed_tabs.push(ClosedTab {
-                url: tab.url.clone(),
-                internal: tab.internal.clone(),
-            });
-            if self.closed_tabs.len() > 10 {
-                self.closed_tabs.remove(0);
+            // Chrome doesn't list a blank New Tab page under
+            // Recently closed; skip empty NTP closes.
+            let is_blank_ntp = tab.url.is_empty()
+                && matches!(tab.internal.as_deref(), None | Some("newtab"));
+            if !is_blank_ntp {
+                self.closed_tabs.push(ClosedTab {
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    internal: tab.internal.clone(),
+                });
+                if self.closed_tabs.len() > 25 {
+                    self.closed_tabs.remove(0);
+                }
+                self.persist_closed_tabs();
             }
             if self.tabs.is_empty() {
                 self.persist_session();
@@ -5042,14 +5110,11 @@ mod imp {
                     }
                 }
                 "reopen-closed" => {
-                    if let Some(closed) = self.closed_tabs.pop() {
-                        let init = match closed.internal {
-                            Some(kind) => TabInit::Internal(kind),
-                            None if !closed.url.is_empty() => TabInit::Web(closed.url),
-                            None => TabInit::Internal("newtab".into()),
-                        };
-                        self.create_tab(init)?;
-                    }
+                    self.reopen_closed_at(0)?;
+                }
+                "reopen-closed-index" => {
+                    let idx = value["index"].as_u64().unwrap_or(0) as usize;
+                    self.reopen_closed_at(idx)?;
                 }
                 "open-path" => {
                     if let Some(path) = value["path"].as_str() {
@@ -6144,20 +6209,65 @@ mod imp {
                         // then opened on top, as new active tabs).
                         let saved_tabs = std::mem::take(&mut app.local.session_tabs);
                         let saved_active = app.local.session_active;
-                        // Settings > On startup: "newtab" skips session
-                        // restore; "urls" opens the configured pages
-                        // instead. (CLI URLs still open on top as before.)
-                        let startup_mode = app
-                            .local
-                            .startup_mode
-                            .clone()
-                            .unwrap_or_else(|| "restore".to_string());
+                        // Settings > On startup (mirrored from the
+                        // Chrome profile's session pref, local
+                        // Settings choice wins): "newtab" skips
+                        // session restore; "urls" opens the
+                        // configured pages instead. (CLI URLs still
+                        // open on top as before.) Chrome's default
+                        // is "newtab" — previous tabs stay
+                        // restorable via Ctrl+Shift+T / Recently
+                        // closed, exactly like Chrome.
+                        let startup_mode = {
+                            let m = app.snapshot.profile.startup_mode.clone();
+                            if m.is_empty() {
+                                "newtab".to_string()
+                            } else {
+                                m
+                            }
+                        };
                         let startup_urls = if startup_mode == "urls" {
-                            app.local.startup_urls.clone()
+                            app.snapshot.profile.startup_urls.clone()
                         } else {
                             Vec::new()
                         };
                         let skip_saved = startup_mode == "newtab" || !startup_urls.is_empty();
+                        // Load the persisted closed-tab stack; when
+                        // the previous session isn't being reopened,
+                        // its tabs join the stack (oldest first, so
+                        // the last tab is the first Ctrl+Shift+T
+                        // restores) instead of being thrown away.
+                        app.closed_tabs = app
+                            .local
+                            .closed_tabs
+                            .iter()
+                            .map(|c| ClosedTab {
+                                url: c.url.clone(),
+                                title: c.title.clone(),
+                                internal: c.internal.clone(),
+                            })
+                            .collect();
+                        if skip_saved {
+                            for st in &saved_tabs {
+                                if is_transient_popup_url(&st.url) {
+                                    continue;
+                                }
+                                if st.url.is_empty()
+                                    && matches!(st.internal.as_deref(), None | Some("newtab"))
+                                {
+                                    continue;
+                                }
+                                app.closed_tabs.push(ClosedTab {
+                                    url: st.url.clone(),
+                                    title: st.title.clone().unwrap_or_default(),
+                                    internal: st.internal.clone(),
+                                });
+                            }
+                            while app.closed_tabs.len() > 25 {
+                                app.closed_tabs.remove(0);
+                            }
+                            app.persist_closed_tabs();
+                        }
                         let mut created = 0usize;
                         for st in &saved_tabs {
                             if skip_saved {

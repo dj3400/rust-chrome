@@ -84,6 +84,16 @@ function send(obj) {
 let S = null;
 let nativeReceived = false;
 let omniEditing = false;
+// Chrome keeps an in-progress omnibox edit across a window
+// Alt-Tab round-trip (text and focus); it only cancels the edit
+// on an in-window blur (clicking the page), Escape, Enter, or a
+// tab switch. omniDirty tracks "value differs from the URL we
+// last synced in" so state pushes never clobber typed text.
+let omniDirty = false;
+let omniSyncedText = "";
+let omniTabId = null;
+let winBlurred = false;
+let omniWasEditingAtWindowBlur = false;
 let omniSuggestions = [];
 let omniSelected = -1;
 let internalState = {
@@ -106,6 +116,7 @@ window.__chrome = {
       S.activeTabId = state.activeTabId;
       S.maximized = state.maximized;
       S.bookmarkBarVisible = state.bookmarkBarVisible;
+      S.closedTabs = state.closedTabs;
       S.downloads = state.downloads;
       S.findStatus = state.findStatus;
       S.appVersion = state.appVersion;
@@ -631,9 +642,15 @@ function renderToolbar() {
   $("#nav-reload").title = loading ? "Stop" : "Reload (Ctrl+R)";
 
   const input = $("#omni-input");
-  if (!omniEditing) {
+  if (omniTabId !== tab.id) {
+    // Tab switch cancels any in-progress omnibox edit (Chrome).
+    omniTabId = tab.id;
+    omniDirty = false;
+  }
+  if (!omniEditing && !omniDirty) {
     const wantUrl = tab.internal ? "" : displayUrl(tab.url || "");
     if (input.value !== wantUrl) input.value = wantUrl;
+    omniSyncedText = input.value;
   }
   const isSearch = tab.internal || !tab.url || !looksLikeUrl(input.value) && !tab.url;
   const showLock = Boolean(tab.url && tab.url.startsWith("https://") && !tab.internal);
@@ -1004,11 +1021,20 @@ function showFolderMenu(stack, anchorEl) {
 function showMainMenu(anchor) {
   const tab = activeTab();
   const zoomPct = Math.round(((tab && tab.zoom) || 1) * 100);
+  // Chrome's History menu lists recently closed tabs here;
+  // entries restore that specific tab (index 0 = most recent).
+  const closedTabs = S.closedTabs || [];
+  const closedHtml = closedTabs.slice(0, 6).map((c, i) => {
+    const label = c.internal ? internalTitle(c.internal) : (c.title || hostOf(c.url));
+    return menuItem("restoreIcon", label, "reopen-closed-index", i);
+  }).join(`'
+    `);
   const html = `
     ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
     ${menuItem("restoreIcon", "New window", "new-window")}
     <div class="menu-separator"></div>
     ${menuItem("history", "History", "open-internal", "history", "Ctrl+H")}
+    ${closedHtml}
     ${menuItem("download", "Downloads", "open-internal", "downloads", "Ctrl+J")}
     ${menuItem("bookmark", "Bookmarks manager", "open-internal", "bookmarks", "Ctrl+Shift+O")}
     ${menuItem("puzzle", "Extensions", "open-internal", "extensions")}
@@ -1022,7 +1048,9 @@ function showMainMenu(anchor) {
     ${menuItem("search", "Find…", "find", null, "Ctrl+F")}
     <div class="menu-separator"></div>
     <div class="menu-item" data-action="toggle-bookmark-bar"><span class="menu-label" style="padding-left:30px">Show bookmarks bar</span><span class="switch ${S.profile.bookmark_bar_shown ? "on" : ""}"></span></div>
-    ${menuItem("restoreIcon", "Reopen closed tab", "reopen-closed", null, "Ctrl+Shift+T")}
+    ${closedTabs.length
+      ? menuItem("restoreIcon", "Reopen closed tab", "reopen-closed", null, "Ctrl+Shift+T")
+      : `<div class="menu-item disabled">${icon("restoreIcon", 18)}<span class="menu-label">Reopen closed tab</span><span class="menu-shortcut">Ctrl+Shift+T</span></div>`}
     <div class="menu-separator"></div>
     ${menuItem("close", "Exit", "close-window")}`;
   openPopup(html, anchor, true);
@@ -1122,6 +1150,7 @@ document.addEventListener("click", (e) => {
       send({ cmd: "set-bookmark-bar", shown: !S.profile.bookmark_bar_shown });
       break;
     case "reopen-closed": send({ cmd: "reopen-closed" }); break;
+    case "reopen-closed-index": send({ cmd: "reopen-closed-index", index: arg }); break;
     case "folder-open": showFolderMenu([...folderStack, arg], el.closest(".menu-item") || el); break;
     case "folder-back": {
       const stack = folderStack.slice(0, -1);
@@ -1755,7 +1784,7 @@ function renderSettings() {
     </div>`;
 
   /* ---- On startup ---- */
-  const startupMode = p.startup_mode || "restore";
+  const startupMode = p.startup_mode || "newtab";
   const sRadio = (value, label) =>
     `<label class="set-row set-row-click"><input type="radio" name="startup-mode" value="${value}" ${startupMode === value ? "checked" : ""}><span class="s-main"><span class="s-title">${label}</span></span></label>`;
   const startupInner = `<div class="set-card">
@@ -2153,10 +2182,31 @@ omniInput.addEventListener("focus", () => {
   renderSuggestions();
 });
 omniInput.addEventListener("blur", () => {
+  // Alt-Tab away fires a window blur (document loses focus);
+  // Chrome does NOT cancel the omnibox edit for that — the text
+  // survives and focus returns on the way back. A blur while the
+  // window still has focus (clicking the page) does cancel it.
+  const windowBlur = winBlurred || !document.hasFocus();
+  winBlurred = false;
   omniEditing = false;
+  if (windowBlur) {
+    omniWasEditingAtWindowBlur = true;
+  } else {
+    omniDirty = false;
+  }
   omniBox.classList.remove("focused");
   setTimeout(hideSuggestions, 120);
   renderToolbar();
+});
+window.addEventListener("blur", () => { winBlurred = true; });
+window.addEventListener("focus", () => {
+  winBlurred = false;
+  if (omniWasEditingAtWindowBlur) {
+    omniWasEditingAtWindowBlur = false;
+    omniEditing = true;
+    omniBox.classList.add("focused");
+    omniInput.focus();
+  }
 });
 // Dismiss suggestions the moment a press lands outside the
 // omnibox instead of waiting out the blur timer (the expanded
@@ -2167,6 +2217,7 @@ document.addEventListener("mousedown", (e) => {
   }
 }, true);
 omniInput.addEventListener("input", () => {
+  omniDirty = omniInput.value !== omniSyncedText;
   omniSelected = -1;
   renderSuggestions();
   clearTimeout(suggestTimer);
