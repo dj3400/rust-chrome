@@ -7655,8 +7655,21 @@ mod imp {
                     // edits not yet on disk. Reloading the file here used to
                     // silently clobber those unsaved edits whenever Chrome's
                     // profile files changed.
-                    app.base_snapshot = snapshot;
+                    app.base_snapshot = profile_sync::stead_state_snapshot(
+                        &app.base_snapshot,
+                        snapshot,
+                    );
                     app.refresh_snapshot();
+                    // Remember healthy bookmarks/extensions/account
+                    // in our own state.json (never in Chrome's
+                    // files): if Chrome's profile is ever reset or
+                    // read empty, merge_local_snapshot restores
+                    // these instead of showing empty lists.
+                    if profile_sync::remember_last_good(&mut app.local, &app.snapshot) {
+                        if let Err(e) = profile_sync::save_local_state(&app.local) {
+                            debug_log(&format!("remember_last_good save failed: {e}"));
+                        }
+                    }
                     // Only resize the webviews when the bookmark-bar
                     // strip actually appears/disappears — resizing on
                     // every sync repushed/repainted every page.

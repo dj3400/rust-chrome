@@ -1223,7 +1223,7 @@ function showProfileMenu(anchor) {
   const html = `
     <div class="profile-head">
       ${p.avatar_url ? `<img src="${esc(p.avatar_url)}" alt="" onerror="this.outerHTML='<span class=&quot;avatar-fallback&quot;>${esc((p.name || "Y").charAt(0).toUpperCase())}</span>'">` : `<span class="avatar-fallback">${esc((p.name || "Y").charAt(0).toUpperCase())}</span>`}
-      <div><div class="p-name">${esc(p.name)}</div><div class="p-sub">${esc(p.profile_source)}</div></div>
+      <div><div class="p-name">${esc(p.name)}</div><div class="p-sub">${esc(p.account_email || p.profile_source)}</div></div>
     </div>
     <div class="menu-separator"></div>
     ${menuItem("sync", syncText, "open-internal", "settings")}
@@ -1479,6 +1479,7 @@ function renderIncognito() {
   </div>`;
 }
 function renderNewTab() {
+  const p = S.profile || {};
   const sites = (S.top_sites || []).slice(0, 10);
   const tiles = sites
     .map((s) => `<div class="ntp-tile" data-ntp-url="${esc(s.url)}" title="${esc(s.title)}">
@@ -1489,7 +1490,7 @@ function renderNewTab() {
     <div id="ntp-logo" aria-label="Google"><span class="l1">G</span><span class="l2">o</span><span class="l3">o</span><span class="l4">g</span><span class="l5">l</span><span class="l6">e</span></div>
     <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off"></form>
     <div id="ntp-shortcuts">${tiles}</div>
-    ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions</span></div>` : ""}
+    ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions${p.account_email ? " • " + esc(p.account_email) : ""}</span></div>` : ""}
   </div>`;
 }
 function wireNewTab() {
@@ -1863,7 +1864,7 @@ function renderSettings() {
       <div class="set-row">
         ${p.avatar_url ? `<img class="set-avatar" src="${esc(p.avatar_url)}" alt="" onerror="this.remove()">` : `<span class="set-avatar">${esc((p.name || "Y").charAt(0).toUpperCase())}</span>`}
         <div class="s-main"><div class="s-title set-name">${esc(p.name)}</div>
-        <div class="s-sub">${esc(S.sync_ok ? "Sync on — " + p.profile_source : "Sync unavailable — " + p.profile_source)}</div>
+        <div class="s-sub">${esc(p.account_email || (S.sync_ok ? "Sync on — " + p.profile_source : "Sync unavailable — " + p.profile_source))}</div>
         <div class="s-sub set-path" title="${esc(p.profile_dir)}">${esc(p.profile_dir)}</div></div>
         <button class="set-btn-primary" id="set-acct-btn">Google Account</button>
       </div>
@@ -3194,6 +3195,7 @@ function mockState() {
     ],
     profile: {
       name: "Your Chrome",
+      account_email: "",
       avatar_url: "",
       theme_color: "#000000",
       dark_theme: true,

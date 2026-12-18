@@ -39,6 +39,10 @@ use serde_json::Value;
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileInfo {
     pub name: String,
+    /// Signed-in Chrome account email when Chrome has one
+    /// (Preferences account_info). Empty when signed out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_email: String,
     pub avatar_url: String,
     pub theme_color: Option<String>,
     pub dark_theme: bool,
@@ -67,7 +71,7 @@ pub struct ProfileInfo {
     pub memory_saver_minutes: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookmarkNode {
     #[serde(rename = "type")]
     pub kind: String,
@@ -86,14 +90,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookmarkRoot {
     pub key: String,
     pub label: String,
     pub children: Vec<BookmarkNode>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionInfo {
     pub id: String,
     pub name: String,
@@ -156,6 +160,18 @@ pub struct LocalState {
     /// untouched).
     #[serde(default)]
     pub removed_extensions: Vec<String>,
+    /// Last-known-good copies of the synced lists, refreshed on
+    /// every healthy snapshot. Restores the bookmarks bar /
+    /// extensions page / profile identity instantly if Chrome's
+    /// profile is ever reset, replaced, or read as empty - the
+    /// data itself lives in RustChrome's own state.json, which no
+    /// Chrome-side event can wipe.
+    #[serde(default)]
+    pub last_good_bookmarks: Vec<BookmarkRoot>,
+    #[serde(default)]
+    pub last_good_extensions: Vec<ExtensionInfo>,
+    #[serde(default)]
+    pub last_good_account_email: String,
     /// Overrides for profile appearance/search, if set in the Rust UI.
     #[serde(default)]
     pub bookmark_bar_shown: Option<bool>,
@@ -315,10 +331,18 @@ fn webview_subdir(name: &str) -> PathBuf {
 
 pub fn load_local_state() -> LocalState {
     let path = local_state_path();
-    match read_json_file(&path) {
-        Some(v) => serde_json::from_value(v).unwrap_or_default(),
-        None => LocalState::default(),
+    // Primary first; if it is missing/torn (crash mid-write), fall
+    // back to the rotating .bak backup instead of silently
+    // starting from an empty state (which reads as 'everything
+    // was reset').
+    for candidate in [path.clone(), path.with_extension("json.bak")] {
+        if let Some(v) = read_json_file(&candidate) {
+            if let Ok(state) = serde_json::from_value::<LocalState>(v) {
+                return state;
+            }
+        }
     }
+    LocalState::default()
 }
 
 pub fn save_local_state(state: &LocalState) -> Result<(), String> {
@@ -333,10 +357,18 @@ pub fn save_local_state(state: &LocalState) -> Result<(), String> {
     let text = serde_json::to_string(state)
         .map_err(|e| format!("cannot serialise local sync state: {e}"))?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)
+    std::fs::write(&tmp, &text)
         .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    // Keep one rotating backup of the previous good state so a
+    // crash/power loss mid-rename can never leave the sync state
+    // (recorded history, session, last-good lists) unrecoverable.
+    let bak = path.with_extension("json.bak");
+    if path.exists() {
+        let _ = std::fs::copy(&path, &bak);
+    }
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("cannot store {}: {e}", path.display()))?;
+    let _ = text;
     Ok(())
 }
 
@@ -556,59 +588,84 @@ fn count_bookmarks(nodes: &[BookmarkNode]) -> usize {
 }
 
 pub fn read_bookmarks(profile_dir: &Path) -> Vec<BookmarkRoot> {
-    // Signed-in (synced) profiles keep bookmarks in AccountBookmarks;
-    // classic local profiles use Bookmarks. Both share the JSON schema.
+    // Both files share the JSON schema. AccountBookmarks holds the
+    // synced account copy and Bookmarks the local one; on a signed-in
+    // profile either may hold the real tree while the other is an
+    // empty shell. The old first-file-wins read let an empty
+    // AccountBookmarks shadow a populated Bookmarks (and vice
+    // versa), making every bookmark vanish from the ui. Read BOTH
+    // and merge by root key: per root, the file with more bookmarks
+    // wins.
+    fn count_json_nodes(nodes: &[Value]) -> usize {
+        nodes
+            .iter()
+            .map(|n| {
+                (n.get("url").and_then(|u| u.as_str()).is_some()) as usize
+                    + n.get("children")
+                        .and_then(|c| c.as_array())
+                        .map(|c| count_json_nodes(c.as_slice()))
+                        .unwrap_or(0)
+            })
+            .sum()
+    }
+    let labelled = [
+        ("bookmark_bar", "Bookmarks bar"),
+        ("other", "Other bookmarks"),
+        ("synced", "Mobile bookmarks"),
+    ];
+    let mut merged: std::collections::HashMap<String, (usize, Vec<Value>)> =
+        std::collections::HashMap::new();
     for filename in ["AccountBookmarks", "Bookmarks"] {
         let path = profile_dir.join(filename);
-        if let Some(data) = read_json_file(&path) {
-            let roots = &data["roots"];
-            if roots.is_object() {
-                let labelled = [
-                    ("bookmark_bar", "Bookmarks bar"),
-                    ("other", "Other bookmarks"),
-                    ("synced", "Mobile bookmarks"),
-                ];
-                let mut out = Vec::new();
-                for (key, label) in labelled {
-                    let children = roots[key]["children"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(convert_bookmark_node)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    out.push(BookmarkRoot {
-                        key: key.to_string(),
-                        label: label.to_string(),
-                        children,
-                    });
-                }
-                // Any unexpected extra roots, appended verbatim.
-                if let Some(obj) = roots.as_object() {
-                    for key in obj.keys() {
-                        if !labelled.iter().any(|(k, _)| *k == key.as_str()) {
-                            let children = obj[key]["children"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(convert_bookmark_node)
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default();
-                            out.push(BookmarkRoot {
-                                key: key.clone(),
-                                label: key.clone(),
-                                children,
-                            });
-                        }
-                    }
-                }
-                return out;
+        let Some(data) = read_json_file(&path) else {
+            continue;
+        };
+        let Some(obj) = data["roots"].as_object() else {
+            continue;
+        };
+        for (key, children_val) in obj.iter().map(|(k, v)| (k.clone(), v["children"].clone())) {
+            let arr = children_val.as_array().cloned().unwrap_or_default();
+            let n = count_json_nodes(arr.as_slice());
+            let entry = merged.entry(key).or_insert_with(|| (0, Vec::new()));
+            if n > entry.0 {
+                *entry = (n, arr);
             }
         }
     }
-    Vec::new()
+    if merged.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (key, label) in labelled {
+        let children = merged
+            .get(key)
+            .map(|(_, arr)| arr.iter().filter_map(convert_bookmark_node).collect())
+            .unwrap_or_default();
+        out.push(BookmarkRoot {
+            key: key.to_string(),
+            label: label.to_string(),
+            children,
+        });
+    }
+    let mut extra_keys: Vec<String> = merged
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "bookmark_bar" | "other" | "synced"))
+        .cloned()
+        .collect();
+    extra_keys.sort();
+    for key in extra_keys {
+        let children = merged[&key]
+            .1
+            .iter()
+            .filter_map(convert_bookmark_node)
+            .collect();
+        out.push(BookmarkRoot {
+            key: key.clone(),
+            label: key.clone(),
+            children,
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1205,6 +1262,18 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Your Chrome".to_string());
 
+    // Signed-in account (Preferences account_info[0].email). Chrome
+    // drops this while signed out - mirror it verbatim so the UI
+    // can show who is (or is not) signed in instead of a generic
+    // label. First account wins; Chrome keeps the primary first.
+    let account_email = prefs
+        .as_ref()
+        .and_then(|p| p["account_info"].as_array())
+        .and_then(|a| a.first())
+        .and_then(|a| a["email"].as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
     let theme_color = prefs.as_ref().and_then(|p| {
         p["autogenerated"]["theme"]["color"]
             .as_i64()
@@ -1258,6 +1327,7 @@ fn read_profile_info(profile_dir: &Path) -> ProfileInfo {
 
     ProfileInfo {
         name,
+        account_email,
         avatar_url: "/avatar.png".to_string(),
         theme_color,
         dark_theme: dark,
@@ -1290,6 +1360,7 @@ pub fn read_base_snapshot(profile_dir: Option<&Path>) -> SyncSnapshot {
         return SyncSnapshot {
             profile: ProfileInfo {
                 name: "Rust Chrome".to_string(),
+                account_email: String::new(),
                 avatar_url: "/avatar.png".to_string(),
                 theme_color: None,
                 dark_theme: true,
@@ -1404,7 +1475,20 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
         profile.memory_saver_minutes = v.clamp(1, 1440);
     }
 
-    let mut bookmarks = base.bookmarks.clone();
+    // Last-known-good restore: when Chrome's files yield nothing
+    // (profile reset/replaced, or a locked mid-rewrite read) but a
+    // previous healthy snapshot was remembered in RustChrome's own
+    // state.json, present that instead of an empty bar/list. Only
+    // fills fields Chrome left empty - real Chrome data always
+    // wins, and a healthy poll refreshes the memory (see
+    // remember_last_good), so deletions in Chrome converge.
+    let chrome_bookmarks_empty = base.bookmark_count == 0;
+    let chrome_extensions_empty = base.extensions.is_empty();
+    let mut bookmarks = if chrome_bookmarks_empty && !local.last_good_bookmarks.is_empty() {
+        local.last_good_bookmarks.clone()
+    } else {
+        base.bookmarks.clone()
+    };
     for root in bookmarks.iter_mut() {
         prune_hidden(&mut root.children, &local.hidden_bookmark_guids);
     }
@@ -1454,10 +1538,18 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
 
     // Extension toggles/pins/removals are pure field adjustments over
     // the base (Chrome-truth) extension list.
+    // (Empty-list guard lives in stead_state_snapshot below: a
+    // transient locked/mid-rewrite Chrome read must never blank
+    // the ui's extensions/bookmarks.)
     let removed: std::collections::HashSet<&str> =
         local.removed_extensions.iter().map(|s| s.as_str()).collect();
-    let extensions = base
-        .extensions
+    let extensions_source: &[ExtensionInfo] =
+        if chrome_extensions_empty && !local.last_good_extensions.is_empty() {
+            &local.last_good_extensions
+        } else {
+            &base.extensions
+        };
+    let extensions = extensions_source
         .iter()
         .filter(|e| !removed.contains(e.id.as_str()))
         .map(|e| {
@@ -1535,6 +1627,9 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
     history.sort_by(|a, b| b.last_visit_unix.cmp(&a.last_visit_unix));
     let top_sites = derive_top_sites(&history);
 
+    if profile.account_email.is_empty() && !local.last_good_account_email.is_empty() {
+        profile.account_email = local.last_good_account_email.clone();
+    }
     SyncSnapshot {
         profile,
         bookmarks,
@@ -1546,11 +1641,76 @@ pub fn merge_local_snapshot(base: &SyncSnapshot, local: &LocalState) -> SyncSnap
     }
 }
 
+/// Guard against a transient empty Chrome read blanking the ui.
+///
+/// Chrome rewrites Bookmarks/Preferences/Extensions wholesale and
+/// holds locks while running; a sync poll that catches such a
+/// moment (or a mid-write torn JSON) can read zero bookmarks /
+/// zero extensions from a profile that has plenty. The old code
+/// pushed that empty snapshot straight to the ui - bookmarks and
+/// extensions appeared to vanish until the next clean poll, and
+/// if Chrome stayed busy they stayed gone. Rule: a new base that
+/// reports ZERO bookmarks AND ZERO extensions while the cached
+/// base had some is treated as transient and the cached base is
+/// kept; the next poll with real data converges normally. Pure
+/// in-memory presentation guard - Chrome's files are never
+/// written, so a genuinely emptied profile still converges once
+/// a nonzero read lands (and history-only changes are unaffected
+/// because history is read with the same poll).
+pub fn stead_state_snapshot(prev: &SyncSnapshot, next: SyncSnapshot) -> SyncSnapshot {
+    let prev_has_data =
+        prev.bookmark_count > 0 || !prev.extensions.is_empty();
+    let next_empty = next.bookmark_count == 0 && next.extensions.is_empty();
+    if prev_has_data && next_empty && prev.sync_ok && next.sync_ok {
+        sync_debug_log("stead_state_snapshot: transient empty read guarded (kept cached base)");
+        let mut kept = next;
+        kept.bookmarks = prev.bookmarks.clone();
+        kept.bookmark_count = prev.bookmark_count;
+        kept.extensions = prev.extensions.clone();
+        kept.profile = prev.profile.clone();
+        return kept;
+    }
+    next
+}
+
 /// Build the full snapshot merged with local sync state. Kept for the
 /// sync thread's standalone collection and tests; the app itself caches
 /// the base and re-merges via `merge_local_snapshot`.
 pub fn build_snapshot(profile_dir: Option<&Path>, local: &LocalState) -> SyncSnapshot {
     merge_local_snapshot(&read_base_snapshot(profile_dir), local)
+}
+
+/// Remember a healthy snapshot's bookmarks/extensions/account in
+/// local state (persisted to RustChrome's own state.json) so a
+/// later empty Chrome read can restore them. Only ever records
+/// NON-empty lists / a non-empty email: an empty read can never
+/// overwrite the last good memory with emptiness. Returns true
+/// when the memory changed, so the caller can persist.
+pub fn remember_last_good(local: &mut LocalState, snap: &SyncSnapshot) -> bool {
+    let mut changed = false;
+    if snap.bookmark_count > 0 && !snap.bookmarks.is_empty() {
+        let same = serde_json::to_string(&local.last_good_bookmarks).ok()
+            == serde_json::to_string(&snap.bookmarks).ok();
+        if !same {
+            local.last_good_bookmarks = snap.bookmarks.clone();
+            changed = true;
+        }
+    }
+    if !snap.extensions.is_empty() {
+        let same = serde_json::to_string(&local.last_good_extensions).ok()
+            == serde_json::to_string(&snap.extensions).ok();
+        if !same {
+            local.last_good_extensions = snap.extensions.clone();
+            changed = true;
+        }
+    }
+    if !snap.profile.account_email.is_empty()
+        && local.last_good_account_email != snap.profile.account_email
+    {
+        local.last_good_account_email = snap.profile.account_email.clone();
+        changed = true;
+    }
+    changed
 }
 
 /// Chrome-only snapshot for the running app's base cache.
@@ -1719,5 +1879,102 @@ mod tests {
         let snap = build_snapshot(None, &LocalState::default());
         assert!(!snap.sync_ok);
         assert!(snap.profile.name == "Rust Chrome");
+    }
+
+    #[test]
+    fn bookmarks_merge_prefers_fuller_file() {
+        // Empty AccountBookmarks shell must not shadow a populated
+        // Bookmarks file (signed-in profiles keep both files).
+        let dir = std::env::temp_dir().join(format!("rc-bm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("AccountBookmarks"),
+            r#"{"roots":{}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Bookmarks"),
+            serde_json::json!({"roots": {"bookmark_bar": {"children": [
+                {"type": "url", "name": "Example", "url": "https://example.com", "guid": "g1"}
+            ]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let roots = read_bookmarks(&dir);
+        let bar = roots.iter().find(|r| r.key == "bookmark_bar").unwrap();
+        assert_eq!(bar.children.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stead_guard_keeps_cached_on_transient_empty() {
+        let mut prev = build_snapshot(None, &LocalState::default());
+        prev.sync_ok = true;
+        prev.bookmark_count = 3;
+        prev.bookmarks = vec![BookmarkRoot {
+            key: "bookmark_bar".into(),
+            label: "Bookmarks bar".into(),
+            children: vec![BookmarkNode {
+                kind: "url".into(),
+                name: "X".into(),
+                url: Some("https://x.example".into()),
+                guid: Some("g".into()),
+                children: Vec::new(),
+                local: false,
+            }],
+        }];
+        prev.extensions = vec![ExtensionInfo {
+            id: "ext1".into(),
+            name: "Ext One".into(),
+            description: String::new(),
+            version: "1".into(),
+            manifest_version: 3,
+            enabled: true,
+            pinned: false,
+            icon_url: "/exticon/ext1".into(),
+            permissions: Vec::new(),
+            location: 1,
+            homepage_url: String::new(),
+        }];
+        let mut next = build_snapshot(None, &LocalState::default());
+        next.sync_ok = true;
+        let kept = stead_state_snapshot(&prev, next);
+        assert_eq!(kept.bookmark_count, 3);
+        assert_eq!(kept.extensions.len(), 1);
+    }
+
+    #[test]
+    fn last_good_restores_empty_chrome_read() {
+        let mut local = LocalState::default();
+        local.last_good_bookmarks = vec![BookmarkRoot {
+            key: "bookmark_bar".into(),
+            label: "Bookmarks bar".into(),
+            children: vec![BookmarkNode {
+                kind: "url".into(),
+                name: "Saved".into(),
+                url: Some("https://saved.example".into()),
+                guid: Some("g2".into()),
+                children: Vec::new(),
+                local: false,
+            }],
+        }];
+        local.last_good_extensions = vec![ExtensionInfo {
+            id: "ext9".into(),
+            name: "Ext Nine".into(),
+            description: String::new(),
+            version: "9".into(),
+            manifest_version: 3,
+            enabled: true,
+            pinned: false,
+            icon_url: "/exticon/ext9".into(),
+            permissions: Vec::new(),
+            location: 1,
+            homepage_url: String::new(),
+        }];
+        local.last_good_account_email = "me@example.com".into();
+        let snap = build_snapshot(None, &local);
+        assert!(snap.bookmark_count >= 1, "bookmarks restored");
+        assert_eq!(snap.extensions.len(), 1);
+        assert_eq!(snap.profile.account_email, "me@example.com");
     }
 }
