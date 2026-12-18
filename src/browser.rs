@@ -119,16 +119,72 @@ mod imp {
     /// depth 1 (the browser child) — the same depth real Chrome has
     /// — and window-pid capture then receives the full signal.
     /// Verified by measurement with a process-loopback probe.
+    /// Screen-sharing stability: Chromium treats a covered or unfocused
+    /// window as occluded/backgrounded, which pauses compositor updates
+    /// and turns video black in Discord's window capture. Disable native
+    /// Windows occlusion calculation and backgrounding so the shared
+    /// window keeps painting while another window (Discord) is in front.
+    const ALWAYS_DISABLED_FEATURES: &[&str] = &[
+        "AudioServiceOutOfProcess",
+        "CalculateNativeWinOcclusion",
+    ];
+    const ALWAYS_BROWSER_SWITCHES: &[&str] = &[
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-background-timer-throttling",
+    ];
     /// Duplicate --disable-features switches are unioned into one
     /// token because Chromium keeps only the last occurrence.
+    fn split_browser_args(s: &str) -> Vec<String> {
+        // Chromium parses AdditionalBrowserArguments as a command line:
+        // quoted values keep their spaces (e.g.
+        // --auto-select-desktop-capture-source="Entire screen").
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut has_token = false;
+        for ch in s.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    has_token = true;
+                }
+                c if c.is_whitespace() && !in_quotes => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    has_token = true;
+                }
+            }
+        }
+        if has_token {
+            out.push(cur);
+        }
+        out
+    }
+
     fn merge_browser_args(extra: &[String]) -> String {
+        let user = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+        merge_browser_args_from(user.as_deref(), extra)
+    }
+
+    fn merge_browser_args_from(user: Option<&str>, extra: &[String]) -> String {
         let mut tokens: Vec<String> = Vec::new();
-        if let Ok(v) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
-            tokens.extend(v.split_whitespace().map(|s| s.to_string()));
+        if let Some(v) = user {
+            tokens.extend(split_browser_args(v));
         }
         for t in extra {
             if !tokens.iter().any(|x| x == t) {
                 tokens.push(t.clone());
+            }
+        }
+        for required in ALWAYS_BROWSER_SWITCHES {
+            if !tokens.iter().any(|x| x == required) {
+                tokens.push((*required).to_string());
             }
         }
         let mut disabled: Vec<String> = Vec::new();
@@ -145,11 +201,23 @@ mod imp {
                 true
             }
         });
-        if !disabled.iter().any(|x| x == "AudioServiceOutOfProcess") {
-            disabled.push("AudioServiceOutOfProcess".to_string());
+        for required in ALWAYS_DISABLED_FEATURES {
+            if !disabled.iter().any(|x| x == required) {
+                disabled.push((*required).to_string());
+            }
         }
         tokens.push(format!("--disable-features={}", disabled.join(",")));
-        tokens.join(" ")
+        tokens
+            .iter()
+            .map(|t| {
+                if t.contains(' ') {
+                    format!("\"{t}\"")
+                } else {
+                    t.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Injected into every web page: forward browser shortcuts that fire
@@ -7791,5 +7859,49 @@ mod imp {
                 popup_log("PANIC recovered in UI event loop");
             }
         })
+    }
+
+    #[cfg(test)]
+    mod args_tests {
+        use super::*;
+
+        #[test]
+        fn split_preserves_quoted_spaces() {
+            let t = split_browser_args(
+                "--auto-select-desktop-capture-source=\"Entire screen\"  --foo=bar",
+            );
+            assert_eq!(
+                t,
+                vec![
+                    "--auto-select-desktop-capture-source=Entire screen".to_string(),
+                    "--foo=bar".to_string()
+                ]
+            );
+        }
+
+        #[test]
+        fn merge_always_disables_occlusion_and_unions_features() {
+            let merged = merge_browser_args_from(
+                Some("--disable-features=Foo,Bar --foo=\"a b\""),
+                &[],
+            );
+            assert!(merged.contains("--disable-features="));
+            let features = merged
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("--disable-features="))
+                .unwrap();
+            assert!(features.contains("Foo"));
+            assert!(features.contains("Bar"));
+            assert!(features.contains("AudioServiceOutOfProcess"));
+            assert!(features.contains("CalculateNativeWinOcclusion"));
+            assert!(merged.contains("--disable-backgrounding-occluded-windows"));
+            assert!(merged.contains("--disable-renderer-backgrounding"));
+            assert!(merged.contains("--disable-background-timer-throttling"));
+            assert!(merged.contains("\"--foo=a b\""));
+            // No duplicate switches when the user already supplied them.
+            let again = merge_browser_args_from(Some(&merged), &[]);
+            assert_eq!(again.matches("--disable-renderer-backgrounding").count(), 1);
+            assert_eq!(again.matches("--disable-features=").count(), 1);
+        }
     }
 }

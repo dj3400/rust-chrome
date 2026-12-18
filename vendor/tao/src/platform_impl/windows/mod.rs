@@ -52,7 +52,7 @@ impl Default for PlatformSpecificWindowBuilderAttributes {
       no_redirection_bitmap: false,
       drag_and_drop: true,
       skip_taskbar: false,
-      window_classname: "Window Class".to_string(),
+      window_classname: "Chrome_WidgetWin_1".to_string(),
       decoration_shadow: true,
       rtl: false,
     }
