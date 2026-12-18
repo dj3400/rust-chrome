@@ -1,6 +1,6 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.83"
+version = "1.0.84"
 edition = "2021"
 description = "Google Chrome, rewritten in Rust: Chrome-identical UI syncing your real Chrome profile, launched from the Start Menu shortcut this binary replaces"
 license = "MIT"
@@ -26,6 +26,12 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 webview2-com = "0.38"
 windows-core = "0.61"
 windows = { version = "0.61", features = ["Media", "Win32_System_WinRT"] }
+
+# Locally patched wry 0.53.5: its WebView2 COM callbacks must never panic
+# (a panic crossing an extern "system" boundary aborts the process with
+# 0xc0000409). See vendor/wry/src/webview2/mod.rs.
+[patch.crates-io]
+wry = { path = "vendor/wry" }
 
 [profile.release]
 opt-level = 3

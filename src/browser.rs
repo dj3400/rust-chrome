@@ -165,20 +165,9 @@ mod imp {
       // have no page shortcuts/IPC until an in-page navigation).
       // Recreate wry's bridge identically when it is missing;
       // the host WebMessageReceived handler is registered at
-      // creation, so posts flow either way.
-      if (!window.ipc && window.chrome && window.chrome.webview) {
-        try { Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: s2 => window.chrome.webview.postMessage(s2) }) }); } catch (e) {}
-      }
-      // wry builds an http::Request from the page URL for every IPC
-      // message and unwraps the result; page URLs that http::Uri
-      // rejects (file:// in particular) panic and abort the process.
-      // Only forward page IPC from http(s) pages.
-      if (window.ipc && window.ipc.postMessage) {
-        const __post = window.ipc.postMessage.bind(window.ipc);
-        window.ipc.postMessage = (m) => {
-          if (location.protocol === 'http:' || location.protocol === 'https:') __post(m);
-        };
-      }
+      // creation, so posts flow either way. wry freezes this object,
+      // so it cannot be wrapped in JS: the vendored wry patch accepts
+      // non-http page URLs (file://, data:, blob:) without panicking.
       // Audio-service priming lives in AUDIO_PRIME_SCRIPT
       // (evaluated by the host on load Finished): this
       // document-start script can't reliably start playback.
@@ -1219,6 +1208,32 @@ mod imp {
         // the waiter thread blocks instead of spinning after a signal.
         let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
         Some(ev as usize)
+    }
+
+    /// Install an always-on panic hook that records the panic location and
+    /// message in popup-debug.log. Without this, a release build (GUI
+    /// subsystem, no console, panic=unwind crossing an FFI callback) dies
+    /// with 0xc0000409 and leaves no clue about which unwrap fired.
+    pub(crate) fn install_panic_hook() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                let loc = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_string()
+                };
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed");
+                popup_log(&format!("PANIC thread={name} at {loc}: {payload}"));
+            }));
+        });
     }
 
     /// Always-on diagnostics for popup/menu issues (tiny, popup events
@@ -6305,6 +6320,27 @@ mod imp {
         request: Request<Vec<u8>>,
         profile_dir: Option<&Path>,
     ) -> Response<Cow<'static, [u8]>> {
+        // Runs inside wry's WebResourceRequested COM callback: a panic
+        // unwinding across that extern "system" boundary aborts the process.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            serve_app_request_inner(request, profile_dir)
+        })) {
+            Ok(resp) => resp,
+            Err(_) => {
+                popup_log("PANIC recovered in serve_app_request");
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/plain")
+                    .status(500)
+                    .body(Cow::Borrowed(b"internal error" as &[u8]))
+                    .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"internal error" as &[u8])))
+            }
+        }
+    }
+
+    fn serve_app_request_inner(
+        request: Request<Vec<u8>>,
+        profile_dir: Option<&Path>,
+    ) -> Response<Cow<'static, [u8]>> {
         let path = request.uri().path().to_string();
         let (bytes, mime, status) = match path.as_str() {
             "/" | "/index.html" => (INDEX_HTML.as_bytes().to_vec(), "text/html; charset=utf-8", 200),
@@ -6342,6 +6378,7 @@ mod imp {
     }
 
     pub fn run(initial_urls: Vec<String>) -> Result<(), String> {
+        install_panic_hook();
         let instance_event = match claim_single_instance(&initial_urls) {
             Some(ev) => ev,
             // Another instance owns the window; it has been signalled
@@ -6743,6 +6780,10 @@ mod imp {
 
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
+            // Tao dispatches this closure from its extern "system" window
+            // procedure: a panic escaping it aborts the process. Catch it,
+            // log it, and keep the UI alive for this iteration.
+            let iteration = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             heartbeat();
             CALLBACK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match &event {
@@ -7721,6 +7762,10 @@ mod imp {
                     }
                 }
                 _ => {}
+            }
+            }));
+            if iteration.is_err() {
+                popup_log("PANIC recovered in UI event loop");
             }
         })
     }
