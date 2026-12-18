@@ -1,6 +1,6 @@
 [package]
 name = "google-chrome-rust"
-version = "1.0.84"
+version = "1.0.85"
 edition = "2021"
 description = "Google Chrome, rewritten in Rust: Chrome-identical UI syncing your real Chrome profile, launched from the Start Menu shortcut this binary replaces"
 license = "MIT"
@@ -32,6 +32,11 @@ windows = { version = "0.61", features = ["Media", "Win32_System_WinRT"] }
 # 0xc0000409). See vendor/wry/src/webview2/mod.rs.
 [patch.crates-io]
 wry = { path = "vendor/wry" }
+
+# Locally patched tao 0.34.8: borderless fullscreen entered from a
+# maximized window clamped its client area to the desktop work area
+# (leaving a taskbar-height border strip in fullscreen video).
+tao = { path = "vendor/tao" }
 
 [profile.release]
 opt-level = 3

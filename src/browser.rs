@@ -5801,6 +5801,16 @@ mod imp {
                 return;
             }
             self.layout();
+            if active && self.fullscreen_tab == Some(id) {
+                // The UI surface is hidden in fullscreen. If the user
+                // entered fullscreen from the UI (F11 with focus in the
+                // tab strip/omnibox), keyboard focus must move to the
+                // page surface or F11/Esc would go to a hidden webview
+                // and could not exit fullscreen.
+                if let Some(wv) = self.tab_mut(id).and_then(|t| t.webview.as_ref()) {
+                    let _ = wv.focus();
+                }
+            }
         }
 
         fn handle_page_shortcut(&mut self, tab_id: u64, body: &str) {

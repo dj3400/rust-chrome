@@ -498,6 +498,35 @@ function updateTabScrollButtons() {
   setVisible($("#tab-scroll-left"), max > 1 && wrap.scrollLeft > 1);
   setVisible($("#tab-scroll-right"), max > 1 && wrap.scrollLeft < max - 1);
 }
+// Active native tab drag (set on dragstart, cleared on dragend).
+let tabDrag = null;
+function isTabDragEvent(e) {
+  const dt = e && e.dataTransfer;
+  if (!dt) return false;
+  const t = dt.types || [];
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === "application/x-rustchrome-tab") return true;
+  }
+  return false;
+}
+function tabStripContainsY(clientY) {
+  const strip = document.getElementById("tabstrip");
+  if (!strip) return false;
+  const r = strip.getBoundingClientRect();
+  return clientY >= r.top - 2 && clientY <= r.bottom + 2;
+}
+document.addEventListener("dragover", (e) => {
+  if (!tabDrag || !isTabDragEvent(e) || !tabStripContainsY(e.clientY)) return;
+  e.preventDefault();
+  try { if (e.dataTransfer) e.dataTransfer.dropEffect = "move"; } catch (err) {}
+  tabDrag.animate(tabDrag.insertAt(e.clientX));
+}, false);
+document.addEventListener("drop", (e) => {
+  if (!tabDrag || !isTabDragEvent(e) || !tabStripContainsY(e.clientY)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  tabDrag.commit(tabDrag.insertAt(e.clientX));
+}, true);
 function renderTabs() {
   // Structural sig: tab ids (in order), internal kind, pinned.
   // Everything else — title, favicon, loading spinner, audible
@@ -609,12 +638,36 @@ function renderTabs() {
     el.addEventListener("auxclick", (e) => {
       if (e.button === 1 && !tab.pinned) send({ cmd: "close-tab", id: tab.id });
     });
-    // Drag to reorder (Chrome tab dragging).
-    el.addEventListener("pointerdown", (e) => {
+    // Drag to reorder (Chrome tab dragging) + native drag-out: tabs are
+    // HTML5-draggable and carry the tab URL as text/uri-list/text/plain,
+    // so dropping a tab on another browser window, tab strip or address
+    // bar opens it there. Reordering inside this window is handled by
+    // the document drag/drop listeners installed above renderTabs().
+    el.draggable = !tab.pinned;
+    el.addEventListener("mousedown", (e) => {
+      // Dragging from the close/audio button must never start a tab drag.
+      el.draggable = !tab.pinned && !(e.target && e.target.closest && e.target.closest(".tab-close, .tab-audio"));
+    });
+    el.addEventListener("dragstart", (e) => {
       hideTabTooltip();
-      if (e.button !== 0 || tab.pinned || e.target.closest(".tab-close") || e.target.closest(".tab-audio")) return;
-      const startX = e.clientX;
-      let dragging = false;
+      if (tab.pinned || !el.draggable) {
+        e.preventDefault();
+        return;
+      }
+      const cur = (S.tabs || []).find((t) => t.id === tab.id) || tab;
+      const url = cur.url || "";
+      const dt = e.dataTransfer;
+      if (dt) {
+        try {
+          dt.setData("application/x-rustchrome-tab", String(tab.id));
+          if (url) {
+            dt.setData("text/uri-list", url);
+            dt.setData("text/plain", url);
+          }
+          dt.effectAllowed = "copyMove";
+        } catch (err) {}
+      }
+      justDragged = true;
       // Home rects captured before any transform: the sibling-slide
       // animation and the drop-index computation both work from
       // these, never from live (transformed) rects.
@@ -639,20 +692,10 @@ function renderTabs() {
         for (const h of homes) { h.el.style.transition = ""; h.el.style.transform = ""; }
         el.style.zIndex = "";
       };
-      const move = (ev) => {
-        const dx = ev.clientX - startX;
-        if (!dragging && Math.abs(dx) < 5) return;
-        if (!dragging) {
-          dragging = true;
-          el.classList.add("tab-dragging");
-          for (const h of homes) if (h.el !== el) h.el.style.transition = "transform .18s ease";
-          el.style.zIndex = "5";
-        }
-        el.style.transform = `translateX(${dx}px)`;
-        // Slide siblings to their simulated positions for the
-        // current insertion point (Chrome-style live gap), instead
-        // of leaving them parked and snapping on drop.
-        const ins = insertAt(ev.clientX);
+      const animate = (ins) => {
+        // Slide siblings to their simulated positions for the current
+        // insertion point (Chrome-style live gap), instead of leaving
+        // them parked and snapping on drop.
         const order = homes.slice();
         order.splice(origIdx, 1);
         order.splice(ins > origIdx ? ins - 1 : ins, 0, homes[origIdx]);
@@ -662,61 +705,50 @@ function renderTabs() {
           x += h.width + GAP;
         }
       };
-      const cancel = () => {
-        // Gesture takeover / OS cancel mid-drag: abort without
-        // committing. Without this the document listeners leaked
-        // and kept transforming the tab on every later move
-        // (phantom drag ghost). Siblings have transitions armed,
-        // so clearing transforms animates everything home.
-        try { el.releasePointerCapture(e.pointerId); } catch (err) {}
-        document.removeEventListener("pointermove", move);
-        document.removeEventListener("pointerup", up);
-        document.removeEventListener("pointercancel", cancel);
-        window.removeEventListener("blur", cancel);
+      const slideHome = () => {
+        // Siblings have transitions armed, so clearing transforms
+        // animates everything back to its original slot.
         el.classList.remove("tab-dragging");
-        for (const h of homes) {
-          if (h.el !== el) h.el.style.transform = "";
-        }
+        for (const h of homes) if (h.el !== el) h.el.style.transform = "";
         el.style.transition = "transform .18s ease";
         void el.offsetWidth;
         el.style.transform = "";
         setTimeout(clearAnim, 200);
       };
-      const up = (ev) => {
-        try { el.releasePointerCapture(e.pointerId); } catch (err) {}
-        document.removeEventListener("pointermove", move);
-        document.removeEventListener("pointerup", up);
-        document.removeEventListener("pointercancel", cancel);
-        window.removeEventListener("blur", cancel);
-        if (!dragging) return;
-        justDragged = true;
-        setTimeout(() => { justDragged = false; }, 80);
-        const insertBefore = insertAt(ev.clientX);
-        el.classList.remove("tab-dragging");
-        if (insertBefore === origIdx || insertBefore === origIdx + 1) {
-          // Dropped back home: animate the slide-back, no commit.
-          for (const h of homes) if (h.el !== el) h.el.style.transform = "";
-          el.style.transition = "transform .18s ease";
-          void el.offsetWidth; // flush so the transition engages
-          el.style.transform = "";
-          setTimeout(clearAnim, 200);
-          return;
-        }
-        // Commit: keep the animated transforms in place (transition
-        // off) — the host reorder rebuilds the strip at exactly
-        // these positions, so there is no snap-back frame.
-        for (const h of homes) h.el.style.transition = "";
-        send({ cmd: "move-tab", id: tab.id, toIndex: insertBefore });
+      el.classList.add("tab-dragging");
+      for (const h of homes) if (h.el !== el) h.el.style.transition = "transform .18s ease";
+      el.style.zIndex = "5";
+      tabDrag = {
+        el,
+        insertAt,
+        animate,
+        cleanup: slideHome,
+        committed: false,
+        commit: (ins) => {
+          if (!tabDrag || tabDrag.el !== el) return;
+          tabDrag.committed = true;
+          el.classList.remove("tab-dragging");
+          if (ins === origIdx || ins === origIdx + 1) {
+            // Dropped back home: animate the slide-back, no commit.
+            slideHome();
+            return;
+          }
+          // Commit: keep the animated transforms in place (transition
+          // off) — the host reorder rebuilds the strip at exactly
+          // these positions, so there is no snap-back frame.
+          for (const h of homes) h.el.style.transition = "";
+          send({ cmd: "move-tab", id: tab.id, toIndex: ins });
+        },
       };
-      // Capture the pointer so a drag that leaves the window still
-      // receives pointerup/pointercancel — otherwise the document
-      // listeners and the translated tab could be left behind. The
-      // window blur fallback covers OS-level cancels that drop capture.
-      try { el.setPointerCapture(e.pointerId); } catch (err) {}
-      document.addEventListener("pointermove", move);
-      document.addEventListener("pointerup", up);
-      document.addEventListener("pointercancel", cancel);
-      window.addEventListener("blur", cancel);
+    });
+    el.addEventListener("dragend", () => {
+      if (justDragged) {
+        setTimeout(() => { justDragged = false; }, 80);
+      }
+      if (tabDrag && tabDrag.el === el) {
+        if (!tabDrag.committed) tabDrag.cleanup();
+        tabDrag = null;
+      }
     });
     const favImg = el.querySelector(".tab-favicon img");
     if (favImg) {
@@ -3026,10 +3058,15 @@ function urlBookmarked(url) {
   return walk(S && S.bookmarks);
 }
 window.addEventListener("dragover", (e) => {
+  // A tab drag inside this window is handled by the tab-strip listeners;
+  // a tab dragged in from ANOTHER RustChrome window has no tabDrag here
+  // and must still act as a normal URL drop (open in tab / omnibox).
+  if (tabDrag && isTabDragEvent(e)) return;
   const t = e.dataTransfer && e.dataTransfer.types;
   if (t && (t.includes("text/uri-list") || t.includes("text/plain"))) e.preventDefault();
 }, true);
 window.addEventListener("drop", (e) => {
+  if (tabDrag && isTabDragEvent(e)) return; // tab reorder, not a URL drop
   const raw = dropText(e);
   if (!raw) return;
   const el = e.target && e.target.closest ? e.target : null;
