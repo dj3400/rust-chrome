@@ -644,6 +644,15 @@ function renderTabs() {
         send({ cmd: "mute-tab", id: tab.id });
         return;
       }
+      if (S.activeTabId !== tab.id) {
+        // Optimistic highlight/navigation chrome update: the host
+        // confirms with a push_state right after switching surfaces,
+        // but waiting for that round-trip made the old tab stay
+        // highlighted for a beat after the click.
+        S.activeTabId = tab.id;
+        renderTabs();
+        renderToolbar();
+      }
       send({ cmd: "activate-tab", id: tab.id });
     });
     el.addEventListener("auxclick", (e) => {
@@ -3382,10 +3391,13 @@ window.__chromeUi = {
     showMainMenu($("#menu-btn"));
   },
   closeAllPopups() {
-    closePopup();
-    hideSuggestions();
-    hideFindBar();
-    closeTabSearch();
+    // Only touch/close what is actually open. Unconditionally calling
+    // hideFindBar() sent a find-close IPC and hideSuggestions() cleared
+    // status on every tab click, adding needless churn to tab switches.
+    if (!$("#menu-popup").hidden) closePopup();
+    if (!omniDrop.hidden) hideSuggestions();
+    if (!$("#find-bar").hidden) hideFindBar();
+    if (tsOpen) closeTabSearch();
   },
   // Host calls on window reactivation (Alt-Tab back): recompute the
   // expanded-UI state from the live DOM so any open/close issued

@@ -2406,13 +2406,19 @@ mod imp {
         /// tab, or the transparent full-window UI surface keeps
         /// eating page clicks (phantom clicks).
         fn dismiss_ui_popups(&mut self) {
-            if self.ui_expanded {
+            let was_expanded = self.ui_expanded;
+            if was_expanded {
                 self.set_ui_expanded(false, 0.0);
             }
-            if let Some(ui) = &self.ui {
-                let _ = ui.evaluate_script(
-                    "window.__chromeUi && window.__chromeUi.closeAllPopups && window.__chromeUi.closeAllPopups()",
-                );
+            // Only run the UI-side close when a popup could have been
+            // open. Doing this evaluate on every tab activation added
+            // an extra UI round-trip right in the middle of the switch.
+            if was_expanded {
+                if let Some(ui) = &self.ui {
+                    let _ = ui.evaluate_script(
+                        "window.__chromeUi && window.__chromeUi.closeAllPopups && window.__chromeUi.closeAllPopups()",
+                    );
+                }
             }
         }
 
@@ -2626,32 +2632,53 @@ mod imp {
                     }
                 }
             }
+            // Phase 1: hide inactive page surfaces first. They stay at
+            // full page bounds while hidden (a hidden child HWND does
+            // not hit-test), so switching tabs only flips visibility.
+            // Previously every switch resized the outgoing WebView2 to
+            // 1x1 and the incoming one from 1x1 to full-window; the
+            // compositor painted blank/white frames during that resize,
+            // which was the big flicker when clicking another tab.
             for tab in self.tabs.iter_mut() {
                 if let Some(wv) = &tab.webview {
                     let visible = tab.id == self.active_id && tab.internal.is_none();
-                    // Hidden tabs must never intercept input meant for
-                    // the visible surface: hide AND collapse bounds
-                    // (a hidden HWND at full bounds can still win
-                    // hit-testing during visibility transitions,
-                    // causing phantom clicks in background tabs).
-                    let desired = if visible {
-                        if fs_active { full_rect } else { page_rect }
-                    } else {
-                        (0, 0, 1, 1)
-                    };
-                    if tab.applied_visible != Some(visible) || vis_of(tab.hwnd) == Some(!visible) {
-                        // Cache only on success (see UI sites above):
-                        // a dropped visibility change during window
-                        // activation churn must retry next layout,
-                        // not strand an invisible active page.
-                        if wv.set_visible(visible).is_ok() {
-                            tab.applied_visible = Some(visible);
+                    if visible {
+                        continue;
+                    }
+                    if tab.applied_visible != Some(false) || vis_of(tab.hwnd) == Some(true) {
+                        // Cache only on success: a dropped visibility
+                        // change during activation churn must retry,
+                        // not strand an invisible background page.
+                        if wv.set_visible(false).is_ok() {
+                            tab.applied_visible = Some(false);
                         }
                     }
+                    let desired = if fs_active { full_rect } else { page_rect };
                     if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
                         apply_surface_rect(wv, tab.hwnd, desired, dsf);
                         tab.applied_rect = Some(desired);
                         tab.applied_dsf = dsf;
+                    }
+                }
+            }
+            // Phase 2: resize (if needed) and reveal the active page only
+            // after the previous one is already hidden.
+            for tab in self.tabs.iter_mut() {
+                if let Some(wv) = &tab.webview {
+                    let visible = tab.id == self.active_id && tab.internal.is_none();
+                    if !visible {
+                        continue;
+                    }
+                    let desired = if fs_active { full_rect } else { page_rect };
+                    if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
+                        apply_surface_rect(wv, tab.hwnd, desired, dsf);
+                        tab.applied_rect = Some(desired);
+                        tab.applied_dsf = dsf;
+                    }
+                    if tab.applied_visible != Some(true) || vis_of(tab.hwnd) == Some(false) {
+                        if wv.set_visible(true).is_ok() {
+                            tab.applied_visible = Some(true);
+                        }
                     }
                 }
             }

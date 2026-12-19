@@ -1477,15 +1477,19 @@ impl InnerWebView {
 
   pub fn set_visible(&self, visible: bool) -> Result<()> {
     unsafe {
+      // Keep the WebView2 controller itself visible and toggle only the
+      // HWND. Setting controller IsVisible(false) for background tabs
+      // made WebView2 tear down/suspend its composition surface; when
+      // the tab was activated again it painted a blank/background
+      // frame for ~60-100 ms before the restored page appeared (the
+      // big flicker when clicking another tab). A hidden HWND still
+      // does not hit-test or show on screen, while its rendered
+      // surface stays warm for an instant switch.
+      let _ = self.controller.SetIsVisible(true);
       let _ = ShowWindow(
         self.hwnd,
-        match visible {
-          true => SW_SHOW,
-          false => SW_HIDE,
-        },
+        if visible { SW_SHOW } else { SW_HIDE },
       );
-
-      self.controller.SetIsVisible(visible)?;
     }
 
     Ok(())
