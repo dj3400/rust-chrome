@@ -321,18 +321,56 @@ mod imp {
         const a = t && t.closest ? t.closest('a[href]') : null;
         return a && a.href && !a.href.startsWith('javascript:') ? a.href : null;
       };
-      // Chrome: hovering a link shows its target in the status
-      // bar (bottom-left). Report changes only; moving onto a
-      // non-link target reports '' and clears it.
+      // Chrome: hovering a link shows its target in the status bar
+      // (bottom-left). Render it inside this page's document (closed
+      // shadow root, fixed overlay) instead of forwarding to the
+      // strip-height UI surface, where it painted over the toolbar /
+      // bookmark bar instead of the window bottom.
       let __rcHoverUrl = '';
+      let __rcStatusHost = null;
+      let __rcStatusEl = null;
+      const __rcShowStatus = (url) => {
+        if (!url) {
+          if (__rcStatusHost) __rcStatusHost.style.setProperty('display', 'none', 'important');
+          return;
+        }
+        if (!__rcStatusHost) {
+          try {
+            const root = document.documentElement || document.body;
+            if (!root) return;
+            __rcStatusHost = document.createElement('div');
+            __rcStatusHost.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483645;display:block;';
+            const sh = __rcStatusHost.attachShadow({ mode: 'closed' });
+            const dark = !window.matchMedia || window.matchMedia('(prefers-color-scheme: dark)').matches;
+            __rcStatusEl = document.createElement('div');
+            __rcStatusEl.style.cssText = 'position:fixed;left:0;bottom:0;max-width:70vw;padding:3px 10px;border-radius:0 8px 0 0;font:12px/1.45 system-ui,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;user-select:none;box-shadow:0 2px 10px rgba(0,0,0,0.35);background:' + (dark ? '#202124' : '#f1f3f4') + ';color:' + (dark ? '#e8eaed' : '#202124') + ';';
+            sh.appendChild(__rcStatusEl);
+            root.appendChild(__rcStatusHost);
+          } catch (err) { __rcStatusHost = null; __rcStatusEl = null; return; }
+        }
+        if (!__rcStatusEl) return;
+        if (!__rcStatusHost.isConnected) {
+          (document.documentElement || document.body).appendChild(__rcStatusHost);
+        }
+        if (__rcStatusEl.textContent !== url) __rcStatusEl.textContent = url;
+        __rcStatusHost.style.setProperty('display', 'block', 'important');
+      };
+      const __rcClearStatus = () => {
+        if (__rcHoverUrl) {
+          __rcHoverUrl = '';
+          __rcShowStatus('');
+        }
+      };
       document.addEventListener('mouseover', (e) => {
         const a = e.target && e.target.closest ? e.target.closest('a[href], area[href]') : null;
         const url = a ? a.href : '';
         if (url !== __rcHoverUrl) {
           __rcHoverUrl = url;
-          try { window.ipc.postMessage(JSON.stringify({ cmd: 'link-hover', url })); } catch (err) {}
+          __rcShowStatus(url);
         }
       }, true);
+      document.addEventListener('mouseleave', __rcClearStatus, true);
+      window.addEventListener('blur', __rcClearStatus);
       document.addEventListener('contextmenu', (e) => {
         // Replace WebView2's default menu (unreliable here: it could
         // swallow the right-click / activate its first item) with our
@@ -340,6 +378,7 @@ mod imp {
         // is always topmost in its own compositor, unlike the UI layer
         // which renders under page webviews in DComp order).
         e.preventDefault();
+        try { __rcShowStatus(''); } catch (err) {}
         const vidEl = e.target && e.target.closest ? e.target.closest('video') : null;
         window.__rcCtxVideo = vidEl || null;
         const videoSrc = vidEl ? String(vidEl.currentSrc || vidEl.src || '') : '';
@@ -986,6 +1025,15 @@ mod imp {
         /// (its HWND is visible but covered by the active page so its
         /// compositor surface is ready before a click).
         prewarm_id: Option<u64>,
+        /// Web tab left visible behind the full-window UI internal page
+        /// until the UI confirms the internal DOM painted (masks the
+        /// blank window-background frame on web -> newtab/bookmarks/
+        /// settings switches).
+        internal_backdrop: Option<u64>,
+        /// Same-tab converted page surface kept alive behind the UI
+        /// internal page until the UI acks (`convert_active_to_internal`,
+        /// e.g. typing chrome://settings into the omnibox).
+        internal_backdrop_retired: Option<(WebView, Option<isize>)>,
         /// Last normal (non-maximized) window placement, physical
         /// outer rect; persisted so the next launch reopens where
         /// the window was closed, like Chrome.
@@ -2358,6 +2406,7 @@ mod imp {
                 .map(|t| t.internal.is_some())
                 .unwrap_or(false);
             let parent = self.window_hwnd();
+            let dsf = self.bound_factor().max(0.01);
             // Visibility is part of drift: rects can be perfect
             // while a surface is invisibly parked (failed
             // set_visible during activation churn). The GeomTick
@@ -2382,16 +2431,17 @@ mod imp {
                 if drifted(self.ui_hwnd, parent, (0, 0, 1, 1)) {
                     return true;
                 }
-            } else if self.ui_expanded {
-                if drifted(self.ui_hwnd, parent, full_rect) {
+            } else {
+                let expected_ui = if active_internal {
+                    full_rect
+                } else if self.ui_expanded {
+                    self.expanded_rect(full_rect, dsf)
+                } else {
+                    ui_rect
+                };
+                if drifted(self.ui_hwnd, parent, expected_ui) {
                     return true;
                 }
-            } else if drifted(
-                self.ui_hwnd,
-                parent,
-                if active_internal { full_rect } else { ui_rect },
-            ) {
-                return true;
             }
             if let Some(tab) = self.active_tab() {
                 if tab.internal.is_none() && tab.webview.is_some() {
@@ -2456,7 +2506,16 @@ mod imp {
                 let raised = raise_ui_child_to_top(self.window_hwnd());
                 popup_log(&format!("expand: raised_ui={raised}"));
                 let dsf = self.bound_factor();
-                let full = self.expanded_rect(self.surface_layout().2, dsf);
+                let full_window = self.surface_layout().2;
+                let active_internal = self
+                    .active_tab()
+                    .map(|t| t.internal.is_some())
+                    .unwrap_or(false);
+                let full = if active_internal {
+                    full_window
+                } else {
+                    self.expanded_rect(full_window, dsf)
+                };
                 if let Some(ui) = &self.ui {
                     if ui.set_visible(true).is_ok() {
                         self.ui_applied_visible = Some(true);
@@ -2481,6 +2540,12 @@ mod imp {
                     std::panic::resume_unwind(e);
                 }
             } else {
+                if !self.ui_expanded {
+                    // Duplicate collapse (UI popup-closed after the
+                    // host already dismissed popups) must not trigger
+                    // a second full layout/paint pass.
+                    return;
+                }
                 self.ui_expanded = false;
                 self.ui_expand_css_h.set(0.0);
                 debug_log("popup-closed: UI restored to strip");
@@ -2610,13 +2675,19 @@ mod imp {
                     // full-window (never collapse out from under the
                     // menu) and on top, but still follow window
                     // resizes/DPI changes. No-op when nothing drifted.
+                    // An internal page owns the whole window and must
+                    // never be clipped to a bounded popup slice.
                     if self.ui_applied_visible != Some(true) || vis_of(self.ui_hwnd) == Some(false) {
                         if ui.set_visible(true).is_ok() {
                             self.ui_applied_visible = Some(true);
                         }
                     }
                     raise_ui_child_to_top(parent);
-                    let bounded = self.expanded_rect(full_rect, dsf);
+                    let bounded = if active_internal {
+                        full_rect
+                    } else {
+                        self.expanded_rect(full_rect, dsf)
+                    };
                     if surface_needs_apply(self.ui_hwnd, parent, bounded, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
                         apply_surface_rect(ui, self.ui_hwnd, bounded, dsf);
                         self.ui_applied_rect = Some(bounded);
@@ -2649,6 +2720,26 @@ mod imp {
                     if visible {
                         continue;
                     }
+                    // Keep the outgoing web page visible behind an
+                    // internal page until the UI acks its paint, and
+                    // keep a hover-prewarmed tab visible behind the
+                    // active page across incidental layouts.
+                    let keep_backdrop = active_internal && self.internal_backdrop == Some(tab.id);
+                    let keep_prewarm = self.prewarm_id == Some(tab.id);
+                    if keep_backdrop || keep_prewarm {
+                        let desired = if fs_active { full_rect } else { page_rect };
+                        if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
+                            apply_surface_rect(wv, tab.hwnd, desired, dsf);
+                            tab.applied_rect = Some(desired);
+                            tab.applied_dsf = dsf;
+                        }
+                        if tab.applied_visible != Some(true) || vis_of(tab.hwnd) == Some(false) {
+                            if wv.set_visible(true).is_ok() {
+                                tab.applied_visible = Some(true);
+                            }
+                        }
+                        continue;
+                    }
                     if tab.applied_visible != Some(false) || vis_of(tab.hwnd) == Some(true) {
                         // Cache only on success: a dropped visibility
                         // change during activation churn must retry,
@@ -2679,28 +2770,39 @@ mod imp {
                         tab.applied_rect = Some(desired);
                         tab.applied_dsf = dsf;
                     }
-                    if tab.applied_visible != Some(true) || vis_of(tab.hwnd) == Some(false) {
+                    let was_hidden =
+                        tab.applied_visible != Some(true) || vis_of(tab.hwnd) == Some(false);
+                    if was_hidden {
                         if wv.set_visible(true).is_ok() {
                             tab.applied_visible = Some(true);
                         }
                     }
                     // A pre-warmed page was already visible behind the
                     // old tab; bring it above all sibling page surfaces
-                    // now that the outgoing one is hidden.
-                    if let Some(h) = tab.hwnd {
-                        unsafe {
-                            SetWindowPos(
-                                h as *mut std::ffi::c_void,
-                                std::ptr::null_mut(),
-                                0,
-                                0,
-                                0,
-                                0,
-                                0x0001 | 0x0002 | 0x0010,
-                            );
+                    // now that the outgoing one is hidden. While the UI
+                    // is expanded, the page must stay BELOW the UI.
+                    // Only touch z-order when the page actually became
+                    // visible in this pass: re-raising an already shown
+                    // page on every layout flickers over sibling UI.
+                    if !self.ui_expanded && (was_hidden || self.prewarm_id == Some(tab.id)) {
+                        if let Some(h) = tab.hwnd {
+                            unsafe {
+                                SetWindowPos(
+                                    h as *mut std::ffi::c_void,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0x0001 | 0x0002 | 0x0010,
+                                );
+                            }
                         }
                     }
                 }
+            }
+            if self.ui_expanded || active_internal {
+                raise_ui_child_to_top(parent);
             }
             self.prewarm_id = None;
         }
@@ -3247,11 +3349,22 @@ mod imp {
             if let Some(old) = self.prewarm_id.take() {
                 self.cool_tab(old);
             }
+            let active_is_internal = self
+                .tabs
+                .iter()
+                .find(|t| t.id == self.active_id)
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
             let active_hwnd = self
                 .tabs
                 .iter()
                 .find(|t| t.id == self.active_id)
                 .and_then(|t| t.hwnd);
+            if active_hwnd.is_none() && !active_is_internal {
+                // Nothing to show the target behind; don't leave a
+                // controller visible over a hidden HWND.
+                return;
+            }
             if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
                 if let (Some(wv), Some(h)) = (&t.webview, t.hwnd) {
                     unsafe {
@@ -3271,6 +3384,23 @@ mod imp {
                                 0,
                                 0x0001 | 0x0002 | 0x0010 | 0x0040,
                             );
+                        } else if active_is_internal {
+                            // The active tab is an internal page painted
+                            // by the full-window UI surface (no page HWND
+                            // to sit behind). Show the target under the
+                            // opaque UI layer and re-raise the UI, so the
+                            // first switch from New Tab/bookmarks/settings
+                            // to a web tab is just as instant.
+                            SetWindowPos(
+                                h as *mut std::ffi::c_void,
+                                std::ptr::null_mut(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0x0001 | 0x0002 | 0x0010 | 0x0040,
+                            );
+                            raise_ui_child_to_top(self.window_hwnd());
                         }
                     }
                     self.prewarm_id = Some(id);
@@ -3292,16 +3422,69 @@ mod imp {
             }
         }
 
+        /// Release any page surfaces held behind an internal UI page.
+        /// A backdrop tab that just became the active web tab is left
+        /// visible; everything else is hidden/retired.
+        fn clear_internal_backdrop(&mut self) {
+            if let Some(id) = self.internal_backdrop.take() {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    if t.id != self.active_id || t.internal.is_some() {
+                        if let Some(wv) = &t.webview {
+                            let _ = wv.set_visible(false);
+                            t.applied_visible = Some(false);
+                        }
+                    }
+                }
+            }
+            if let Some((wv, hwnd)) = self.internal_backdrop_retired.take() {
+                retire_surface(&wv, hwnd);
+            }
+        }
+
+        /// After switching from web tab `prev_active` to an internal
+        /// tab, keep the previous web page visible behind the
+        /// full-window UI until the UI has painted the internal page.
+        fn prime_internal_backdrop(&mut self, prev_active: u64) {
+            self.clear_internal_backdrop();
+            if prev_active == self.active_id {
+                return;
+            }
+            let ok = self.tabs.iter().any(|t| {
+                t.id == prev_active
+                    && t.internal.is_none()
+                    && t.webview.is_some()
+                    && t.hwnd.is_some()
+            });
+            if ok {
+                self.internal_backdrop = Some(prev_active);
+            }
+        }
+
         /// Make `id` the active tab (layout, revive, focus, state,
         /// session persistence), shared by tab clicks and restore.
         fn activate_tab_by_id(&mut self, id: u64) {
             if !self.tabs.iter().any(|t| t.id == id) {
                 return;
             }
-            self.active_id = id;
+            let prev_active = self.active_id;
+            if id != prev_active {
+                self.prewarm_tab(id);
+            }
             self.dismiss_ui_popups();
+            self.active_id = id;
             self.revive_tab_if_discarded(id);
             self.touch_tab_activity(id);
+            let new_internal = self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
+            if new_internal {
+                self.prime_internal_backdrop(prev_active);
+            } else {
+                self.clear_internal_backdrop();
+            }
             self.layout();
             self.push_state();
             self.persist_session();
@@ -4240,8 +4423,22 @@ mod imp {
             }
             self.tabs.push(tab);
             self.dismiss_ui_popups();
+            let prev_active = self.active_id;
             if !background {
                 self.active_id = id;
+            }
+            if !background {
+                let new_internal = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.internal.is_some())
+                    .unwrap_or(false);
+                if new_internal {
+                    self.prime_internal_backdrop(prev_active);
+                } else {
+                    self.clear_internal_backdrop();
+                }
             }
             self.layout();
             self.push_state();
@@ -4420,12 +4617,19 @@ mod imp {
                 self.persist_session();
                 return true;
             }
-            if self.active_id == id {
+            let active_closed = self.active_id == id;
+            if active_closed {
                 let Some(next) = self.tabs.get(pos).or_else(|| self.tabs.last()) else {
                     self.persist_session();
                     return true;
                 };
                 self.active_id = next.id;
+            }
+            if active_closed {
+                // ClosED active tab may have had a backdrop held behind
+                // an internal UI page; release it. If the new active
+                // tab is the backdrop web tab, clear() keeps it visible.
+                self.clear_internal_backdrop();
             }
             let nid = self.active_id;
             self.dismiss_ui_popups();
@@ -4457,10 +4661,25 @@ mod imp {
             let n = self.tabs.len() as i64;
             let next = ((idx + delta) % n + n) % n;
             let id = self.tabs[next as usize].id;
-            self.active_id = id;
+            let prev_active = self.active_id;
+            if id != prev_active {
+                self.prewarm_tab(id);
+            }
             self.dismiss_ui_popups();
+            self.active_id = id;
             self.revive_tab_if_discarded(id);
             self.touch_tab_activity(id);
+            let new_internal = self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
+            if new_internal {
+                self.prime_internal_backdrop(prev_active);
+            } else {
+                self.clear_internal_backdrop();
+            }
             self.layout();
             self.push_state();
             self.persist_session();
@@ -4515,6 +4734,7 @@ mod imp {
         }
 
         fn convert_active_to_internal(&mut self, kind: &str) {
+            let mut held: Option<(WebView, Option<isize>)> = None;
             if let Some(tab) = self.active_tab_mut() {
                 // Break the fullscreen-handler COM reference cycle and
                 // forget the old core before dropping this webview so it
@@ -4527,10 +4747,17 @@ mod imp {
                 }
                 tab.fs_core = None;
                 tab.fs_token = None;
-                if let Some(wv) = &tab.webview {
-                    retire_surface(wv, tab.hwnd);
+                let old_wv = tab.webview.take();
+                let old_hwnd = tab.hwnd.take();
+                if let Some(wv) = old_wv {
+                    if old_hwnd.is_some() && tab.internal.is_none() {
+                        // Keep the page visible behind the full-window
+                        // UI internal page until the UI acks its paint.
+                        held = Some((wv, old_hwnd));
+                    } else {
+                        retire_surface(&wv, old_hwnd);
+                    }
                 }
-                tab.webview = None;
                 tab.hwnd = None;
                 tab.applied_rect = None;
                 tab.applied_visible = None;
@@ -4542,6 +4769,14 @@ mod imp {
                 tab.title = internal_label(kind).to_string();
                 tab.url = String::new();
                 tab.loading = false;
+            }
+            if let Some((wv, hwnd)) = held {
+                if let Some((ow, oh)) = self.internal_backdrop_retired.take() {
+                    retire_surface(&ow, oh);
+                }
+                self.internal_backdrop_retired = Some((wv, hwnd));
+            } else if let Some((ow, oh)) = self.internal_backdrop_retired.take() {
+                retire_surface(&ow, oh);
             }
             if self.fullscreen_tab == Some(self.active_id) {
                 self.fullscreen_tab = None;
@@ -5209,6 +5444,15 @@ mod imp {
                 }
                 "popup-closed" => {
                     self.set_ui_expanded(false, 0.0);
+                }
+                "internal-rendered" => {
+                    let active_internal = self
+                        .active_tab()
+                        .map(|t| t.internal.is_some())
+                        .unwrap_or(false);
+                    if active_internal {
+                        self.clear_internal_backdrop();
+                    }
                 }
                 "mouse-debug" => {
                     if let Some(m) = value["msg"].as_str() {
@@ -6717,6 +6961,8 @@ mod imp {
             win_dirty: false,
             page_menu_open: false,
             prewarm_id: None,
+            internal_backdrop: None,
+            internal_backdrop_retired: None,
             swallow_next_page_click: None,
             local,
             profile_dir: profile_dir.clone(),
@@ -7312,19 +7558,11 @@ mod imp {
                     event: WindowEvent::Focused(true),
                     ..
                 } => {
-                    // Alt-Tab back in: force visibility re-apply and
-                    // refocus. Visibility/geometry changes applied
-                    // during activation churn can be dropped by the
-                    // controllers while our caches claim success,
-                    // stranding an invisible active surface that
-                    // swallows the window's clicks ("nothing clicks
-                    // after alt-tab"). Invalidating the caches makes
-                    // layout() re-assert visibility for real.
-                    app.ui_applied_visible = None;
-                    let aid = app.active_id;
-                    if let Some(t) = app.tabs.iter_mut().find(|t| t.id == aid) {
-                        t.applied_visible = None;
-                    }
+                    // Alt-Tab back in: refocus and re-assert any
+                    // geometry/visibility that actually drifted
+                    // (layout compares against real HWND state, so
+                    // healthy surfaces stay untouched — no forced
+                    // hide/show repaint flash on every activation).
                     app.layout();
                     if app.omni_editing {
                         // The user was mid-edit in the omnibox when
@@ -7953,9 +8191,11 @@ mod imp {
                         app.window.set_minimized(false);
                     }
                     app.show_on_ui_loaded = false;
+                    // Lay surfaces out while still hidden so the first
+                    // visible frame already has the right geometry.
+                    app.layout();
                     app.window.set_visible(true);
                     app.window.set_focus();
-                    app.layout();
                     app.push_state();
                 }
                 Event::UserEvent(UserEvent::MediaToggle) => {

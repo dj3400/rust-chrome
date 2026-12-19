@@ -1222,35 +1222,11 @@ impl InnerWebView {
     dwrefdata: usize,
   ) -> LRESULT {
     match msg {
-      WM_SIZE => {
-        if wparam.0 != SIZE_MINIMIZED as usize {
-          let controller = dwrefdata as *mut ICoreWebView2Controller;
-
-          let Ok(PhysicalSize { width, height }) = Self::parent_bounds(hwnd) else {
-            return DefSubclassProc(hwnd, msg, wparam, lparam);
-          };
-
-          let _ = (*controller).SetBounds(RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-          });
-
-          let mut hwnd = HWND::default();
-          if (*controller).ParentWindow(&mut hwnd).is_ok() {
-            let _ = SetWindowPos(
-              hwnd,
-              None,
-              0,
-              0,
-              width,
-              height,
-              SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-          }
-        }
-      }
+      // WM_SIZE intentionally not handled: the host manages every
+      // webview's bounds explicitly (collapsed/expanded UI overlay and
+      // per-tab strip/page rects). Resetting controllers to full parent
+      // bounds here stretched pages over the chrome strip for a frame
+      // on each window resize/restore and fought the host's layout.
 
       WM_SETFOCUS | WM_ENTERSIZEMOVE => {
         let controller = dwrefdata as *mut ICoreWebView2Controller;
@@ -1477,6 +1453,12 @@ impl InnerWebView {
 
   pub fn set_visible(&self, visible: bool) -> Result<()> {
     unsafe {
+      // Idempotent: layout()/focus/resize paths routinely re-assert
+      // the desired visibility; calling ShowWindow/SetIsVisible on an
+      // already-correct surface can force a visible repaint flash.
+      if IsWindowVisible(self.hwnd) == visible {
+        return Ok(());
+      }
       if visible {
         // Make the controller visible before showing the HWND so the
         // compositor surface is already active when the window appears.

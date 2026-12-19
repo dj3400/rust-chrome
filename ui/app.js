@@ -336,7 +336,7 @@ function closedEntryFavHtml(e, cls) {
     const c = tabs[0] || {};
     inner = c.internal
       ? internalIcon(c.internal)
-      : `<img src="${esc(faviconUrl(c.url || ""))}" alt="" onerror="this.remove()">`;
+      : `<img src="${esc(faviconUrl(c.url || ""))}" alt="" onerror="this.classList.add('fav-broken')">`;
   }
   return `<span class="closed-fav${cls ? " " + cls : ""}">${inner}</span>`;
 }
@@ -371,13 +371,15 @@ function isBookmarked(url) {
 }
 
 /* ------------------------------------------------------------- render */
+let lastChromeOffset = "";
 function renderAll() {
   if (!S) return;
   applyTheme(S.profile.theme_color, S.profile.dark_theme);
-  document.documentElement.style.setProperty(
-    "--chrome-offset",
-    (92 + (S.bookmarkBarVisible ? 30 : 0)) + "px"
-  );
+  const chromeOffset = (92 + (S.bookmarkBarVisible ? 30 : 0)) + "px";
+  if (chromeOffset !== lastChromeOffset) {
+    lastChromeOffset = chromeOffset;
+    document.documentElement.style.setProperty("--chrome-offset", chromeOffset);
+  }
   renderTabs();
   if (tsOpen) renderTabSearch();
   renderToolbar();
@@ -386,7 +388,9 @@ function renderAll() {
   renderRestoreBubble();
   renderWindowControls();
   const tab = activeTab();
-  document.title = tab ? tab.title : "Google Chrome Rust";
+  if (!tab || !tab.internal) setStatus("");
+  const wantTitle = tab ? tab.title : "Google Chrome Rust";
+  if (document.title !== wantTitle) document.title = wantTitle;
 }
 
 /* Chrome's "Restore pages?" bubble (shown after the previous session
@@ -436,8 +440,11 @@ function renderRestoreBubble() {
 
 function renderWindowControls() {
   const path = S.maximized ? PATHS.restoreIcon : PATHS.maximizeIcon;
-  $("#win-max-icon path").setAttribute("d", path);
-  $("#win-max").title = S.maximized ? "Restore" : "Maximize";
+  const maxIcon = $("#win-max-icon path");
+  if (maxIcon && maxIcon.getAttribute("d") !== path) maxIcon.setAttribute("d", path);
+  const wantTitle = S.maximized ? "Restore" : "Maximize";
+  const winMax = $("#win-max");
+  if (winMax && winMax.title !== wantTitle) winMax.title = wantTitle;
 }
 
 let lastTabsSig = "";
@@ -463,25 +470,32 @@ function showTabTooltip(el) {
   const tip = $("#tab-tooltip");
   const title = el.dataset.tipTitle || "";
   const url = el.dataset.tipUrl || "";
-  $("#tab-tip-title").textContent = title || url;
+  const titleEl = $("#tab-tip-title");
+  const tipText = title || url;
+  if (titleEl.textContent !== tipText) titleEl.textContent = tipText;
   const favEl = $("#tab-tip-fav");
   const fav = el.dataset.tipFav || "";
-  favEl.style.display = fav ? "" : "none";
+  const favDisplay = fav ? "" : "none";
+  if (favEl.style.display !== favDisplay) favEl.style.display = favDisplay;
   if (fav && favEl.dataset.src !== fav) {
     favEl.dataset.src = fav;
-    favEl.onerror = () => { favEl.style.display = "none"; };
+    favEl.classList.remove("fav-broken");
+    favEl.onerror = () => { favEl.classList.add("fav-broken"); };
     favEl.src = fav;
   }
   const urlEl = $("#tab-tip-url");
-  urlEl.textContent = url;
-  urlEl.style.display = url && url !== title ? "" : "none";
-  tip.hidden = false;
+  if (urlEl.textContent !== url) urlEl.textContent = url;
+  const urlDisplay = url && url !== title ? "" : "none";
+  if (urlEl.style.display !== urlDisplay) urlEl.style.display = urlDisplay;
+  if (tip.hidden) tip.hidden = false;
   gateUntilExpanded(tip);
   tabTipOpen = true;
   const r = el.getBoundingClientRect();
   const tw = tip.offsetWidth || 200;
-  tip.style.left = Math.max(4, Math.min(r.left, window.innerWidth - tw - 4)) + "px";
-  tip.style.top = r.bottom + 6 + "px";
+  const left = Math.max(4, Math.min(r.left, window.innerWidth - tw - 4)) + "px";
+  const top = r.bottom + 6 + "px";
+  if (tip.style.left !== left) tip.style.left = left;
+  if (tip.style.top !== top) tip.style.top = top;
   syncPopupExpanded();
 }
 function armTabTooltip(el) {
@@ -502,12 +516,10 @@ function prewarmTabNow(id) {
   send({ cmd: "prewarm-tab", id });
 }
 function queueTabPrewarm(id) {
-  if (!S || id === S.activeTabId) return;
-  clearTimeout(tabPrewarmTimer);
-  tabPrewarmId = id;
-  tabPrewarmTimer = setTimeout(() => {
-    if (tabPrewarmId === id && S && id !== S.activeTabId) send({ cmd: "prewarm-tab", id });
-  }, 45);
+  // Wake the hidden surface as soon as the pointer enters the tab:
+  // software rendering (hw_accel off) needs the full hover dwell before
+  // a click to have the first frame ready. Leaving cancels/cools it.
+  prewarmTabNow(id);
 }
 window.addEventListener("blur", () => {
   if (tabPrewarmId != null) cancelTabPrewarm(tabPrewarmId);
@@ -582,17 +594,21 @@ function renderTabs() {
       const wantTitle = tab.title || "New Tab";
       const titleEl = el.querySelector(".tab-title");
       if (titleEl && titleEl.textContent !== wantTitle) titleEl.textContent = wantTitle;
-      el.dataset.tipTitle = tab.title || "";
-      el.dataset.tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
-      el.dataset.tipFav = tab.url && !tab.internal ? faviconUrl(tab.url) : "";
+      const tipTitle = tab.title || "";
+      if (el.dataset.tipTitle !== tipTitle) el.dataset.tipTitle = tipTitle;
+      const tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
+      if (el.dataset.tipUrl !== tipUrl) el.dataset.tipUrl = tipUrl;
+      const tipFav = tab.url && !tab.internal ? faviconUrl(tab.url) : "";
+      if (el.dataset.tipFav !== tipFav) el.dataset.tipFav = tipFav;
       if (el.title) el.title = "";
       const isActive = tab.id === S.activeTabId;
-      el.classList.toggle("active", isActive);
-      el.setAttribute("aria-selected", isActive ? "true" : "false");
-      el.classList.toggle("tab-loading", !!tab.loading);
-      el.classList.toggle("discarded", !!tab.discarded);
-      el.classList.toggle("audible", !!tab.audible);
-      el.classList.toggle("muted", !!tab.muted);
+      if (el.classList.contains("active") !== isActive) el.classList.toggle("active", isActive);
+      const ariaSelected = isActive ? "true" : "false";
+      if (el.getAttribute("aria-selected") !== ariaSelected) el.setAttribute("aria-selected", ariaSelected);
+      if (el.classList.contains("tab-loading") !== !!tab.loading) el.classList.toggle("tab-loading", !!tab.loading);
+      if (el.classList.contains("discarded") !== !!tab.discarded) el.classList.toggle("discarded", !!tab.discarded);
+      if (el.classList.contains("audible") !== !!tab.audible) el.classList.toggle("audible", !!tab.audible);
+      if (el.classList.contains("muted") !== !!tab.muted) el.classList.toggle("muted", !!tab.muted);
       const spk = el.querySelector(".tab-audio");
       if (spk) {
         const wantTip = tab.muted ? "Audio is muted \u2014 click to unmute" : "Audio is playing \u2014 click to mute";
@@ -667,7 +683,8 @@ function renderTabs() {
     } else {
       fav = `<span class="tab-favicon">${icon("globe", 16)}</span>`;
     }
-    el.innerHTML = `${fav}<span class="tab-title">${esc(tab.title || "New Tab")}</span><span class="tab-audio" title="Audio is playing">${icon("speaker", 14)}</span>
+    const audioTitle = tab.muted ? "Audio is muted \u2014 click to unmute" : "Audio is playing \u2014 click to mute";
+    el.innerHTML = `${fav}<span class="tab-title">${esc(tab.title || "New Tab")}</span><span class="tab-audio" title="${audioTitle}">${icon("speaker", 14)}</span>
       <button class="tab-close" title="Close tab" aria-label="Close tab">${icon("close", 14)}</button>`;
     let justDragged = false;
     el.addEventListener("click", (e) => {
@@ -826,13 +843,10 @@ function renderTabs() {
 
 function setVisible(el, show) {
   if (!el) return;
-  if (show) {
-    el.removeAttribute("hidden");
-    el.style.display = "";
-  } else {
-    el.setAttribute("hidden", "");
-    el.style.display = "none";
-  }
+  const wantHidden = !show;
+  if (el.hidden !== wantHidden) el.hidden = wantHidden;
+  const wantDisplay = show ? "" : "none";
+  if (el.style.display !== wantDisplay) el.style.display = wantDisplay;
 }
 
 function renderToolbar() {
@@ -840,13 +854,17 @@ function renderToolbar() {
   if (fc && fc.textContent !== (S.findStatus || "")) fc.textContent = S.findStatus || "";
   const tab = activeTab();
   if (!tab) return;
-  $("#nav-back").disabled = !tab.can_back;
-  $("#nav-fwd").disabled = !tab.can_forward;
+  const back = $("#nav-back");
+  if (back && back.disabled !== !tab.can_back) back.disabled = !tab.can_back;
+  const fwd = $("#nav-fwd");
+  if (fwd && fwd.disabled !== !tab.can_forward) fwd.disabled = !tab.can_forward;
   setVisible($("#nav-home"), !S.profile || S.profile.show_home_button !== false);
   const loading = tab.loading;
   setVisible($("#reload-icon"), !loading);
   setVisible($("#stop-icon"), loading);
-  $("#nav-reload").title = loading ? "Stop" : "Reload (Ctrl+R)";
+  const reload = $("#nav-reload");
+  const reloadTitle = loading ? "Stop" : "Reload (Ctrl+R)";
+  if (reload && reload.title !== reloadTitle) reload.title = reloadTitle;
 
   const input = $("#omni-input");
   if (omniTabId !== tab.id) {
@@ -859,34 +877,38 @@ function renderToolbar() {
     if (input.value !== wantUrl) input.value = wantUrl;
     omniSyncedText = input.value;
   }
-  const isSearch = tab.internal || !tab.url || !looksLikeUrl(input.value) && !tab.url;
   const showLock = Boolean(tab.url && tab.url.startsWith("https://") && !tab.internal);
   setVisible($("#omni-lock"), showLock);
   const showInfo = !showLock && Boolean(tab.url && !tab.internal);
   setVisible($("#omni-info"), showInfo);
   setVisible($("#omni-search"), !showLock && !showInfo);
-  $("#omni-icon").title = showLock
+  const omniIcon = $("#omni-icon");
+  const omniIconTitle = showLock
     ? "Connection is secure"
     : showInfo
       ? "Not secure"
       : tab.internal
       ? internalTitle(tab.internal)
       : "Search or type a URL";
+  if (omniIcon && omniIcon.title !== omniIconTitle) omniIcon.title = omniIconTitle;
 
   const star = $("#star-btn");
-  const bookmarked = !tab.internal && tab.url && isBookmarked(tab.url);
-  star.classList.toggle("bookmarked", Boolean(bookmarked));
+  const bookmarked = Boolean(!tab.internal && tab.url && isBookmarked(tab.url));
+  if (star) {
+    if (star.classList.contains("bookmarked") !== bookmarked) star.classList.toggle("bookmarked", bookmarked);
+    const starTitle = bookmarked ? "Edit bookmark (Ctrl+D)" : "Bookmark this tab (Ctrl+D)";
+    if (star.title !== starTitle) star.title = starTitle;
+  }
   setVisible($("#star-outline"), !bookmarked);
-  setVisible($("#star-filled"), Boolean(bookmarked));
-  star.title = bookmarked ? "Edit bookmark (Ctrl+D)" : "Bookmark this tab (Ctrl+D)";
+  setVisible($("#star-filled"), bookmarked);
 
   // Profile button
   const avatar = $("#profile-avatar");
   const initial = $("#profile-initial");
   const pic = (S.profile.name || "Y").charAt(0).toUpperCase();
   if (S.profile.avatar_url && avatar.dataset.failedSrc !== S.profile.avatar_url) {
-    avatar.hidden = false;
-    initial.hidden = true;
+    if (avatar.hidden) avatar.hidden = false;
+    if (!initial.hidden) initial.hidden = true;
     // Only assign src when the URL actually changed: resetting it on
     // every renderAll reloaded/redecoded the image (visible flicker).
     if (avatar.dataset.loadedSrc !== S.profile.avatar_url) {
@@ -900,11 +922,12 @@ function renderToolbar() {
       avatar.src = S.profile.avatar_url;
     }
   } else {
-    avatar.hidden = true;
-    initial.hidden = false;
-    initial.textContent = pic;
+    if (!avatar.hidden) avatar.hidden = true;
+    if (initial.hidden) initial.hidden = false;
+    if (initial.textContent !== pic) initial.textContent = pic;
   }
-  $("#profile-btn").title = S.profile.name;
+  const profileBtn = $("#profile-btn");
+  if (profileBtn && profileBtn.title !== S.profile.name) profileBtn.title = S.profile.name;
 
   // Pinned extensions (rebuilt only when the pinned set changes;
   // clearing innerHTML here on every push reload-flickered icons)
@@ -921,7 +944,7 @@ function renderToolbar() {
       img.src = ext.icon_url;
       img.alt = ext.name;
       img.title = ext.name;
-      img.onerror = () => img.remove();
+      img.onerror = () => img.classList.add("fav-broken");
       img.addEventListener("click", () => showExtensionPopup(ext));
       pinnedWrap.appendChild(img);
     }
@@ -930,10 +953,15 @@ function renderToolbar() {
   // Downloads button
   const dls = S.downloads || [];
   const active = dls.filter((d) => d.status === "downloading").length;
-  $("#download-btn").hidden = dls.length === 0;
+  const dlBtn = $("#download-btn");
+  if (dlBtn && dlBtn.hidden !== (dls.length === 0)) dlBtn.hidden = dls.length === 0;
   const badge = $("#download-badge");
-  badge.hidden = active === 0;
-  badge.textContent = active;
+  if (badge) {
+    const badgeHidden = active === 0;
+    if (badge.hidden !== badgeHidden) badge.hidden = badgeHidden;
+    const badgeText = String(active);
+    if (badge.textContent !== badgeText) badge.textContent = badgeText;
+  }
 }
 
 function bookmarkBarRoot() {
@@ -945,7 +973,7 @@ let lastBbRef = null;
 function renderBookmarkBar() {
   const bar = $("#bookmark-bar");
   const visible = Boolean(S.bookmarkBarVisible);
-  bar.classList.toggle("shown", visible);
+  if (bar && bar.classList.contains("shown") !== visible) bar.classList.toggle("shown", visible);
   if (!visible) {
     lastBookmarkBarSig = "";
     lastBbRef = null;
@@ -976,7 +1004,7 @@ function bookmarkBarItem(node) {
   el.dataset.bbNode = "1";
   el._bmNode = node;
   if (node.type === "folder") {
-    el.innerHTML = `<span class="bb-label">${esc(node.name)}</span><svg class="caret" viewBox="0 0 24 24"><path d="${PATHS.chevronDown}"/></svg>`;
+    el.innerHTML = `<span class="bb-label">${esc((node.name || "").trim() || "Bookmarks")}</span><svg class="caret" viewBox="0 0 24 24"><path d="${PATHS.chevronDown}"/></svg>`;
     el.addEventListener("click", (e) => showFolderMenu([node], e.currentTarget));
     el.addEventListener("auxclick", (e) => {
       if (e.button === 1) {
@@ -987,7 +1015,7 @@ function bookmarkBarItem(node) {
     });
   } else {
     const label = bookmarkLabel(node);
-    el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(label))}</span>`;
+    el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.classList.add('fav-broken')"><span class="bb-label">${esc(shortLabel(label))}</span>`;
     el.title = label;
     el.addEventListener("click", (e) => {
       if (e.button !== 0) return; // right/middle clicks must never navigate
@@ -1005,7 +1033,7 @@ function bookmarkBarItem(node) {
 
 // Chrome never shows a bookmark's raw URL as its label — the
 // fallback is the site/host name (google.com), not the link.
-function hostOf(url) {
+function bookmarkHostOf(url) {
   try { return new URL(url).hostname || url; } catch (e) { return url || ""; }
 }
 function bookmarkLabel(node) {
@@ -1014,7 +1042,7 @@ function bookmarkLabel(node) {
   // Never render a raw scheme URL as a bookmark label; fall back to
   // the site host like Chrome does for untitled bookmarks.
   if (name && name !== url && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(name)) return name;
-  return hostOf(url) || name || "";
+  return bookmarkHostOf(url) || name || "";
 }
 function shortLabel(name) {
   return name && name.length > 42 ? name.slice(0, 42) + "…" : name || "";
@@ -1025,41 +1053,72 @@ function measureBookmarkBar() {
   if (!S || !S.bookmarkBarVisible) return;
   const bar = $("#bookmark-bar");
   const wrap = $("#bb-items");
+  if (!bar || !wrap) return;
   // Reserve room for the overflow (») and "All Bookmarks" buttons.
   const avail = Math.max(bar.clientWidth - wrap.offsetLeft - 190, 0);
   const items = Array.from(wrap.querySelectorAll(".bb-item"));
-  // Unhide everything first: display:none items report offsetWidth 0,
-  // which would make previously-overflowed items "fit" again and the
-  // bar would oscillate between two layouts on alternate renders.
-  for (const item of items) item.style.display = "";
+  // Measure each item's natural width once and cache it. Previously
+  // every measurement unhid all items (display:"") and then hid the
+  // overflow again, rewriting style.display on every bookmark
+  // (hundreds of mutations) on each popup expand/collapse resize —
+  // enough layout churn to flicker the whole bookmark bar.
+  let missing = false;
+  for (const item of items) {
+    if (!item._bbW) { missing = true; break; }
+  }
+  if (missing) {
+    // Items created hidden sideways need a layout pass to report their
+    // natural width. Newly built items are visible by default, so this
+    // is normally a read-only measurement pass.
+    for (const item of items) {
+      if (!item._bbW && item.style.display === "none") item.style.display = "";
+    }
+    for (const item of items) {
+      if (!item._bbW) {
+        const w = item.offsetWidth;
+        if (w > 0) item._bbW = w;
+      }
+    }
+  }
   bbOverflowNodes = [];
   let used = 0;
   let overflowing = false;
+  let visibleCount = 0;
   for (const item of items) {
-    const w = item.offsetWidth;
+    const w = item._bbW || 0;
+    let show;
     if (!overflowing && used + w <= avail) {
       used += w + 2;
-      item.style.display = "";
+      show = true;
+      visibleCount++;
     } else {
       overflowing = true;
-      item.style.display = "none";
+      show = false;
     }
+    const wantDisplay = show ? "" : "none";
+    if (item.style.display !== wantDisplay) item.style.display = wantDisplay;
   }
-  $("#bb-overflow").hidden = !overflowing;
+  const overflowBtn = $("#bb-overflow");
+  if (overflowBtn && overflowBtn.hidden === overflowing) overflowBtn.hidden = !overflowing;
   if (overflowing) {
     const root = bookmarkBarRoot();
-    const visibleCount = items.filter((i) => i.style.display !== "none").length;
     bbOverflowNodes = ((root && root.children) || []).slice(visibleCount);
   }
 }
 
 function setStatus(text) {
   const bar = $("#statusbar");
-  if (!text) {
-    bar.hidden = true;
-    bar.textContent = "";
-  } else {
-    bar.hidden = false;
+  if (!bar) return;
+  const tab = activeTab();
+  // The UI surface is only strip-height while a web page is active, so
+  // the fixed bottom-left status bar would paint over the bookmark bar
+  // / toolbar. The host renders page link-hover status inside the page
+  // webview; the UI status bar is only for full-window internal pages.
+  const show = Boolean(text) && Boolean(tab && tab.internal);
+  if (bar.hidden === show) bar.hidden = !show;
+  if (!show) {
+    if (bar.textContent !== "") bar.textContent = "";
+  } else if (bar.textContent !== text) {
     bar.textContent = text;
   }
 }
@@ -1131,7 +1190,7 @@ function gateUntilExpanded(el) {
   if (!el || popupSentH !== 0) return;
   revealPendingEls.add(el);
   popupRevealPending = true;
-  el.style.visibility = "hidden";
+  if (el.style.visibility !== "hidden") el.style.visibility = "hidden";
   clearTimeout(el._revealTimer);
   el._revealTimer = setTimeout(() => ungateReveal(el), 250);
 }
@@ -1156,7 +1215,7 @@ function armPopupReveal(el, apply) {
   }
   popupRevealPending = true;
   revealPendingEls.add(el);
-  el.style.visibility = "hidden";
+  if (el.style.visibility !== "hidden") el.style.visibility = "hidden";
   clearTimeout(el._revealTimer);
   el._revealTimer = setTimeout(() => ungateReveal(el), 250);
 }
@@ -1239,9 +1298,9 @@ function showFolderMenu(stack, anchorEl) {
   }
   for (const child of current.children || []) {
     if (child.type === "folder") {
-      html += `<div class="menu-item" data-action="folder-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}">${icon("folder", 18)}<span class="menu-label">${esc(child.name)}</span><span style="color:var(--text-dim)">${icon("chevronRight", 16)}</span></div>`;
+      html += `<div class="menu-item" data-action="folder-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}">${icon("folder", 18)}<span class="menu-label">${esc((child.name || "").trim() || "Bookmarks")}</span><span style="color:var(--text-dim)">${icon("chevronRight", 16)}</span></div>`;
     } else {
-      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.remove()"><span class="menu-label">${esc(bookmarkLabel(child))}</span></div>`;
+      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.classList.add('fav-broken')"><span class="menu-label">${esc(bookmarkLabel(child))}</span></div>`;
     }
   }
   if (!(current.children || []).length) {
@@ -1322,7 +1381,7 @@ function extensionPopupHtml() {
   }
   for (const ext of S.extensions || []) {
     html += `<div class="menu-item" data-action="ext-popup" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}" style="height:auto;padding-top:6px;padding-bottom:6px;align-items:flex-start">
-      <img class="ext-icon" src="${esc(ext.icon_url)}" alt="" onerror="this.remove()">
+      <img class="ext-icon" src="${esc(ext.icon_url)}" alt="" onerror="this.classList.add('fav-broken')">
       <span class="menu-label" style="white-space:normal;line-height:1.35">${esc(ext.name)}${ext.enabled ? "" : '<br><span style="color:var(--text-dim);font-size:11.5px">Disabled</span>'}</span>
       <span class="switch ${ext.enabled ? "on" : ""}" data-action="ext-toggle" data-arg="${esc(encodeURIComponent(JSON.stringify(ext.id)))}" title="${ext.enabled ? "Disable" : "Enable"}"></span>
     </div>`;
@@ -1337,7 +1396,7 @@ function showPuzzleMenu(anchor) {
 function showExtensionPopup(ext) {
   const html = `
     <div class="profile-head">
-      <img src="${esc(ext.icon_url)}" alt="" onerror="this.remove()">
+      <img src="${esc(ext.icon_url)}" alt="" onerror="this.classList.add('fav-broken')">
       <div><div class="p-name" style="font-size:14px">${esc(ext.name)}</div>
       <div class="p-sub">Version ${esc(ext.version)} • Manifest V${ext.manifest_version}</div></div>
     </div>
@@ -1450,6 +1509,7 @@ document.addEventListener("click", (e) => {
 /* ------------------------------------------------------------- internal pages */
 let lastInternalSig = null;
 let lastInternalPage = null;
+let internalAckRaf = 0;
 function internalSignature(tab) {
   const p = S.profile;
   switch (tab.internal) {
@@ -1500,13 +1560,14 @@ function internalSignature(tab) {
 function renderInternal() {
   const tab = activeTab();
   const page = $("#internal-page");
+  if (!page) return;
   if (!tab || !tab.internal) {
-    page.hidden = true;
+    if (!page.hidden) page.hidden = true;
     lastInternalPage = null;
     lastInternalSig = null;
     return;
   }
-  page.hidden = false;
+  if (page.hidden) page.hidden = false;
   // Skip the full re-render when nothing this page displays has
   // changed: onState fires many times per page load, and rebuilding
   // the DOM each time flickered, dropped input focus, and reset
@@ -1529,12 +1590,28 @@ function renderInternal() {
     case "history": c.innerHTML = renderHistory(); wireHistory(); break;
     case "bookmarks": c.innerHTML = renderBookmarksManager(); wireBookmarksManager(); break;
     case "extensions": c.innerHTML = renderExtensions(); wireExtensions(); break;
-    case "downloads": c.innerHTML = renderDownloads(); break;
+    case "downloads":
+      if (!(samePage && patchDownloadsPage())) c.innerHTML = renderDownloads();
+      break;
     case "settings": c.innerHTML = renderSettings(); wireSettings(); break;
     default: c.innerHTML = "";
   }
   lastInternalPage = tab.internal;
   lastInternalSig = sig;
+  // Tell the host this internal page has painted so it can release the
+  // previous web page held visible behind the full-window UI surface.
+  // Wait two frames: the first paints the internal DOM, the second
+  // ensures that frame was presented before the backdrop is hidden
+  // (no one-frame window-background flash).
+  if (internalAckRaf) cancelAnimationFrame(internalAckRaf);
+  const ackPage = tab.internal;
+  internalAckRaf = requestAnimationFrame(() => {
+    internalAckRaf = requestAnimationFrame(() => {
+      internalAckRaf = 0;
+      const t = activeTab();
+      if (t && t.internal === ackPage) send({ cmd: "internal-rendered" });
+    });
+  });
   if (samePage) page.scrollTop = prevScroll;
   if (focusId) {
     const el = document.getElementById(focusId);
@@ -1564,7 +1641,7 @@ function renderNewTab() {
   const sites = (S.top_sites || []).slice(0, 10);
   const tiles = sites
     .map((s) => `<div class="ntp-tile" data-ntp-url="${esc(s.url)}" title="${esc(s.title)}">
-        <span class="tile-icon"><img src="${esc(faviconUrl(s.url))}" alt="" onerror="this.remove()"></span>
+        <span class="tile-icon"><img src="${esc(faviconUrl(s.url))}" alt="" onerror="this.classList.add('fav-broken')"></span>
         <span class="tile-name">${esc(s.title || s.host)}</span></div>`)
     .join("");
   return `<div id="ntp">
@@ -1613,8 +1690,7 @@ function recentlyClosedCardHtml(limit) {
   </div>`;
 }
 
-function renderHistory() {
-  const q = internalState.historyQuery.toLowerCase();
+function historyRowsHtml(q) {
   const items = (S.history || []).filter(
     (h) => !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q)
   );
@@ -1622,37 +1698,50 @@ function renderHistory() {
   const shown = items.slice(0, 250);
   const rows = shown
     .map((h) => `<div class="list-row" data-history-url="${esc(h.url)}">
-        <img class="fav" src="${esc(faviconUrl(h.url))}" alt="" onerror="this.remove()">
+        <img class="fav" src="${esc(faviconUrl(h.url))}" alt="" onerror="this.classList.add('fav-broken')">
         <div class="row-main"><div class="row-title">${esc(h.title || h.url)}</div>
         <div class="row-sub">${esc(h.url)}</div></div>
         <span class="row-time">${fmtTime(h.last_visit_unix)}</span></div>`)
     .join("");
-  const rcHtml = q ? "" : recentlyClosedCardHtml(8);
-  return `<div class="page-wrap">
-    <div class="page-title">History</div>
-    <div class="page-sub">Synced from your Chrome profile history. Clearing here hides entries in this browser's synced view; real Chrome keeps its own history.${S.history_total > (S.history || []).length ? ` Only the most recent ${(S.history || []).length} of ${S.history_total} visits are kept in this view.` : ""}</div>
-    ${rcHtml}
-    <div class="search-box">${icon("search", 18)}<input id="history-search" type="text" placeholder="Search history" value="${esc(internalState.historyQuery)}"></div>
-    <div style="margin-bottom:16px"><button class="btn" id="clear-history-btn">${icon("trash", 16)} Clear synced history view</button></div>
-    <div class="card">${rows || `<div class="empty-state">No history found.<br>Pages you visit in Chrome will appear here.</div>`}${items.length > shown.length ? `<div class="empty-state">Showing latest ${shown.length} of ${items.length} matching entries — refine your search to find older pages.</div>` : ""}</div>
-  </div>`;
+  return `${rows || `<div class="empty-state">No history found.<br>Pages you visit in Chrome will appear here.</div>`}${items.length > shown.length ? `<div class="empty-state">Showing latest ${shown.length} of ${items.length} matching entries — refine your search to find older pages.</div>` : ""}`;
 }
-function wireHistory() {
-  $("#history-search").addEventListener("input", (e) => {
-    internalState.historyQuery = e.target.value;
-    const pos = e.target.selectionStart;
-    renderInternal();
-    const again = $("#history-search");
-    again.focus();
-    again.setSelectionRange(pos, pos);
-  });
-  $("#clear-history-btn").addEventListener("click", () => send({ cmd: "clear-history" }));
+function wireHistoryRows() {
   $$("[data-history-url]").forEach((r) =>
     r.addEventListener("click", () => send({ cmd: "navigate", url: r.dataset.historyUrl }))
   );
   $$("#internal-content [data-reopen-index]").forEach((r) =>
     r.addEventListener("click", () => send({ cmd: "reopen-closed-index", index: Number(r.dataset.reopenIndex) }))
   );
+}
+function renderHistory() {
+  const q = internalState.historyQuery.toLowerCase();
+  const rcHtml = q ? "" : recentlyClosedCardHtml(8);
+  return `<div class="page-wrap">
+    <div class="page-title">History</div>
+    <div class="page-sub">Synced from your Chrome profile history. Clearing here hides entries in this browser's synced view; real Chrome keeps its own history.${S.history_total > (S.history || []).length ? ` Only the most recent ${(S.history || []).length} of ${S.history_total} visits are kept in this view.` : ""}</div>
+    <div id="history-rc">${rcHtml}</div>
+    <div class="search-box">${icon("search", 18)}<input id="history-search" type="text" placeholder="Search history" value="${esc(internalState.historyQuery)}"></div>
+    <div style="margin-bottom:16px"><button class="btn" id="clear-history-btn">${icon("trash", 16)} Clear synced history view</button></div>
+    <div class="card" id="history-card">${historyRowsHtml(q)}</div>
+  </div>`;
+}
+function wireHistory() {
+  $("#history-search").addEventListener("input", (e) => {
+    internalState.historyQuery = e.target.value;
+    const q = internalState.historyQuery.toLowerCase();
+    // Patch only the list card; rebuilding the whole page (including
+    // the search input) on every keystroke flickered and lagged on
+    // large histories.
+    const card = $("#history-card");
+    if (card) card.innerHTML = historyRowsHtml(q);
+    const rc = $("#history-rc");
+    if (rc) rc.innerHTML = q ? "" : recentlyClosedCardHtml(8);
+    wireHistoryRows();
+    const t = activeTab();
+    if (t && t.internal === "history") lastInternalSig = internalSignature(t);
+  });
+  $("#clear-history-btn").addEventListener("click", () => send({ cmd: "clear-history" }));
+  wireHistoryRows();
 }
 
 function bookmarkTreeHtml(nodes, depth, query) {
@@ -1663,13 +1752,14 @@ function bookmarkTreeHtml(nodes, depth, query) {
       if (query) {
         html += bookmarkTreeHtml(n.children, depth + 1, query);
       } else {
-        html += `<div class="folder-head" style="padding-left:${20 + depth * 18}px" data-folder-toggle="${esc(n.guid || n.name)}">${icon(collapsed ? "chevronRight" : "chevronDown", 18)} ${esc(n.name)}</div>`;
+        const folderLabel = (n.name || "").trim() || "Bookmarks";
+        html += `<div class="folder-head" style="padding-left:${20 + depth * 18}px" data-folder-toggle="${esc(n.guid || n.name)}">${icon(collapsed ? "chevronRight" : "chevronDown", 18)} ${esc(folderLabel)}</div>`;
         if (!collapsed) html += bookmarkTreeHtml(n.children, depth + 1, query);
       }
     } else if (n.url) {
-      if (query && !n.name.toLowerCase().includes(query) && !n.url.toLowerCase().includes(query)) continue;
+      if (query && !bookmarkLabel(n).toLowerCase().includes(query) && !n.url.toLowerCase().includes(query)) continue;
       html += `<div class="list-row" style="padding-left:${20 + depth * 18}px" data-bm-url="${esc(n.url)}">
-        <img class="fav" src="${esc(faviconUrl(n.url))}" alt="" onerror="this.remove()">
+        <img class="fav" src="${esc(faviconUrl(n.url))}" alt="" onerror="this.classList.add('fav-broken')">
         <div class="row-main"><div class="row-title">${esc(bookmarkLabel(n))}</div><div class="row-sub">${esc(n.url)}</div></div>
         <button class="row-btn" title="Delete bookmark" data-bm-delete="${esc(encodeURIComponent(JSON.stringify({ guid: n.guid || null, url: n.url, local: Boolean(n.local) })))}">${icon("trash", 18)}</button></div>`;
     }
@@ -1677,40 +1767,13 @@ function bookmarkTreeHtml(nodes, depth, query) {
   return html;
 }
 
-function renderBookmarksManager() {
+function bookmarksCardHtml(q) {
   const roots = S.bookmarks || [];
-  const rootButtons = roots
-    .map((r) => `<button class="btn ${internalState.bookmarksRoot === r.key ? "filled" : ""}" data-bm-root="${esc(r.key)}">${esc(r.label)}</button>`)
-    .join(" ");
   const root = roots.find((r) => r.key === internalState.bookmarksRoot) || roots[0];
-  const q = internalState.bookmarksQuery.toLowerCase();
   const body = root ? bookmarkTreeHtml(root.children, 0, q) : "";
-  return `<div class="page-wrap">
-    <div class="page-title">Bookmarks</div>
-    <div class="page-sub">Synced live from your Chrome profile (${S.bookmark_count} bookmarks). Edits made in Chrome appear here automatically; deletions here are stored in this browser's local sync state (real Chrome owns its bookmarks file).</div>
-    <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">${rootButtons}</div>
-    <div class="search-box">${icon("search", 18)}<input id="bm-search" type="text" placeholder="Search bookmarks" value="${esc(internalState.bookmarksQuery)}"></div>
-    <div class="card">${body || `<div class="empty-state">No bookmarks here yet.</div>`}</div>
-  </div>`;
+  return body || `<div class="empty-state">No bookmarks here yet.</div>`;
 }
-function wireBookmarksManager() {
-  $$("[data-bm-root]").forEach((b) =>
-    b.addEventListener("click", () => {
-      internalState.bookmarksRoot = b.dataset.bmRoot;
-      renderInternal();
-    })
-  );
-  const search = $("#bm-search");
-  if (search) {
-    search.addEventListener("input", (e) => {
-      internalState.bookmarksQuery = e.target.value;
-      const pos = e.target.selectionStart;
-      renderInternal();
-      const again = $("#bm-search");
-      again.focus();
-      again.setSelectionRange(pos, pos);
-    });
-  }
+function wireBookmarkCards() {
   $$("[data-folder-toggle]").forEach((f) =>
     f.addEventListener("click", () => {
       const k = f.dataset.folderToggle;
@@ -1732,16 +1795,51 @@ function wireBookmarksManager() {
     })
   );
 }
+function renderBookmarksManager() {
+  const roots = S.bookmarks || [];
+  const rootButtons = roots
+    .map((r) => `<button class="btn ${internalState.bookmarksRoot === r.key ? "filled" : ""}" data-bm-root="${esc(r.key)}">${esc(r.label)}</button>`)
+    .join(" ");
+  const q = internalState.bookmarksQuery.toLowerCase();
+  return `<div class="page-wrap">
+    <div class="page-title">Bookmarks</div>
+    <div class="page-sub">Synced live from your Chrome profile (${S.bookmark_count} bookmarks). Edits made in Chrome appear here automatically; deletions here are stored in this browser's local sync state (real Chrome owns its bookmarks file).</div>
+    <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">${rootButtons}</div>
+    <div class="search-box">${icon("search", 18)}<input id="bm-search" type="text" placeholder="Search bookmarks" value="${esc(internalState.bookmarksQuery)}"></div>
+    <div class="card" id="bm-card">${bookmarksCardHtml(q)}</div>
+  </div>`;
+}
+function wireBookmarksManager() {
+  $$("[data-bm-root]").forEach((b) =>
+    b.addEventListener("click", () => {
+      internalState.bookmarksRoot = b.dataset.bmRoot;
+      renderInternal();
+    })
+  );
+  const search = $("#bm-search");
+  if (search) {
+    search.addEventListener("input", (e) => {
+      internalState.bookmarksQuery = e.target.value;
+      const card = $("#bm-card");
+      if (card) {
+        card.innerHTML = bookmarksCardHtml(internalState.bookmarksQuery.toLowerCase());
+        wireBookmarkCards();
+      }
+      const t = activeTab();
+      if (t && t.internal === "bookmarks") lastInternalSig = internalSignature(t);
+    });
+  }
+  wireBookmarkCards();
+}
 
-function renderExtensions() {
-  const q = internalState.extensionsQuery.toLowerCase();
+function extensionsGridHtml(q) {
   const list = (S.extensions || []).filter(
     (x) => !q || x.name.toLowerCase().includes(q) || x.description.toLowerCase().includes(q)
   );
   const cards = list
     .map((x) => `<div class="ext-card">
       <div class="ext-card-head">
-        <img src="${esc(x.icon_url)}" alt="" onerror="this.remove()">
+        <img src="${esc(x.icon_url)}" alt="" onerror="this.classList.add('fav-broken')">
         <div><div class="ext-card-name">${esc(x.name)}</div>
         <div style="color:var(--text-dim);font-size:11.5px;margin-top:2px">Version ${esc(x.version)} • Manifest V${x.manifest_version}</div></div>
       </div>
@@ -1754,25 +1852,18 @@ function renderExtensions() {
         <button class="btn danger" data-ext-remove="${esc(x.id)}">Remove</button>
       </div></div>`)
     .join("");
+  return cards || `<div class="empty-state">No extensions found in your Chrome profile.</div>`;
+}
+function renderExtensions() {
+  const q = internalState.extensionsQuery.toLowerCase();
   return `<div class="page-wrap">
     <div class="page-title">Extensions</div>
     <div class="page-sub">Synced from your Chrome profile — names, icons, permissions and enabled/pinned state match what Chrome has installed. Enabled MV3 extensions run inside pages (staged copies loaded into WebView2); toggles reload your open pages immediately with the new extension set. WebView2 cannot host extension action popups, so a pinned extension's toolbar button opens its homepage here instead.</div>
     <div class="search-box">${icon("search", 18)}<input id="ext-search" type="text" placeholder="Search extensions" value="${esc(internalState.extensionsQuery)}"></div>
-    <div class="ext-grid">${cards || `<div class="empty-state">No extensions found in your Chrome profile.</div>`}</div>
+    <div class="ext-grid" id="ext-grid">${extensionsGridHtml(q)}</div>
   </div>`;
 }
-function wireExtensions() {
-  const search = $("#ext-search");
-  if (search) {
-    search.addEventListener("input", (e) => {
-      internalState.extensionsQuery = e.target.value;
-      const pos = e.target.selectionStart;
-      renderInternal();
-      const again = $("#ext-search");
-      again.focus();
-      again.setSelectionRange(pos, pos);
-    });
-  }
+function wireExtensionCards() {
   $$("[data-ext-toggle]").forEach((el) =>
     el.addEventListener("click", () => {
       const on = el.classList.toggle("on");
@@ -1791,11 +1882,46 @@ function wireExtensions() {
     b.addEventListener("click", () => send({ cmd: "ext-remove", id: b.dataset.extRemove }))
   );
 }
+function wireExtensions() {
+  const search = $("#ext-search");
+  if (search) {
+    search.addEventListener("input", (e) => {
+      internalState.extensionsQuery = e.target.value;
+      const grid = $("#ext-grid");
+      if (grid) {
+        grid.innerHTML = extensionsGridHtml(internalState.extensionsQuery.toLowerCase());
+        wireExtensionCards();
+      }
+      const t = activeTab();
+      if (t && t.internal === "extensions") lastInternalSig = internalSignature(t);
+    });
+  }
+  wireExtensionCards();
+}
 
 function fmtBytes(n) {
   if (n < 1024) return n + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
   return (n / 1048576).toFixed(1) + " MB";
+}
+function dlRowKey(d) {
+  return [d.url || "", d.path || "", d.name || ""].join("\u0000");
+}
+function dlSubText(d) {
+  let sub;
+  if (d.status === "complete") sub = "Completed";
+  else if (d.status === "failed") sub = "Failed";
+  else if (d.status === "cancelled") sub = "Cancelled";
+  else if (d.paused) sub = "Paused" + (d.received ? " • " + fmtBytes(d.received) + (d.total ? " of " + fmtBytes(d.total) : "") : "");
+  else sub = d.received ? fmtBytes(d.received) + (d.total ? " of " + fmtBytes(d.total) + " (" + Math.min(100, Math.round((d.received / d.total) * 100)) + "%)" : "") : "Downloading\u2026";
+  return sub + (d.path ? " \u2022 " + d.path : "");
+}
+function dlButtonsHtml(d) {
+  if (d.status !== "downloading" || !d.path) return "";
+  const attrs = `data-dl-path="${esc(encodeURIComponent(JSON.stringify(d.path)))}" data-dl-url="${esc(d.url || "")}"`;
+  return d.paused
+    ? `<button class="dl-btn" title="Resume" data-dl-resume ${attrs}>\u25B6</button><button class="dl-btn" title="Cancel" data-dl-cancel ${attrs}>\u2715</button>`
+    : `<button class="dl-btn" title="Pause" data-dl-pause ${attrs}>\u275A\u275A</button><button class="dl-btn" title="Cancel" data-dl-cancel ${attrs}>\u2715</button>`;
 }
 function renderDownloads() {
   const dls = S.downloads || [];
@@ -1803,19 +1929,11 @@ function renderDownloads() {
     .slice()
     .reverse()
     .map((d) => {
-      const active = d.status === "downloading";
-      let sub;
-      if (d.status === "complete") sub = "Completed";
-      else if (d.status === "failed") sub = "Failed";
-      else if (d.status === "cancelled") sub = "Cancelled";
-      else if (d.paused) sub = "Paused" + (d.received ? " • " + fmtBytes(d.received) + (d.total ? " of " + fmtBytes(d.total) : "") : "");
-      else sub = d.received ? fmtBytes(d.received) + (d.total ? " of " + fmtBytes(d.total) + " (" + Math.min(100, Math.round((d.received / d.total) * 100)) + "%)" : "") : "Downloading\u2026";
-      const attrs = d.path ? `data-dl-path="${esc(encodeURIComponent(JSON.stringify(d.path)))}" data-dl-url="${esc(d.url || "")}"` : "";
-      const btns = active && d.path ? `<div class="dl-actions">${d.paused ? `<button class="dl-btn" title="Resume" data-dl-resume ${attrs}>\u25B6</button>` : `<button class="dl-btn" title="Pause" data-dl-pause ${attrs}>\u275A\u275A</button>`}<button class="dl-btn" title="Cancel" data-dl-cancel ${attrs}>\u2715</button></div>` : "";
-      return `<div class="list-row" ${d.path ? `data-dl-open="${esc(encodeURIComponent(JSON.stringify(d.path)))}"` : ""}>
+      const btns = dlButtonsHtml(d);
+      return `<div class="list-row dl-row" data-dl-key="${esc(encodeURIComponent(dlRowKey(d)))}" ${d.path ? `data-dl-open="${esc(encodeURIComponent(JSON.stringify(d.path)))}"` : ""}>
       ${icon("download", 20)}
       <div class="row-main"><div class="row-title">${esc(d.name)}</div>
-      <div class="row-sub">${esc(sub)}${d.path ? " \u2022 " + esc(d.path) : ""}</div></div>${btns}</div>`;
+      <div class="row-sub" data-dl-sub>${esc(dlSubText(d))}</div></div><div class="dl-actions" data-dl-actions>${btns}</div></div>`;
     })
     .join("");
   return `<div class="page-wrap">
@@ -1823,6 +1941,37 @@ function renderDownloads() {
     <div class="page-sub">Files you download in this browser. (Your real Chrome download history stays in Chrome.)</div>
     <div class="card">${rows || `<div class="empty-state">No downloads yet.<br>Downloads will appear here.</div>`}</div>
   </div>`;
+}
+// Progress updates stream in many times per second. Patching the existing
+// rows in place avoids rebuilding the whole Downloads page (and losing
+// hover/scroll/button focus) on every state push.
+function patchDownloadsPage() {
+  const card = $("#internal-content .card");
+  if (!card) return false;
+  const dls = (S.downloads || []).slice().reverse();
+  const rows = $$(".dl-row", card);
+  if (rows.length !== dls.length) return false;
+  for (let i = 0; i < dls.length; i++) {
+    if (rows[i].dataset.dlKey !== encodeURIComponent(dlRowKey(dls[i]))) return false;
+  }
+  for (let i = 0; i < dls.length; i++) {
+    const d = dls[i];
+    const row = rows[i];
+    const title = row.querySelector(".row-title");
+    if (title && title.textContent !== d.name) title.textContent = d.name;
+    const subEl = row.querySelector("[data-dl-sub]");
+    const sub = dlSubText(d);
+    if (subEl && subEl.textContent !== sub) subEl.textContent = sub;
+    const slot = row.querySelector("[data-dl-actions]");
+    if (slot) {
+      const bhtml = dlButtonsHtml(d);
+      if (slot._dlSig !== bhtml) {
+        slot._dlSig = bhtml;
+        if (slot.innerHTML !== bhtml) slot.innerHTML = bhtml;
+      }
+    }
+  }
+  return true;
 }
 
 const THEME_SWATCHES = ["#202124", "#000000", "#1a73e8", "#7b1fa2", "#00695c", "#c5221f", "#e37400", "#dee1e6", "#ffffff"];
@@ -1943,7 +2092,7 @@ function renderSettings() {
   const youInner = `<div class="set-card">
       <div class="set-banner">${bannerArt}</div>
       <div class="set-row">
-        ${p.avatar_url ? `<img class="set-avatar" src="${esc(p.avatar_url)}" alt="" onerror="this.remove()">` : `<span class="set-avatar">${esc((p.name || "Y").charAt(0).toUpperCase())}</span>`}
+        ${p.avatar_url ? `<img class="set-avatar" src="${esc(p.avatar_url)}" alt="" onerror="this.classList.add('fav-broken')">` : `<span class="set-avatar">${esc((p.name || "Y").charAt(0).toUpperCase())}</span>`}
         <div class="s-main"><div class="s-title set-name">${esc(p.name)}</div>
         <div class="s-sub">${esc(p.account_email || (S.sync_ok ? "Sync on — " + p.profile_source : "Sync unavailable — " + p.profile_source))}</div>
         <div class="s-sub set-path" title="${esc(p.profile_dir)}">${esc(p.profile_dir)}</div></div>
@@ -2382,8 +2531,9 @@ function buildSuggestions(query) {
   }
   for (const root of S.bookmarks || []) {
     for (const n of flattenBookmarks(root.children)) {
-      if (n.name.toLowerCase().includes(q) || n.url.toLowerCase().includes(q)) {
-        add({ kind: "bookmark", label: n.name, url: n.url, hint: hostOf(n.url) });
+      const bLabel = bookmarkLabel(n);
+      if (bLabel.toLowerCase().includes(q) || n.url.toLowerCase().includes(q)) {
+        add({ kind: "bookmark", label: bLabel, url: n.url, hint: hostOf(n.url) });
         if (out.length >= 9) break;
       }
     }
@@ -2399,6 +2549,7 @@ let suggestSeq = 0;
 let pendingSuggestId = 0;
 let pendingSuggestQ = "";
 let suggestTimer = 0;
+let omniBlurTimer = 0;
 let lastSugKey = "";
 function renderSuggestions() {
   const q = omniInput.value;
@@ -2424,14 +2575,15 @@ function renderSuggestions() {
       syncPopupExpanded();
     }
     $$("[data-sug]", omniDrop).forEach((row) => {
-      row.classList.toggle("selected", Number(row.dataset.sug) === omniSelected);
+      const selected = Number(row.dataset.sug) === omniSelected;
+      if (row.classList.contains("selected") !== selected) row.classList.toggle("selected", selected);
     });
     return;
   }
   lastSugKey = sugKey;
   omniDrop.innerHTML = omniSuggestions
     .map((sug, i) => `<div class="omni-row ${i === omniSelected ? "selected" : ""}" data-sug="${i}">
-      ${sug.kind === "search" || sug.kind === "live" ? icon("search", 16) : `<img src="${esc(faviconUrl(sug.url))}" alt="" onerror="this.remove()">`}
+      ${sug.kind === "search" || sug.kind === "live" ? icon("search", 16) : `<img src="${esc(faviconUrl(sug.url))}" alt="" onerror="this.classList.add('fav-broken')">`}
       <span class="omni-text">${esc(sug.label)}</span>
       <span class="omni-hint">${esc(sug.hint || "")}</span></div>`)
     .join("");
@@ -2461,8 +2613,10 @@ function sugUrl(row) {
   return sug ? sug.url : "";
 }
 function hideSuggestions() {
+  clearTimeout(omniBlurTimer);
+  omniBlurTimer = 0;
   ungateReveal(omniDrop);
-  omniDrop.hidden = true;
+  if (!omniDrop.hidden) omniDrop.hidden = true;
   omniSelected = -1;
   syncPopupExpanded();
   setStatus("");
@@ -2474,6 +2628,8 @@ function navigateTo(url) {
 }
 
 omniInput.addEventListener("focus", () => {
+  clearTimeout(omniBlurTimer);
+  omniBlurTimer = 0;
   send({ cmd: "omnibox-focus" });
   omniEditing = true;
   omniBox.classList.add("focused");
@@ -2499,8 +2655,9 @@ omniInput.addEventListener("blur", () => {
     omniDirty = false;
     send({ cmd: "omnibox-blur" });
   }
-  omniBox.classList.remove("focused");
-  setTimeout(hideSuggestions, 120);
+  if (omniBox.classList.contains("focused")) omniBox.classList.remove("focused");
+  clearTimeout(omniBlurTimer);
+  omniBlurTimer = setTimeout(hideSuggestions, 120);
   renderToolbar();
 });
 window.addEventListener("blur", () => { winBlurred = true; });
@@ -2778,7 +2935,10 @@ function updateTabSearchSelection() {
   const list = $("#tabsearch-list");
   if (!list) return;
   const rows = list.querySelectorAll(".ts-item");
-  rows.forEach((row, i) => row.classList.toggle("selected", i === tsSelected));
+  rows.forEach((row, i) => {
+    const selected = i === tsSelected;
+    if (row.classList.contains("selected") !== selected) row.classList.toggle("selected", selected);
+  });
   const sel = list.querySelector(".ts-item.selected");
   if (sel) sel.scrollIntoView({ block: "nearest" });
 }
@@ -2819,7 +2979,7 @@ function renderTabSearch() {
     row.innerHTML =
       (t.pinned
         ? `<svg class="ts-pin" viewBox="0 0 24 24"><path d="${PATHS.pin}"/></svg>`
-        : `<img src="${esc(faviconUrl(t.url || ""))}" alt="" onerror="this.remove()">`) +
+        : `<img src="${esc(faviconUrl(t.url || ""))}" alt="" onerror="this.classList.add('fav-broken')">`) +
       `<span class="ts-title">${esc(t.title || t.url || "New tab")}</span>` +
       `<span class="ts-url">${esc(tsHost(t.url || ""))}</span>`;
     const x = document.createElement("button");
@@ -3292,6 +3452,8 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "F5") { e.preventDefault(); send({ cmd: e.shiftKey ? "hard-reload" : "reload" }); }
 });
 
+let lastUiResizeW = window.innerWidth;
+let resizeMeasureQueued = false;
 window.addEventListener("resize", () => {
   // Do NOT close the popup here: opening one makes the host expand
   // this webview from strip to full-window, which fires a resize
@@ -3300,10 +3462,22 @@ window.addEventListener("resize", () => {
   // popup against its anchor instead (real window resizes keep it
   // attached; positions are clamped to the viewport).
   if (popupPosFn) requestAnimationFrame(popupPosFn);
-  requestAnimationFrame(() => {
-    measureBookmarkBar();
-    updateTabScrollButtons();
-  });
+  // Popup expand/collapse changes only the UI surface HEIGHT. Width-
+  // dependent layout (bookmark overflow, tab scroll arrows) does not
+  // change, so don't re-measure the whole bookmark bar on every
+  // menu open/close — only when the actual window width changes.
+  const w = window.innerWidth;
+  if (w !== lastUiResizeW) {
+    lastUiResizeW = w;
+    if (!resizeMeasureQueued) {
+      resizeMeasureQueued = true;
+      requestAnimationFrame(() => {
+        resizeMeasureQueued = false;
+        measureBookmarkBar();
+        updateTabScrollButtons();
+      });
+    }
+  }
 });
 
 /* ------------------------------------------------------------- mock (standalone preview) */
@@ -3453,7 +3627,7 @@ window.__chromeUi = {
     if (!p.hidden && popupPosFn) popupPosFn();
     for (const el of [...revealPendingEls]) {
       if (el.hidden) { ungateReveal(el); continue; }
-      el.style.visibility = "";
+      if (el.style.visibility !== "") el.style.visibility = "";
       revealPendingEls.delete(el);
       clearTimeout(el._revealTimer);
       el._revealTimer = 0;
