@@ -354,11 +354,16 @@ function flattenBookmarks(nodes, out) {
   }
   return out;
 }
+let bookmarkUrlSetCache = null;
+let bookmarkUrlSetRef = null;
 function allBookmarkUrls() {
+  if (bookmarkUrlSetRef === S.bookmarks && bookmarkUrlSetCache) return bookmarkUrlSetCache;
   const set = new Set();
   for (const root of S.bookmarks || []) {
     for (const n of flattenBookmarks(root.children)) set.add(n.url);
   }
+  bookmarkUrlSetCache = set;
+  bookmarkUrlSetRef = S.bookmarks;
   return set;
 }
 function isBookmarked(url) {
@@ -483,6 +488,35 @@ function armTabTooltip(el) {
   if (document.querySelector(".tab-dragging")) return;
   clearTimeout(tabTipTimer);
   tabTipTimer = setTimeout(() => showTabTooltip(el), 700);
+}
+// Background page WebViews stay suspended (controller hidden) so they
+// don't render every tab at full speed. Hovering or pressing a tab
+// pre-warms its hidden surface just before the click, keeping the
+// switch instant without paying the CPU cost of warm background tabs.
+let tabPrewarmTimer = 0;
+let tabPrewarmId = null;
+function prewarmTabNow(id) {
+  if (!S || id === S.activeTabId) return;
+  clearTimeout(tabPrewarmTimer);
+  tabPrewarmId = id;
+  send({ cmd: "prewarm-tab", id });
+}
+function queueTabPrewarm(id) {
+  if (!S || id === S.activeTabId) return;
+  clearTimeout(tabPrewarmTimer);
+  tabPrewarmId = id;
+  tabPrewarmTimer = setTimeout(() => {
+    if (tabPrewarmId === id && S && id !== S.activeTabId) send({ cmd: "prewarm-tab", id });
+  }, 45);
+}
+window.addEventListener("blur", () => {
+  if (tabPrewarmId != null) cancelTabPrewarm(tabPrewarmId);
+});
+function cancelTabPrewarm(id) {
+  if (tabPrewarmId !== id) return;
+  clearTimeout(tabPrewarmTimer);
+  tabPrewarmId = null;
+  if (!S || id !== S.activeTabId) send({ cmd: "cool-tab", id });
 }
 function ensureTabVisible(wrap, el) {
   if (!wrap || !el) return;
@@ -621,8 +655,8 @@ function renderTabs() {
     el.dataset.tipTitle = tab.title || "";
     el.dataset.tipUrl = tab.url || (tab.internal ? internalTitle(tab.internal) : "");
     el.dataset.tipFav = tab.url && !tab.internal ? faviconUrl(tab.url) : "";
-    el.addEventListener("mouseenter", () => armTabTooltip(el));
-    el.addEventListener("mouseleave", () => hideTabTooltip());
+    el.addEventListener("mouseenter", () => { armTabTooltip(el); queueTabPrewarm(tab.id); });
+    el.addEventListener("mouseleave", () => { hideTabTooltip(); cancelTabPrewarm(tab.id); });
     let fav;
     if (tab.loading) {
       fav = `<span class="tab-favicon"><span class="spinner"></span></span>`;
@@ -667,6 +701,7 @@ function renderTabs() {
     el.addEventListener("mousedown", (e) => {
       // Dragging from the close/audio button must never start a tab drag.
       el.draggable = !tab.pinned && !(e.target && e.target.closest && e.target.closest(".tab-close, .tab-audio"));
+      if (e.button === 0 && tab.id !== S.activeTabId) prewarmTabNow(tab.id);
     });
     el.addEventListener("dragstart", (e) => {
       hideTabTooltip();
@@ -951,7 +986,7 @@ function bookmarkBarItem(node) {
       }
     });
   } else {
-    const label = node.name && node.name !== node.url ? node.name : hostOf(node.url);
+    const label = bookmarkLabel(node);
     el.innerHTML = `<img src="${esc(faviconUrl(node.url))}" alt="" onerror="this.remove()"><span class="bb-label">${esc(shortLabel(label))}</span>`;
     el.title = label;
     el.addEventListener("click", (e) => {
@@ -972,6 +1007,14 @@ function bookmarkBarItem(node) {
 // fallback is the site/host name (google.com), not the link.
 function hostOf(url) {
   try { return new URL(url).hostname || url; } catch (e) { return url || ""; }
+}
+function bookmarkLabel(node) {
+  const name = node && node.name ? String(node.name).trim() : "";
+  const url = (node && node.url) || "";
+  // Never render a raw scheme URL as a bookmark label; fall back to
+  // the site host like Chrome does for untitled bookmarks.
+  if (name && name !== url && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(name)) return name;
+  return hostOf(url) || name || "";
 }
 function shortLabel(name) {
   return name && name.length > 42 ? name.slice(0, 42) + "…" : name || "";
@@ -1198,7 +1241,7 @@ function showFolderMenu(stack, anchorEl) {
     if (child.type === "folder") {
       html += `<div class="menu-item" data-action="folder-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}">${icon("folder", 18)}<span class="menu-label">${esc(child.name)}</span><span style="color:var(--text-dim)">${icon("chevronRight", 16)}</span></div>`;
     } else {
-      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.remove()"><span class="menu-label">${esc(child.name || hostOf(child.url))}</span></div>`;
+      html += `<div class="menu-item" data-action="bm-open" data-arg="${esc(encodeURIComponent(JSON.stringify(child)))}"><img src="${esc(faviconUrl(child.url))}" alt="" onerror="this.remove()"><span class="menu-label">${esc(bookmarkLabel(child))}</span></div>`;
     }
   }
   if (!(current.children || []).length) {
@@ -1627,7 +1670,7 @@ function bookmarkTreeHtml(nodes, depth, query) {
       if (query && !n.name.toLowerCase().includes(query) && !n.url.toLowerCase().includes(query)) continue;
       html += `<div class="list-row" style="padding-left:${20 + depth * 18}px" data-bm-url="${esc(n.url)}">
         <img class="fav" src="${esc(faviconUrl(n.url))}" alt="" onerror="this.remove()">
-        <div class="row-main"><div class="row-title">${esc(n.name || hostOf(n.url))}</div><div class="row-sub">${esc(n.url)}</div></div>
+        <div class="row-main"><div class="row-title">${esc(bookmarkLabel(n))}</div><div class="row-sub">${esc(n.url)}</div></div>
         <button class="row-btn" title="Delete bookmark" data-bm-delete="${esc(encodeURIComponent(JSON.stringify({ guid: n.guid || null, url: n.url, local: Boolean(n.local) })))}">${icon("trash", 18)}</button></div>`;
     }
   }

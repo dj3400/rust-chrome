@@ -982,6 +982,10 @@ mod imp {
         show_on_ui_loaded: bool,
         /// A page context menu is currently rendered in the active
         /// page surface.
+        /// Background tab currently pre-warmed behind the active page
+        /// (its HWND is visible but covered by the active page so its
+        /// compositor surface is ready before a click).
+        prewarm_id: Option<u64>,
         /// Last normal (non-maximized) window placement, physical
         /// outer rect; persisted so the next launch reopens where
         /// the window was closed, like Chrome.
@@ -2680,8 +2684,25 @@ mod imp {
                             tab.applied_visible = Some(true);
                         }
                     }
+                    // A pre-warmed page was already visible behind the
+                    // old tab; bring it above all sibling page surfaces
+                    // now that the outgoing one is hidden.
+                    if let Some(h) = tab.hwnd {
+                        unsafe {
+                            SetWindowPos(
+                                h as *mut std::ffi::c_void,
+                                std::ptr::null_mut(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0x0001 | 0x0002 | 0x0010,
+                            );
+                        }
+                    }
                 }
             }
+            self.prewarm_id = None;
         }
 
         fn push_state(&self) {
@@ -3212,6 +3233,63 @@ mod imp {
                 let _ = wv.focus();
             }
             Ok(true)
+        }
+
+        /// Wake a background tab's WebView2 controller while keeping its
+        /// HWND hidden, so its compositor surface is warm by the time
+        /// the user's click activates it. Background tabs otherwise keep
+        /// controller IsVisible(false) to avoid rendering every tab at
+        /// full speed (huge CPU/GPU cost, especially software rendering).
+        fn prewarm_tab(&mut self, id: u64) {
+            if id == self.active_id || self.prewarm_id == Some(id) {
+                return;
+            }
+            if let Some(old) = self.prewarm_id.take() {
+                self.cool_tab(old);
+            }
+            let active_hwnd = self
+                .tabs
+                .iter()
+                .find(|t| t.id == self.active_id)
+                .and_then(|t| t.hwnd);
+            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                if let (Some(wv), Some(h)) = (&t.webview, t.hwnd) {
+                    unsafe {
+                        let _ = wv.controller().SetIsVisible(true);
+                        // Show the target behind the active page (same
+                        // bounds, so it is completely covered). A merely
+                        // hidden HWND doesn't produce frames; showing it
+                        // underneath gives WebView2 a live surface while
+                        // the user still sees the outgoing page.
+                        if let Some(ah) = active_hwnd {
+                            SetWindowPos(
+                                h as *mut std::ffi::c_void,
+                                ah as *mut std::ffi::c_void,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0x0001 | 0x0002 | 0x0010 | 0x0040,
+                            );
+                        }
+                    }
+                    self.prewarm_id = Some(id);
+                }
+            }
+        }
+
+        fn cool_tab(&mut self, id: u64) {
+            if self.prewarm_id == Some(id) {
+                self.prewarm_id = None;
+            }
+            if id == self.active_id {
+                return;
+            }
+            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                if let Some(wv) = &t.webview {
+                    let _ = wv.set_visible(false);
+                }
+            }
         }
 
         /// Make `id` the active tab (layout, revive, focus, state,
@@ -4965,6 +5043,16 @@ mod imp {
                         self.activate_tab_by_id(id);
                     }
                 }
+                "prewarm-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        self.prewarm_tab(id);
+                    }
+                }
+                "cool-tab" => {
+                    if let Some(id) = value["id"].as_u64() {
+                        self.cool_tab(id);
+                    }
+                }
                 "omnibox-blur" => {
                     self.omni_editing = false;
                 }
@@ -6628,6 +6716,7 @@ mod imp {
             win_maximized_cached: local.window_maximized,
             win_dirty: false,
             page_menu_open: false,
+            prewarm_id: None,
             swallow_next_page_click: None,
             local,
             profile_dir: profile_dir.clone(),
