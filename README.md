@@ -1,6 +1,6 @@
-# Google Chrome, rewritten in Rust
+# Google Chrome Rust
 
-A rewrite of **Google Chrome** in Rust — from its Start Menu entry
+**Google Chrome Rust** is a Rust rewrite of **Google Chrome** — from its Start Menu entry
 (`Google Chrome.lnk`) outward: the launcher, a Chrome-identical browser
 UI, and live sync of your real Chrome profile. It started with the
 Start Menu entry:

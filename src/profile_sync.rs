@@ -1359,7 +1359,7 @@ pub fn read_base_snapshot(profile_dir: Option<&Path>) -> SyncSnapshot {
     let Some(profile_dir) = profile_dir else {
         return SyncSnapshot {
             profile: ProfileInfo {
-                name: "Rust Chrome".to_string(),
+                name: "Google Chrome Rust".to_string(),
                 account_email: String::new(),
                 avatar_url: "/avatar.png".to_string(),
                 theme_color: None,
@@ -1878,7 +1878,7 @@ mod tests {
     fn empty_profile_snapshot_is_valid() {
         let snap = build_snapshot(None, &LocalState::default());
         assert!(!snap.sync_ok);
-        assert!(snap.profile.name == "Rust Chrome");
+        assert!(snap.profile.name == "Google Chrome Rust");
     }
 
     #[test]

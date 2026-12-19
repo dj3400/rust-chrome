@@ -1,4 +1,4 @@
-//! RustChrome-Setup.exe — installer for "Google Chrome, rewritten in Rust".
+//! RustChrome-Setup.exe — installer for Google Chrome Rust (a Rust rewrite of Google Chrome).
 //!
 //! Embeds the `google-chrome.exe` payload (the workspace-root copy,
 //! baked in at build time with `include_bytes!` — build the main binary
@@ -126,7 +126,7 @@ fn do_work(uninstall: bool, quiet: bool, no_launch: bool) -> Result<(), String> 
         success(
             quiet,
             &format!(
-                "Rust Chrome uninstalled.\n\nThe original Google Chrome Start Menu shortcut has been restored.\n\nYour Rust browser data (profiles/cache/settings) was kept in:\n{}",
+                "Google Chrome Rust uninstalled.\n\nThe original Google Chrome Start Menu shortcut has been restored.\n\nYour Google Chrome Rust data (profiles/cache/settings) was kept in:\n{}",
                 dir.display()
             ),
         );
@@ -143,7 +143,7 @@ fn do_work(uninstall: bool, quiet: bool, no_launch: bool) -> Result<(), String> 
     success(
         quiet,
         &format!(
-            "Rust Chrome installed successfully.\n\nInstalled to:\n{}\n\nThe Start Menu \"Google Chrome\" shortcut now launches it (the original shortcut was backed up next to the shortcut as Google Chrome.lnk.original.bak).\n\nStart it anytime from the Start Menu as \"Google Chrome\".",
+            "Google Chrome Rust installed successfully.\n\nInstalled to:\n{}\n\nThe Start Menu \"Google Chrome\" shortcut now launches Google Chrome Rust (the original shortcut was backed up next to the shortcut as Google Chrome.lnk.original.bak).\n\nStart it anytime from the Start Menu as \"Google Chrome\".",
             dest_exe.display()
         ),
     );
@@ -153,14 +153,14 @@ fn do_work(uninstall: bool, quiet: bool, no_launch: bool) -> Result<(), String> 
 fn success(quiet: bool, msg: &str) {
     println!("{msg}");
     if !quiet {
-        message_box(msg, "Rust Chrome Setup", false);
+        message_box(msg, "Google Chrome Rust Setup", false);
     }
 }
 
 fn fail(quiet: bool, msg: &str) {
     eprintln!("{msg}");
     if !quiet {
-        message_box(msg, "Rust Chrome Setup — error", true);
+        message_box(msg, "Google Chrome Rust Setup — error", true);
     }
 }
 

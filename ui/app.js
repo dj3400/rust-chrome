@@ -381,7 +381,7 @@ function renderAll() {
   renderRestoreBubble();
   renderWindowControls();
   const tab = activeTab();
-  document.title = tab ? tab.title : "Google Chrome";
+  document.title = tab ? tab.title : "Google Chrome Rust";
 }
 
 /* Chrome's "Restore pages?" bubble (shown after the previous session
@@ -566,7 +566,10 @@ function renderTabs() {
       }
       const fav = el.querySelector(".tab-favicon");
       if (fav && tab.loading) {
-        if (!fav.querySelector(".spinner")) fav.innerHTML = `<span class="spinner"></span>`;
+        if (!fav.querySelector(".spinner")) {
+          el.dataset.fav = "";
+          fav.innerHTML = `<span class="spinner"></span>`;
+        }
       } else if (fav && tab.url && !tab.internal) {
         const wantFav = faviconUrl(tab.url);
         const img = fav.querySelector("img");
@@ -588,6 +591,14 @@ function renderTabs() {
               if (nimg.parentNode === fav) fav.innerHTML = icon("globe", 16);
             });
           }
+        }
+      } else if (fav) {
+        // Navigation finished without a URL (or to a non-web page):
+        // clear a leftover loading spinner / broken favicon instead of
+        // leaving it spinning forever.
+        if (el.dataset.fav !== "__globe__" || fav.querySelector(".spinner")) {
+          el.dataset.fav = "__globe__";
+          fav.innerHTML = icon("globe", 16);
         }
       }
     }
@@ -829,14 +840,19 @@ function renderToolbar() {
   const avatar = $("#profile-avatar");
   const initial = $("#profile-initial");
   const pic = (S.profile.name || "Y").charAt(0).toUpperCase();
-  if (S.profile.avatar_url) {
+  if (S.profile.avatar_url && avatar.dataset.failedSrc !== S.profile.avatar_url) {
     avatar.hidden = false;
     initial.hidden = true;
     // Only assign src when the URL actually changed: resetting it on
     // every renderAll reloaded/redecoded the image (visible flicker).
     if (avatar.dataset.loadedSrc !== S.profile.avatar_url) {
       avatar.dataset.loadedSrc = S.profile.avatar_url;
-      avatar.onerror = () => { avatar.hidden = true; initial.hidden = false; initial.textContent = pic; };
+      avatar.onerror = () => {
+        avatar.dataset.failedSrc = S.profile.avatar_url;
+        avatar.hidden = true;
+        initial.hidden = false;
+        initial.textContent = pic;
+      };
       avatar.src = S.profile.avatar_url;
     }
   } else {
@@ -904,7 +920,10 @@ function renderBookmarkBar() {
   for (const node of (root && root.children) || []) {
     wrap.appendChild(bookmarkBarItem(node));
   }
-  requestAnimationFrame(measureBookmarkBar);
+  // Measure synchronously in the same task as the DOM update: deferring
+  // to rAF let the browser paint one frame with every overflowing
+  // bookmark visible before the overflow items were hidden.
+  measureBookmarkBar();
 }
 
 function bookmarkBarItem(node) {
@@ -1074,6 +1093,15 @@ function ungateReveal(el) {
 }
 function armPopupReveal(el, apply) {
   popupPosFn = apply;
+  if (popupSentH === -1) {
+    // The UI layer is already full-window (e.g. switching from the main
+    // menu to History/folder/extension submenu). Nothing needs to
+    // expand, so don't hide the fresh menu waiting for a callback that
+    // will never arrive — that showed a blank 250 ms gap/flicker.
+    ungateReveal(el);
+    apply();
+    return;
+  }
   popupRevealPending = true;
   revealPendingEls.add(el);
   el.style.visibility = "hidden";
@@ -1441,6 +1469,7 @@ function renderInternal() {
   const ae = document.activeElement;
   const focusId = samePage && ae && page.contains(ae) ? ae.id : null;
   const selStart = ae && typeof ae.selectionStart === "number" ? ae.selectionStart : null;
+  const selEnd = ae && typeof ae.selectionEnd === "number" ? ae.selectionEnd : selStart;
   const c = $("#internal-content");
   switch (tab.internal) {
     case "incognito": c.innerHTML = renderIncognito(); break;
@@ -1460,7 +1489,7 @@ function renderInternal() {
     if (el) {
       el.focus();
       if (selStart !== null && el.setSelectionRange) {
-        try { el.setSelectionRange(selStart, selStart); } catch (e) {}
+        try { el.setSelectionRange(selStart, selEnd === null ? selStart : selEnd); } catch (e) {}
       }
     }
   }
@@ -1980,8 +2009,8 @@ function renderSettings() {
 
   /* ---- Default browser ---- */
   const defaultInner = `<div class="set-card">
-      ${row("Rust Chrome", "Make Rust Chrome the default browser", `<button class="set-btn-primary" id="set-def-btn">Make default</button>`)}
-      ${row("In Windows Settings, choose Rust Chrome under Default apps → Web browser.", "", "")}
+      ${row("Google Chrome Rust", "Make Google Chrome Rust the default browser", `<button class="set-btn-primary" id="set-def-btn">Make default</button>`)}
+      ${row("In Windows Settings, choose Google Chrome Rust under Default apps → Web browser.", "", "")}
     </div>`;
 
   /* ---- On startup ---- */
@@ -2023,7 +2052,7 @@ function renderSettings() {
   const bgOn = Boolean(p.background_mode);
   const systemInner = `<div class="set-card">
       ${row("Use hardware acceleration when available", hwOn ? "" : "Web pages use software rendering (slower, but works around GPU driver issues).", `<button type="button" class="switch ${hwOn ? "on" : ""}" id="set-hwaccel-toggle" role="switch" aria-checked="${hwOn}" aria-label="Use hardware acceleration when available"></button>`)}
-      ${row("Continue running background apps when Rust Chrome is closed", bgOn ? "Closing the window hides Rust Chrome instead of quitting it. Relaunch Rust Chrome to bring the window back." : "", `<button type="button" class="switch ${bgOn ? "on" : ""}" id="set-bg-toggle" role="switch" aria-checked="${bgOn}" aria-label="Continue running background apps when Rust Chrome is closed"></button>`)}
+      ${row("Continue running background apps when Google Chrome Rust is closed", bgOn ? "Closing the window hides Google Chrome Rust instead of quitting it. Relaunch Google Chrome Rust to bring the window back." : "", `<button type="button" class="switch ${bgOn ? "on" : ""}" id="set-bg-toggle" role="switch" aria-checked="${bgOn}" aria-label="Continue running background apps when Google Chrome Rust is closed"></button>`)}
       ${row("Open your computer's system settings", "", extIco, `data-open-path="ms-settings:"`)}
     </div>`;
 
@@ -2036,9 +2065,9 @@ function renderSettings() {
   /* ---- About ---- */
   const aboutInner = `<div class="set-card"><div class="set-about">
       ${chromeLogoSvg(56)}
-      <div class="set-about-title">Rust Chrome</div>
+      <div class="set-about-title">Google Chrome Rust</div>
       <div class="s-sub">Version ${esc(S.appVersion || "—")}</div>
-      <div class="s-sub" style="max-width:460px;margin:14px auto 4px;line-height:1.55">Google Chrome, rewritten in Rust. Your profile, bookmarks, history and extensions sync from Google Chrome; the page engine is WebView2 (Chromium).</div>
+      <div class="s-sub" style="max-width:460px;margin:14px auto 4px;line-height:1.55">Google Chrome Rust is a Rust rewrite of Google Chrome. Your profile, bookmarks, history and extensions sync from Google Chrome; the page engine is WebView2 (Chromium).</div>
       <div class="set-about-btns">
         <button class="set-btn-primary" id="set-about-btn">Open on GitHub</button>
         <button class="set-btn" data-open-url="https://github.com/dj3400/rust-chrome/releases">Release notes</button>
@@ -2318,6 +2347,7 @@ let suggestSeq = 0;
 let pendingSuggestId = 0;
 let pendingSuggestQ = "";
 let suggestTimer = 0;
+let lastSugKey = "";
 function renderSuggestions() {
   const q = omniInput.value;
   omniSuggestions = buildSuggestions(q);
@@ -2331,6 +2361,22 @@ function renderSuggestions() {
     }
   }
   if (omniSelected >= omniSuggestions.length) omniSelected = -1;
+  const sugKey = JSON.stringify(omniSuggestions);
+  if (sugKey === lastSugKey && omniDrop.children.length === omniSuggestions.length) {
+    // Arrow-key navigation and repeated renders with the same list only
+    // move the highlight. Rebuilding innerHTML here re-decoded every
+    // favicon and dimmed/flickered the whole dropdown on each keypress.
+    if (omniDrop.hidden) {
+      omniDrop.hidden = false;
+      gateUntilExpanded(omniDrop);
+      syncPopupExpanded();
+    }
+    $$("[data-sug]", omniDrop).forEach((row) => {
+      row.classList.toggle("selected", Number(row.dataset.sug) === omniSelected);
+    });
+    return;
+  }
+  lastSugKey = sugKey;
   omniDrop.innerHTML = omniSuggestions
     .map((sug, i) => `<div class="omni-row ${i === omniSelected ? "selected" : ""}" data-sug="${i}">
       ${sug.kind === "search" || sug.kind === "live" ? icon("search", 16) : `<img src="${esc(faviconUrl(sug.url))}" alt="" onerror="this.remove()">`}
@@ -2675,6 +2721,15 @@ function tsClosedFiltered() {
 function tsClosedShown() {
   return tsClosedFiltered().slice(0, 8);
 }
+let lastTabSearchSig = "";
+function updateTabSearchSelection() {
+  const list = $("#tabsearch-list");
+  if (!list) return;
+  const rows = list.querySelectorAll(".ts-item");
+  rows.forEach((row, i) => row.classList.toggle("selected", i === tsSelected));
+  const sel = list.querySelector(".ts-item.selected");
+  if (sel) sel.scrollIntoView({ block: "nearest" });
+}
 function renderTabSearch() {
   const list = $("#tabsearch-list");
   if (!list) return;
@@ -2683,6 +2738,20 @@ function renderTabSearch() {
   const closedShown = closedAll.slice(0, 8);
   const total = items.length + closedShown.length;
   if (tsSelected >= total) tsSelected = Math.max(0, total - 1);
+  // State pushes (loading/title/audio changes) call renderAll often;
+  // rebuilding the list each time re-decoded favicons and could land
+  // under the cursor / reset the hover highlight. Only rebuild when
+  // the displayed rows actually change; selection moves patch classes.
+  const sig = JSON.stringify([
+    $("#tabsearch-input").value || "",
+    items.map((t) => [t.id, t.title, t.url, t.pinned, t.id === S.activeTabId]),
+    closedShown.map(({ e, idx }) => [idx, closedEntriesSig(), e.count, e.tabs]),
+  ]);
+  if (sig === lastTabSearchSig && list.children.length) {
+    updateTabSearchSelection();
+    return;
+  }
+  lastTabSearchSig = sig;
   list.innerHTML = "";
   if (!total) {
     const d = document.createElement("div");
@@ -2716,7 +2785,7 @@ function renderTabSearch() {
       closeTabSearch();
     });
     row.addEventListener("mouseenter", () => {
-      if (tsSelected !== i) { tsSelected = i; renderTabSearch(); }
+      if (tsSelected !== i) { tsSelected = i; updateTabSearchSelection(); }
     });
     list.appendChild(row);
   });
@@ -2744,7 +2813,7 @@ function renderTabSearch() {
         closeTabSearch();
       });
       row.addEventListener("mouseenter", () => {
-        if (tsSelected !== sel) { tsSelected = sel; renderTabSearch(); }
+        if (tsSelected !== sel) { tsSelected = sel; updateTabSearchSelection(); }
       });
       list.appendChild(row);
     });
@@ -2802,11 +2871,11 @@ $("#tabsearch-input").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") {
     e.preventDefault();
     tsSelected = Math.min(Math.max(0, total - 1), tsSelected + 1);
-    renderTabSearch();
+    updateTabSearchSelection();
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
     tsSelected = Math.max(0, tsSelected - 1);
-    renderTabSearch();
+    updateTabSearchSelection();
   } else if (e.key === "Enter") {
     if (tsSelected < openItems.length) {
       const t = openItems[tsSelected];
@@ -3179,7 +3248,10 @@ window.addEventListener("resize", () => {
   // popup against its anchor instead (real window resizes keep it
   // attached; positions are clamped to the viewport).
   if (popupPosFn) requestAnimationFrame(popupPosFn);
-  requestAnimationFrame(measureBookmarkBar);
+  requestAnimationFrame(() => {
+    measureBookmarkBar();
+    updateTabScrollButtons();
+  });
 });
 
 /* ------------------------------------------------------------- mock (standalone preview) */

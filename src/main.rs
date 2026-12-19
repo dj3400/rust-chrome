@@ -50,10 +50,10 @@ const ORIGINAL_ARGUMENTS: &str = "--source-shortcut-location=start-menu";
 const DESCRIPTION: &str = "Access the Internet";
 
 const HELP: &str = "\
-google-chrome (Rust) — rewrite of the 'Google Chrome' Start Menu shortcut
+Google Chrome Rust — a Rust rewrite of Google Chrome
 
 USAGE
-  google-chrome [URL...]             Open the Rust Chrome browser UI
+  google-chrome [URL...]             Open the Google Chrome Rust browser UI
                                      (Chrome-identical tab strip/omnibox/
                                      bookmark bar, synced with your real
                                      Chrome profile's bookmarks, history
@@ -670,7 +670,7 @@ fn do_install(
     }
 
     let backup_path = write_shortcut(&lnk_path, &exe, chrome.as_deref(), backup)?;
-    println!("Installed the Rust 'Google Chrome' Start Menu shortcut.");
+    println!("Installed the Google Chrome Rust Start Menu shortcut.");
     println!("Shortcut: {}", lnk_path.display());
     println!("Target:   {}", exe.display());
     match &chrome {
@@ -698,7 +698,7 @@ fn do_restore(
     let lnk_path = lnk_path.unwrap_or_else(default_lnk_path);
     let chrome = find_real_chrome(chrome_override)?;
     let backup_path = write_shortcut(&lnk_path, &chrome, Some(&chrome), backup)?;
-    println!("Restored the original 'Google Chrome' Start Menu shortcut.");
+    println!("Restored the original Google Chrome Start Menu shortcut.");
     println!("Shortcut:    {}", lnk_path.display());
     println!("Target:      {}", chrome.display());
     println!("Arguments:   {}", ORIGINAL_ARGUMENTS);
@@ -814,7 +814,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             if dry || real_chrome || ui_disabled {
                 return do_launch(&cli.forwarded, chrome_path.as_deref(), dry);
             }
-            // Default: open the Rust Chrome UI. Non-flag arguments are
+            // Default: open the Google Chrome Rust UI. Non-flag arguments are
             // initial tabs; Chrome switches baked into the shortcut
             // (e.g. --source-shortcut-location=start-menu) are not URLs.
             let initial_urls: Vec<String> = cli
@@ -826,7 +826,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             match browser::run(initial_urls) {
                 Ok(()) => Ok(0),
                 Err(e) => {
-                    eprintln!("warning: Rust Chrome UI failed ({e}); launching real Chrome instead");
+                    eprintln!("warning: Google Chrome Rust UI failed ({e}); launching real Chrome instead");
                     do_launch(&cli.forwarded, chrome_path.as_deref(), false)
                 }
             }

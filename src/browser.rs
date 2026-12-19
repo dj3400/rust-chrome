@@ -1,4 +1,4 @@
-//! The Rust Chrome browser window: a frameless tao window whose top strip
+//! The Google Chrome Rust browser window: a frameless tao window whose top strip
 //! is a WebView2 surface rendering the Chrome-style UI (`ui/`, served over
 //! the `app://` custom protocol), with one WebView2 page surface per tab
 //! below it. Internal pages (New Tab, History, Bookmarks, Extensions,
@@ -14,7 +14,7 @@
 
 #[cfg(not(windows))]
 pub fn run(_initial_urls: Vec<String>) -> Result<(), String> {
-    Err("the Rust Chrome UI currently requires Windows (WebView2)".to_string())
+    Err("the Google Chrome Rust UI currently requires Windows (WebView2)".to_string())
 }
 
 #[cfg(windows)]
@@ -687,7 +687,7 @@ mod imp {
               bar.setAttribute('style', 'position:relative;z-index:99999;display:flex;align-items:center;gap:12px;padding:10px 16px;background:#202124;color:#e8eaed;font:13px Roboto,Arial,sans-serif;border-bottom:1px solid #3c4043');
               const txt = document.createElement('div');
               txt.setAttribute('style', 'flex:1;line-height:1.45');
-              txt.textContent = 'YouTube is showing its empty first-visit home. Sign in to Google once in RustChrome and your home feed will load here. (Real Chrome carries your sign-in over automatically; RustChrome cannot import it.)';
+              txt.textContent = 'YouTube is showing its empty first-visit home. Sign in to Google once in Google Chrome Rust and your home feed will load here. (Real Chrome carries your sign-in over automatically; Google Chrome Rust cannot import it.)';
               const b1 = document.createElement('button');
               b1.textContent = 'Sign in';
               b1.setAttribute('style', 'background:#1a73e8;color:#fff;border:0;border-radius:4px;padding:7px 16px;font:500 13px Roboto,Arial,sans-serif;cursor:pointer');
@@ -975,6 +975,11 @@ mod imp {
         ui_applied_rect: Option<(i32, i32, i32, i32)>,
         ui_applied_visible: Option<bool>,
         ui_applied_dsf: f64,
+        /// Startup creates the window hidden so the user never sees an
+        /// empty/unpainted UI strip or a white flash before WebView2 has
+        /// rendered the first state; UiLoaded reveals it. Cleared as soon
+        /// as the window has been shown or deliberately hidden to tray.
+        show_on_ui_loaded: bool,
         /// A page context menu is currently rendered in the active
         /// page surface.
         /// Last normal (non-maximized) window placement, physical
@@ -2887,7 +2892,7 @@ mod imp {
             if let Ok(updater) = controls.DisplayUpdater() {
                 if let Ok(props) = updater.MusicProperties() {
                     let _ = props.SetTitle(&windows_core::HSTRING::from(title.as_str()));
-                    let _ = props.SetArtist(&windows_core::HSTRING::from("RustChrome"));
+                    let _ = props.SetArtist(&windows_core::HSTRING::from("Google Chrome Rust"));
                 }
                 let _ = updater.Update();
             }
@@ -5159,6 +5164,7 @@ mod imp {
                     // first, and honour background mode instead of exiting.
                     self.flush_local_state();
                     if self.local.background_mode.unwrap_or(false) {
+                        self.show_on_ui_loaded = false;
                         self.window.set_visible(false);
                         return Ok(false);
                     }
@@ -6501,8 +6507,9 @@ mod imp {
         }
 
         let window = WindowBuilder::new()
-            .with_title("Google Chrome")
+            .with_title("Google Chrome Rust")
             .with_background_color((32, 33, 36, 255))
+            .with_visible(false)
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1366.0, 840.0))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0))
@@ -6589,6 +6596,7 @@ mod imp {
             ui_applied_rect: None,
             ui_applied_visible: None,
             ui_applied_dsf: 0.0,
+            show_on_ui_loaded: true,
             win_rect_phys: local.window_rect.map(|r| (r[0], r[1], r[2], r[3])),
             win_maximized_cached: local.window_maximized,
             win_dirty: false,
@@ -7137,9 +7145,10 @@ mod imp {
                     app.flush_local_state();
                     if app.local.background_mode.unwrap_or(false) {
                         // Keep running in the background (like Chrome's
-                        // background apps mode); relaunching Rust Chrome
+                        // background apps mode); relaunching Google Chrome Rust
                         // unhides the window via the single-instance
                         // event. The sync thread keeps profile data fresh.
+                        app.show_on_ui_loaded = false;
                         app.window.set_visible(false);
                     } else {
                         *control_flow = ControlFlow::Exit;
@@ -7354,6 +7363,12 @@ mod imp {
                     *app.last_push_sig.borrow_mut() = String::new();
                     app.last_sent_snap_ver.set(0);
                     app.push_state();
+                    if app.show_on_ui_loaded {
+                        app.show_on_ui_loaded = false;
+                        app.window.set_visible(true);
+                        app.layout();
+                        app.window.set_focus();
+                    }
                 }
                 Event::UserEvent(UserEvent::Ipc(body)) => {
                     set_phase(PHASE_IPC);
@@ -7821,6 +7836,7 @@ mod imp {
                     if app.window.is_minimized() {
                         app.window.set_minimized(false);
                     }
+                    app.show_on_ui_loaded = false;
                     app.window.set_visible(true);
                     app.window.set_focus();
                     app.layout();
