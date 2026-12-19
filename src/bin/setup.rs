@@ -143,7 +143,7 @@ fn do_work(uninstall: bool, quiet: bool, no_launch: bool) -> Result<(), String> 
     success(
         quiet,
         &format!(
-            "Google Chrome Rust installed successfully.\n\nInstalled to:\n{}\n\nThe Start Menu \"Google Chrome\" shortcut now launches Google Chrome Rust (the original shortcut was backed up next to the shortcut as Google Chrome.lnk.original.bak).\n\nStart it anytime from the Start Menu as \"Google Chrome\".",
+            "Google Chrome Rust installed successfully.\n\nInstalled to:\n{}\n\nThe Start Menu \"Google Chrome Rust\" shortcut now launches it (the original Chrome shortcut was kept/restored separately).\n\nStart it anytime from the Start Menu as \"Google Chrome Rust\".",
             dest_exe.display()
         ),
     );

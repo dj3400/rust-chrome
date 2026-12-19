@@ -81,7 +81,7 @@ USAGE
 OPTIONS (for --install / --restore / --verify)
   --lnk-path <path>    Shortcut file to write/read.
                        Default: %ProgramData%\\Microsoft\\Windows\\
-                       Start Menu\\Programs\\Google Chrome.lnk
+                       Start Menu\\Programs\\Google Chrome Rust.lnk
   --chrome-path <path> Real chrome.exe to use (icon/working dir/restore).
                        Default: $CHROME_PATH, registry App Paths, then
                        %ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe
@@ -404,12 +404,72 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn default_lnk_path() -> PathBuf {
+const APP_SHORTCUT_NAME: &str = "Google Chrome Rust.lnk";
+const LEGACY_SHORTCUT_NAME: &str = "Google Chrome.lnk";
+
+fn start_menu_programs_dir() -> PathBuf {
     let base: OsString = env::var_os("ProgramData")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| OsString::from(r"C:\ProgramData"));
-    PathBuf::from(base)
-        .join(r"Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk")
+    PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs")
+}
+
+fn default_lnk_path() -> PathBuf {
+    start_menu_programs_dir().join(APP_SHORTCUT_NAME)
+}
+
+fn legacy_lnk_path() -> PathBuf {
+    start_menu_programs_dir().join(LEGACY_SHORTCUT_NAME)
+}
+
+fn shortcut_target(path: &Path) -> Option<String> {
+    lnk::read_and_parse(path).ok().map(|p| p.target_path)
+}
+
+/// True when a shortcut points at our launcher (either the currently
+/// running copy or the installed copy under %LOCALAPPDATA%\RustChrome).
+fn is_rustchrome_target(target: &str, exe: &Path) -> bool {
+    if same_path(Path::new(target), exe) {
+        return true;
+    }
+    let norm = target.replace('/', "\\");
+    norm.to_ascii_lowercase().ends_with(r"\rustchrome\google-chrome.exe")
+}
+
+/// Rename pinned taskbar shortcuts that point at our launcher so the
+/// taskbar label reads "Google Chrome Rust" instead of the shortcut
+/// filename ("google-chrome" / "Google Chrome").
+fn migrate_pinned_shortcuts(exe: &Path) {
+    let Some(appdata) = env::var_os("APPDATA") else { return };
+    let dir = PathBuf::from(appdata)
+        .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_lnk = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false);
+        if !is_lnk {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem.eq_ignore_ascii_case("Google Chrome Rust") {
+            continue;
+        }
+        let Some(target) = shortcut_target(&path) else { continue };
+        if !is_rustchrome_target(&target, exe) {
+            continue;
+        }
+        let dest = dir.join(APP_SHORTCUT_NAME);
+        if dest.exists() {
+            let _ = std::fs::remove_file(&path);
+            println!("Removed duplicate pinned shortcut: {}", path.display());
+        } else if std::fs::rename(&path, &dest).is_ok() {
+            println!("Renamed pinned shortcut: {} -> {}", path.display(), dest.display());
+        }
+    }
 }
 
 /// Make an existing file's path absolute (resolving `.`/`..` and symlinks
@@ -669,7 +729,23 @@ fn do_install(
         }
     }
 
+    let using_default = lnk_path == default_lnk_path();
     let backup_path = write_shortcut(&lnk_path, &exe, chrome.as_deref(), backup)?;
+    if using_default {
+        // Migration from the old "Google Chrome.lnk" install: if that
+        // shortcut launched our launcher, remove it so the Start Menu
+        // doesn't keep a second entry whose taskbar label is
+        // "Google Chrome". If it still belongs to real Chrome, leave it.
+        let legacy = legacy_lnk_path();
+        if legacy.exists() {
+            if let Some(target) = shortcut_target(&legacy) {
+                if is_rustchrome_target(&target, &exe) {
+                    let _ = std::fs::remove_file(&legacy);
+                }
+            }
+        }
+        migrate_pinned_shortcuts(&exe);
+    }
     println!("Installed the Google Chrome Rust Start Menu shortcut.");
     println!("Shortcut: {}", lnk_path.display());
     println!("Target:   {}", exe.display());
@@ -697,6 +773,27 @@ fn do_restore(
 ) -> Result<i32, String> {
     let lnk_path = lnk_path.unwrap_or_else(default_lnk_path);
     let chrome = find_real_chrome(chrome_override)?;
+    if lnk_path == default_lnk_path() {
+        // Uninstall: restore the original Start Menu "Google Chrome"
+        // shortcut and remove our "Google Chrome Rust" shortcut.
+        let legacy = legacy_lnk_path();
+        if !legacy.exists() {
+            let mut bak = legacy.as_os_str().to_os_string();
+            bak.push(".bak");
+            let bak = PathBuf::from(bak);
+            if !(bak.exists() && std::fs::copy(&bak, &legacy).is_ok()) {
+                write_shortcut(&legacy, &chrome, Some(&chrome), false)?;
+            }
+        }
+        if lnk_path.exists() {
+            let _ = std::fs::remove_file(&lnk_path);
+        }
+        println!("Restored the original Google Chrome Start Menu shortcut.");
+        println!("Removed:     {}", lnk_path.display());
+        println!("Shortcut:    {}", legacy.display());
+        println!("Target:      {}", chrome.display());
+        return Ok(0);
+    }
     let backup_path = write_shortcut(&lnk_path, &chrome, Some(&chrome), backup)?;
     println!("Restored the original Google Chrome Start Menu shortcut.");
     println!("Shortcut:    {}", lnk_path.display());
