@@ -1199,25 +1199,45 @@ let popupRevealPending = false;
 // collapse->expand flicker cycle.
 let popupExpandedDesired = false;
 let popupSyncQueued = false;
-let popupSentH = 0; // 0 = collapsed, -1 = full window, >0 = bounded css px from top
-function popupFitsViewport(el) {
-  if (!el || el.hidden) return false;
-  if (el.id === "menu-popup") {
-    // Menus want the full window. While the surface is still just the
-    // chrome strip, CSS max-height calc(100vh - 24px) shrinks the menu to
-    // ~68px, which would falsely "fit" the strip and paint a clipped
-    // stub before the host expands. Require both the full-window host
-    // request AND an actual viewport taller than the chrome strip (the
-    // onPopupExpanded eval can race the webview's resize event).
-    const tab = activeTab();
-    const internalFull = Boolean(tab && tab.internal);
-    if (!internalFull) {
-      const chromeH = 92 + (S && S.bookmarkBarVisible ? 30 : 0);
-      if (popupSentH !== -1 || window.innerHeight <= chromeH + 2) return false;
-    }
+let popupSentH = 0; // 0 = collapsed, -1 = full menu, >0 = overlay bottom (legacy bookkeeping)
+let popupRegionSig = "";
+// Overlay elements painted by the UI surface outside the chrome strip.
+// The host UI webview is permanently full-window but clipped with a
+// Win32 region to the strip union these rectangles. That means popups
+// no longer resize/expand a transparent overlay over the page surface.
+const POPUP_REGION_IDS = [
+  "menu-popup",
+  "omni-dropdown",
+  "find-bar",
+  "tabsearch-popup",
+  "tab-tooltip",
+  "restore-bubble",
+  "statusbar",
+];
+function collectPopupRegionRects() {
+  const rects = [];
+  for (const id of POPUP_REGION_IDS) {
+    const el = document.getElementById(id);
+    if (!el || el.hidden) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    rects.push([
+      Math.round(r.left * 100) / 100,
+      Math.round(r.top * 100) / 100,
+      Math.round(r.width * 100) / 100,
+      Math.round(r.height * 100) / 100,
+    ]);
   }
-  const r = el.getBoundingClientRect();
-  return r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5;
+  return rects;
+}
+function popupFitsViewport(el) {
+  // The UI viewport is always the full window height; there is no
+  // resize handshake to wait for anymore. Overlay visibility is only
+  // limited by the host window region, which is updated from the
+  // popup region IPC in the same turn the popup is shown.
+  return Boolean(el && !el.hidden);
 }
 function syncPopupExpanded() {
   if (popupSyncQueued) return;
@@ -1228,20 +1248,12 @@ function syncPopupExpanded() {
     const ddOpen = !document.getElementById("omni-dropdown").hidden;
     const fbOpen = !document.getElementById("find-bar").hidden;
     const chromeH = 92 + (S && S.bookmarkBarVisible ? 30 : 0);
-    // Menus may extend anywhere: full window. The suggestions
-    // dropdown, find bar, tab search and tooltip only need enough
-    // height to show their own bottom edge (+8px margin). Measuring
-    // the real rect avoids clipping (old chromeH+offsetHeight math
-    // was off by the toolbar/dropdown offset) and shrinking the UI
-    // surface below the chrome strip. If the popup already fits in
-    // the strip (tab hover card), no host expansion is needed.
+    // Legacy want value retained for onPopupCollapsed/state mirrors and
+    // host ui_expanded (whether chrome popups are open).
     let want = 0;
     if (menuOpen) {
       want = -1;
     } else {
-      // All open popups must be fully inside the expanded slice: use
-      // the maximum bottom, not the first match in a priority chain
-      // (find bar + omnibox dropdown otherwise clipped the find bar).
       const bottoms = [];
       if (ddOpen) bottoms.push(Math.ceil(omniDrop.getBoundingClientRect().bottom + 8));
       if (tsOpen) bottoms.push(Math.ceil($("#tabsearch-popup").getBoundingClientRect().bottom + 8));
@@ -1252,20 +1264,14 @@ function syncPopupExpanded() {
       if (bottoms.length) want = Math.max(...bottoms);
     }
     if (want > 0 && want <= chromeH) want = 0;
-    const activeInternal = Boolean(activeTab() && activeTab().internal);
-    if (activeInternal && popupSentH === 0) {
-      // On internal pages the UI surface is already full-window; no
-      // host expand/collapse round-trip is needed (it used to call
-      // apply_surface_rect + raise on every omnibox focus).
-      return;
-    }
-    if (want !== popupSentH) {
-      popupSentH = want;
-      popupExpandedDesired = want !== 0;
-      if (want === 0) send({ cmd: "popup-closed" });
-      else if (want < 0) send({ cmd: "popup-open" });
-      else send({ cmd: "popup-open", h: want });
-    }
+    const expanded = want !== 0;
+    const rects = collectPopupRegionRects();
+    const sig = JSON.stringify(rects) + "|" + (expanded ? "1" : "0");
+    popupSentH = want;
+    popupExpandedDesired = expanded;
+    if (sig === popupRegionSig) return;
+    popupRegionSig = sig;
+    send({ cmd: "popup-region", expanded, h: want, rects });
   });
 }
 /* Reveal gating for every popup that extends below the chrome
@@ -3985,6 +3991,7 @@ window.__chromeUi = {
   onPopupCollapsed() {
     popupSentH = 0;
     popupExpandedDesired = false;
+    popupRegionSig = "";
     hideTabTooltip();
     if (!$("#menu-popup").hidden) closePopup();
     if (!omniDrop.hidden) hideSuggestions();

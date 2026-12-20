@@ -876,6 +876,13 @@ mod imp {
         ExtScrollTimeout(u64),
         ExtRecreateNow,
         IdleTick,
+        /// Hide the previous web page kept visible behind the active page
+        /// until the new page surface has actually been presented.
+        SweepSurfaces,
+        /// Delayed reveal of a web->internal tab switch: the UI surface
+        /// has had time to paint the full-window internal DOM while the
+        /// strip-clipped UI stayed above the outgoing web page backdrop.
+        RevealInternal { id: u64, gen: u64 },
         ShowMainWindow,
         /// SMTC media key / OS media overlay play-pause press.
         MediaToggle,
@@ -1018,6 +1025,22 @@ mod imp {
         ui_applied_rect: Option<(i32, i32, i32, i32)>,
         ui_applied_visible: Option<bool>,
         ui_applied_dsf: f64,
+        /// Overlay rectangles (CSS px in the UI viewport: left, top,
+        /// width, height) currently painted by chrome popups. The UI
+        /// webview is permanently full-window and clipped with
+        /// SetWindowRgn to the chrome strip union these rectangles, so
+        /// opening/closing popups never resizes a transparent overlay
+        /// over the page.
+        ui_overlay_rects_css: Vec<(f64, f64, f64, f64)>,
+        /// Cache key of the last UI window region successfully applied.
+        ui_region_key: Option<String>,
+        /// Active internal tab waiting for the UI to confirm it painted
+        /// the internal DOM before the UI window region is expanded to
+        /// full-window. While set, the outgoing web page stays visible
+        /// behind the strip-clipped UI.
+        internal_reveal_pending: Option<u64>,
+        /// Generation counter invalidating stale delayed-reveal timers.
+        internal_reveal_gen: u64,
         /// Startup creates the window hidden so the user never sees an
         /// empty/unpainted UI strip or a white flash before WebView2 has
         /// rendered the first state; UiLoaded reveals it. Cleared as soon
@@ -1029,6 +1052,24 @@ mod imp {
         /// (its HWND is visible but covered by the active page so its
         /// compositor surface is ready before a click).
         prewarm_id: Option<u64>,
+        /// Last active web tab id seen by layout; when it changes the
+        /// previous web page is kept visible underneath the new one for
+        /// a short grace window so no frame is ever presented with zero
+        /// page surfaces (WebView2 visibility/paint is asynchronous).
+        last_active_web: Option<u64>,
+        outgoing_keep_id: Option<u64>,
+        outgoing_keep_until_ms: u64,
+        /// True while switching from an internal page to a web page:
+        /// hold the full-window UI region until the web page has painted
+        /// behind it, then shrink to the strip (no blank/dark frame).
+        prev_active_internal: bool,
+        web_shrink_pending: bool,
+        web_shrink_at_ms: u64,
+        /// A state push arrived while the full-window UI was still
+        /// covering an internal->web transition; it is sent once the
+        /// region has shrunk to the strip so the UI never paints an
+        /// empty full-window body (dark flash) during the hold.
+        state_push_deferred: std::cell::Cell<bool>,
         /// True while the startup window should be shown maximized. We
         /// must not call set_maximized(true) before WebView2/UI is ready:
         /// tao implements it with ShowWindow(SW_MAXIMIZE), which would
@@ -1222,6 +1263,23 @@ mod imp {
         fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
         fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        ) -> *mut std::ffi::c_void;
+        fn CombineRgn(
+            hrgn_dst: *mut std::ffi::c_void,
+            hrgn_src1: *mut std::ffi::c_void,
+            hrgn_src2: *mut std::ffi::c_void,
+            i_mode: i32,
+        ) -> i32;
+        fn DeleteObject(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
@@ -1229,7 +1287,6 @@ mod imp {
         fn GetWindow(hwnd: *mut std::ffi::c_void, u_cmd: u32) -> *mut std::ffi::c_void;
         fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
         fn GetClassNameW(hwnd: *mut std::ffi::c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
-        fn GetClientRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
         fn ClientToScreen(hwnd: *mut std::ffi::c_void, lp_point: *mut std::ffi::c_void) -> i32;
         fn GetCursorPos(lp_point: *mut std::ffi::c_void) -> i32;
         fn ScreenToClient(hwnd: *mut std::ffi::c_void, lp_point: *mut std::ffi::c_void) -> i32;
@@ -1248,6 +1305,11 @@ mod imp {
             h_mem: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
         fn CloseClipboard() -> i32;
+        fn SetWindowRgn(
+            hwnd: *mut std::ffi::c_void,
+            hrgn: *mut std::ffi::c_void,
+            b_redraw: i32,
+        ) -> i32;
         fn GetDpiForWindow(hwnd: *mut std::ffi::c_void) -> u32;
         fn SendMessageTimeoutW(
             hwnd: *mut std::ffi::c_void,
@@ -1692,68 +1754,67 @@ mod imp {
     /// Raise the UI webview HWND above the page webviews. Page
     /// webviews are created after the UI layer and sit above it in
     /// Win32 z-order, so a full-window-expanded UI (context menus!)
-    /// rendered UNDER the page surface and the menu was invisible /
-    /// flickered during repaints even though it was open. The UI
-    /// child is the full-client-width child anchored at the client
-    /// origin (pages start below the chrome strip; hidden pages are
-    /// collapsed 1x1).
-    fn raise_ui_child_to_top(parent: isize) -> bool {
+    /// Move a specific child HWND to the top of its siblings' z-order.
+    /// Used for the always-on-top, region-clipped UI surface: only
+    /// touches z-order when the child is not already first (avoids
+    /// needless repaints on every layout).
+    fn raise_specific_child_to_top(parent: isize, child: isize) -> bool {
         const GW_CHILD: u32 = 5;
-        const GW_HWNDNEXT: u32 = 2;
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOMOVE: u32 = 0x0002;
         const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_NOOWNERZORDER: u32 = 0x0200;
         unsafe {
             let parent_h = parent as *mut std::ffi::c_void;
-            let mut crect = RectI { left: 0, top: 0, right: 0, bottom: 0 };
-            if GetClientRect(parent_h, &mut crect as *mut _ as *mut std::ffi::c_void) == 0 {
+            let child_h = child as *mut std::ffi::c_void;
+            if GetWindow(parent_h, GW_CHILD) == child_h {
+                return true;
+            }
+            SetWindowPos(
+                child_h,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            ) != 0
+        }
+    }
+
+    /// Clip the UI webview child to a union of physical-pixel rectangles.
+    /// The UI surface is permanently full-window (so it never has to be
+    /// resized/expanded for popups or internal pages), but only the chrome
+    /// strip plus open overlay rectangles are visible and hit-testable.
+    /// This is what keeps the page webviews from ever being covered by a
+    /// full-window transparent WebView2 surface (which flickered/flashed
+    /// dark under software rendering).
+    fn set_child_window_region(hwnd: isize, rects: &[(i32, i32, i32, i32)]) -> bool {
+        if rects.is_empty() {
+            return false;
+        }
+        unsafe {
+            let (l, t, r, b) = rects[0];
+            let hrgn = CreateRectRgn(l, t, r, b);
+            if hrgn.is_null() {
                 return false;
             }
-            let client_w = crect.right - crect.left;
-            let mut origin = PointI { x: 0, y: 0 };
-            ClientToScreen(parent_h, &mut origin as *mut _ as *mut std::ffi::c_void);
-            let mut seen: Vec<String> = Vec::new();
-            let mut child = GetWindow(parent_h, GW_CHILD);
-            while !child.is_null() {
-                let mut r = RectI { left: 0, top: 0, right: 0, bottom: 0 };
-                if GetWindowRect(child, &mut r as *mut _ as *mut std::ffi::c_void) != 0 {
-                    let cw = r.right - r.left;
-                    let ch = r.bottom - r.top;
-                    let rel_top = r.top - origin.y;
-                    let rel_left = r.left - origin.x;
-                    let mut cls = [0u16; 40];
-                    let n = GetClassNameW(child, cls.as_mut_ptr(), 40);
-                    let class = if n > 0 {
-                        String::from_utf16_lossy(&cls[..n as usize])
-                    } else {
-                        String::new()
-                    };
-                    seen.push(format!("{class}@{rel_left},{rel_top} {cw}x{ch}"));
-                    if rel_left == 0 && rel_top == 0 && cw == client_w && ch > 10 {
-                        // Already the topmost child: nothing to do
-                        // (avoids a needless SetWindowPos repaint on
-                        // every layout while a popup is open).
-                        if GetWindow(parent_h, GW_CHILD) == child {
-                            return true;
-                        }
-                        // HWND_TOP (null) = top of the z-order.
-                        SetWindowPos(
-                            child,
-                            std::ptr::null_mut(),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                        return true;
-                    }
+            for &(l, t, r, b) in &rects[1..] {
+                let tmp = CreateRectRgn(l, t, r, b);
+                if tmp.is_null() {
+                    continue;
                 }
-                child = GetWindow(child, GW_HWNDNEXT);
+                // RGN_OR = 2
+                CombineRgn(hrgn, hrgn, tmp, 2);
+                DeleteObject(tmp);
             }
-            popup_log(&format!("raise: UI child NOT found; children=[{}]", seen.join("; ")));
+            if SetWindowRgn(hwnd as *mut std::ffi::c_void, hrgn, 1) == 0 {
+                // On failure Windows does not take ownership of the region.
+                DeleteObject(hrgn);
+                return false;
+            }
+            true
         }
-        false
     }
 
     /// DPI of the WebView2 host windows (the children wry creates).
@@ -2650,21 +2711,12 @@ mod imp {
                     }
                 }
             }
-            if fs_active {
-                if drifted(self.ui_hwnd, parent, (0, 0, 1, 1)) {
-                    return true;
-                }
-            } else {
-                let expected_ui = if active_internal {
-                    full_rect
-                } else if self.ui_expanded {
-                    self.expanded_rect(full_rect, dsf)
-                } else {
-                    ui_rect
-                };
-                if drifted(self.ui_hwnd, parent, expected_ui) {
-                    return true;
-                }
+            // The UI surface now always occupies the whole client area;
+            // its visible/hit-testable shape is the Win32 window region
+            // (strip + overlays, or full window on internal pages).
+            let _ = (ui_rect, active_internal, dsf);
+            if drifted(self.ui_hwnd, parent, full_rect) {
+                return true;
             }
             if let Some(tab) = self.active_tab() {
                 if tab.internal.is_none() && tab.webview.is_some() {
@@ -2699,85 +2751,150 @@ mod imp {
             }
         }
 
-        /// The rect the UI surface gets while expanded: full window,
-        /// or bounded to ui_expand_css_h CSS px from the top when
-        /// the UI asked for a slice (dropdown/find bar).
-        fn expanded_rect(&self, full: (i32, i32, i32, i32), dsf: f64) -> (i32, i32, i32, i32) {
-            let h = self.ui_expand_css_h.get();
-            if h > 0.0 {
-                let want = (h * dsf * self.ui_zoom()).round() as i32;
-                // Never shrink the UI surface below the chrome strip:
-                // a bounded request must only add space below the strip.
-                let strip_h = self.surface_layout().0.3.max(1);
-                (full.0, full.1, full.2, want.clamp(strip_h, full.3.max(strip_h)))
+        /// Compute the UI child's desired Win32 window region. The UI
+        /// surface is permanently full-window and never resized for
+        /// popups/internal pages; this region is the only thing that
+        /// changes visibility/hit-testing:
+        ///   - fullscreen: None (UI is hidden)
+        ///   - internal page awaiting first paint: chrome strip only
+        ///     (outgoing web page stays visible below it until the UI
+        ///     confirms the internal DOM was painted)
+        ///   - internal page ready: whole client area
+        ///   - web page: chrome strip + each visible popup rectangle
+        ///     (so outside popup areas the opaque UI surface is clipped
+        ///     away and cannot cover or flicker over the page).
+        fn ui_region_plan(
+            &self,
+            fs_active: bool,
+            active_internal: bool,
+            ui_rect: (i32, i32, i32, i32),
+            full_rect: (i32, i32, i32, i32),
+            dsf: f64,
+        ) -> Option<(String, Vec<(i32, i32, i32, i32)>)> {
+            if fs_active {
+                return None;
+            }
+            let (w, h) = (full_rect.2.max(1), full_rect.3.max(1));
+            let strip_h = ui_rect.3.clamp(1, h);
+            if active_internal {
+                if self.internal_reveal_pending == Some(self.active_id) {
+                    return Some((
+                        format!("strip-pending:{w}x{strip_h}"),
+                        vec![(0, 0, w, strip_h)],
+                    ));
+                }
+                return Some((format!("full:{w}x{h}"), vec![(0, 0, w, h)]));
+            }
+            if self.web_shrink_pending && unix_now_ms() < self.web_shrink_at_ms {
+                // Internal -> web: keep the UI full-window over the page
+                // while the web page paints behind it, then shrink.
+                return Some((format!("full-hold:{w}x{h}"), vec![(0, 0, w, h)]));
+            }
+            let mut overlays: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let scale = dsf.max(0.01) * self.ui_zoom().max(0.1);
+            for &(rx, ry, rw, rh) in &self.ui_overlay_rects_css {
+                if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                    continue;
+                }
+                if rw <= 0.0 || rh <= 0.0 {
+                    continue;
+                }
+                let l = ((rx * scale).floor() as i32).max(0);
+                let t = ((ry * scale).floor() as i32).max(0);
+                let r = ((rx + rw) * scale).ceil() as i32;
+                let b = ((ry + rh) * scale).ceil() as i32;
+                let (l, t, r, b) = (l.min(w), t.min(h), r.min(w), b.min(h));
+                if r <= l || b <= t {
+                    continue;
+                }
+                // Entirely inside the strip: the strip already covers it.
+                if b <= strip_h {
+                    continue;
+                }
+                overlays.push((l, t, r, b));
+            }
+            overlays.sort_unstable();
+            overlays.dedup();
+            let key = if overlays.is_empty() {
+                format!("strip:{w}x{strip_h}")
             } else {
-                full
+                format!("strip:{w}x{strip_h}:{overlays:?}")
+            };
+            let mut rects = Vec::with_capacity(overlays.len() + 1);
+            rects.push((0, 0, w, strip_h));
+            rects.extend(overlays);
+            Some((key, rects))
+        }
+
+        /// Apply the cached window region to the UI child when it changed.
+        fn apply_ui_region(&mut self) {
+            let fs_active = self.fullscreen_tab == Some(self.active_id);
+            if fs_active {
+                return;
+            }
+            let (ui_rect, _, full_rect) = self.surface_layout();
+            let active_internal = self
+                .active_tab()
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false);
+            let dsf = self.bound_factor().max(0.01);
+            let Some((key, rects)) =
+                self.ui_region_plan(fs_active, active_internal, ui_rect, full_rect, dsf)
+            else {
+                return;
+            };
+            if self.ui_region_key.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            let Some(hwnd) = self.ui_hwnd else { return };
+            if set_child_window_region(hwnd, &rects) {
+                self.ui_region_key = Some(key);
             }
         }
 
-        /// Expand the UI webview (full window, or bounded to css_h
-        /// CSS px from the top when > 0) for popups/menus that extend
-        /// below the chrome strip, or restore via layout().
+        /// Legacy expansion entry point: now only updates the popup
+        /// bookkeeping and re-clips the permanent UI surface (no
+        /// WebView2 bounds change, no transparent full-window overlay).
         fn set_ui_expanded(&mut self, expanded: bool, css_h: f64) {
-            if expanded {
-                self.ui_expanded = true;
-                self.ui_expand_css_h.set(css_h);
-                debug_log("popup-open: UI expanded full-window");
-                let lock_hwnd = self.window_hwnd() as *mut std::ffi::c_void;
-                let locked = unsafe { LockWindowUpdate(lock_hwnd) } != 0;
-                set_phase(PHASE_LAYOUT);
-                let expand_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Raise BEFORE expanding (rect still strip-sized);
-                // wry's set_bounds uses SWP_NOZORDER so it stays on top.
-                let raised = raise_ui_child_to_top(self.window_hwnd());
-                popup_log(&format!("expand: raised_ui={raised}"));
-                let dsf = self.bound_factor();
-                let full_window = self.surface_layout().2;
-                let active_internal = self
-                    .active_tab()
-                    .map(|t| t.internal.is_some())
-                    .unwrap_or(false);
-                let full = if active_internal {
-                    full_window
-                } else {
-                    self.expanded_rect(full_window, dsf)
-                };
-                if let Some(ui) = &self.ui {
-                    if ui.set_visible(true).is_ok() {
-                        self.ui_applied_visible = Some(true);
-                    }
-                    apply_surface_rect(ui, self.ui_hwnd, full, dsf);
-                }
-                self.ui_applied_rect = Some(full);
-                self.ui_applied_dsf = dsf;
-                // Tell the UI the full-window viewport is live so it
-                // can position the popup once, at final coordinates,
-                // instead of flashing it in the strip then jumping.
-                if let Some(ui) = &self.ui {
-                    let _ = ui.evaluate_script(
-                        "window.__chromeUi && window.__chromeUi.onPopupExpanded && window.__chromeUi.onPopupExpanded()",
-                    );
-                }
-                }));
-                if locked {
-                    unsafe { LockWindowUpdate(std::ptr::null_mut()) };
-                }
-                if let Err(e) = expand_result {
-                    std::panic::resume_unwind(e);
-                }
-            } else {
-                if !self.ui_expanded {
-                    // Duplicate collapse (UI popup-closed after the
-                    // host already dismissed popups) must not trigger
-                    // a second full layout/paint pass.
-                    return;
-                }
-                self.ui_expanded = false;
-                self.ui_expand_css_h.set(0.0);
-                debug_log("popup-closed: UI restored to strip");
-                popup_log("collapse: UI restored to strip");
-                self.layout();
+            if !expanded {
+                self.ui_overlay_rects_css.clear();
             }
+            let was = self.ui_expanded;
+            self.ui_expanded = expanded;
+            self.ui_expand_css_h.set(css_h);
+            debug_log(if expanded {
+                "popup-open: UI region updated"
+            } else if was {
+                "popup-closed: UI region restored to strip"
+            } else {
+                "popup-closed: no-op"
+            });
+            if self.fullscreen_tab == Some(self.active_id) {
+                return;
+            }
+            let reveal_pending = self
+                .active_tab()
+                .map(|t| t.internal.is_some())
+                .unwrap_or(false)
+                && self.internal_reveal_pending == Some(self.active_id);
+            if !reveal_pending {
+                if let Some(h) = self.ui_hwnd {
+                    raise_specific_child_to_top(self.window_hwnd(), h);
+                }
+            }
+            self.apply_ui_region();
+        }
+
+        /// Popup geometry update from the UI: list of visible overlay
+        /// rectangles in CSS pixels (left, top, width, height).
+        fn set_ui_popup_region(
+            &mut self,
+            rects: Vec<(f64, f64, f64, f64)>,
+            expanded: bool,
+            css_h: f64,
+        ) {
+            self.ui_overlay_rects_css = rects;
+            self.set_ui_expanded(expanded, css_h);
         }
 
         fn sync_window_bg(&mut self) {
@@ -2800,6 +2917,9 @@ mod imp {
                     if let Some(wv) = &tab.webview {
                         let _ = wv.set_background_color(bg);
                     }
+                }
+                if let Some(ui) = &self.ui {
+                    let _ = ui.set_background_color(bg);
                 }
                 self.bg_dark_applied = dark;
             }
@@ -2854,7 +2974,7 @@ mod imp {
             // BEFORE the painting lock (disk IO / synchronous
             // window ops must not happen under LockWindowUpdate).
             self.recompute_bookmark_bar();
-            let (ui_rect, page_rect, full_rect) = self.surface_layout();
+            let (_ui_rect, page_rect, full_rect) = self.surface_layout();
             let fs_active = self.fullscreen_tab == Some(self.active_id);
             let active_internal = self
                 .active_tab()
@@ -2862,75 +2982,99 @@ mod imp {
                 .unwrap_or(false);
             let parent = self.window_hwnd();
             let dsf = self.bound_factor().max(0.01);
-            // Actual HWND visibility, for cache-vs-reality checks:
-            // the applied_visible caches only record what we ASKED
-            // the controller to do. If a set_visible was dropped
-            // (or the controller changed state on its own during
-            // activation churn), cache == desired yet the surface
-            // is really invisible — re-applying only on cache
-            // mismatch would strand it forever (dead clicks after
-            // Alt-Tab). So every visibility gate below also fires
-            // when reality disagrees with the desired state.
             let ui_vis = self.ui.as_ref().map(|u| u.is_visible()).unwrap_or(false);
             let now_ms = unix_now_ms();
             let probe_hidden = now_ms.saturating_sub(self.hidden_probe_ms.get()) >= 250;
             if probe_hidden {
                 self.hidden_probe_ms.set(now_ms);
             }
+            // Track active web page changes: keep the outgoing page
+            // visible behind the incoming one for a short grace window.
+            // WebView2 controller visibility/paint is asynchronous, so
+            // hiding the old surface in the same UI call as showing the
+            // new one could still present a frame with neither page
+            // painted (window background flash).
+            let active_web_id = if active_internal {
+                None
+            } else {
+                Some(self.active_id)
+            };
+            if let Some(new_id) = active_web_id {
+                if self.last_active_web != Some(new_id) {
+                    let valid_web = |id: u64| {
+                        id != new_id
+                            && self.tabs.iter().any(|t| {
+                                t.id == id
+                                    && t.internal.is_none()
+                                    && t.webview.is_some()
+                                    && t.hwnd.is_some()
+                            })
+                    };
+                    // If an outgoing cover is still held (rapid switches),
+                    // keep that visible page as the cover: it is what the
+                    // user currently sees on top, while the newest page
+                    // paints behind it. Otherwise cover with the tab that
+                    // was active until this switch.
+                    let cover = self
+                        .outgoing_keep_id
+                        .filter(|id| valid_web(*id))
+                        .or_else(|| self.last_active_web.filter(|id| valid_web(*id)));
+                    if let Some(prev_id) = cover {
+                        let grace_ms: u64 = if !self.local.hw_accel.unwrap_or(true) {
+                            320
+                        } else {
+                            220
+                        };
+                        self.outgoing_keep_id = Some(prev_id);
+                        self.outgoing_keep_until_ms = now_ms.saturating_add(grace_ms);
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(grace_ms + 25));
+                            let _ = proxy.send_event(UserEvent::SweepSurfaces);
+                        });
+                    }
+                    self.last_active_web = Some(new_id);
+                }
+            } else {
+                self.last_active_web = None;
+                self.outgoing_keep_id = None;
+            }
+            // Internal -> web reveals immediately when the region shrinks
+            // (the active page is inserted/shown in phase A first). Holding
+            // the full-window UI here just paused the page's painting, so
+            // no hold is used.
+            self.web_shrink_pending = false;
+            self.prev_active_internal = active_internal;
+            let cover_hwnd = self.outgoing_keep_id.and_then(|cid| {
+                if cid != self.active_id && now_ms < self.outgoing_keep_until_ms {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.id == cid)
+                        .and_then(|t| t.hwnd)
+                } else {
+                    None
+                }
+            });
+            // UI surface: permanently full-window (never resized for
+            // popups/internal pages). Only visibility and the Win32
+            // window region change. Region is applied at the end of
+            // layout so internal->web reveals the already-shown page
+            // when the region shrinks, and web->internal expands the
+            // region only after the internal DOM was painted/acked.
             if let Some(ui) = &self.ui {
                 if fs_active {
-                    // True fullscreen: hide the Chrome UI strip entirely
-                    // and shrink it to nothing so the hidden surface can
-                    // never intercept clicks meant for the page.
                     let was_expanded = self.ui_expanded;
                     self.ui_expanded = false;
+                    self.ui_overlay_rects_css.clear();
                     if was_expanded {
-                        // Fullscreen collapsed the surface behind the UI's
-                        // back; reset its popup mirror so the next popup
-                        // sends a fresh popup-open instead of thinking the
-                        // host is still expanded.
                         let _ = ui.evaluate_script(
                             "window.__chromeUi && window.__chromeUi.onPopupCollapsed && window.__chromeUi.onPopupCollapsed()",
                         );
                     }
                     if self.ui_applied_visible != Some(false) || ui_vis {
-                        // Cache ONLY on success: a failed apply here
-                        // (activation churn) otherwise desyncs the
-                        // cache from the real visibility forever —
-                        // an invisible surface that eats no clicks
-                        // and never heals ("alt-tab back, dead UI").
                         if ui.set_visible(false).is_ok() {
                             self.ui_applied_visible = Some(false);
                         }
-                    }
-                    let desired = (0, 0, 1, 1);
-                    if surface_needs_apply(self.ui_hwnd, parent, desired, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
-                        apply_surface_rect(ui, self.ui_hwnd, desired, dsf);
-                        self.ui_applied_rect = Some(desired);
-                        self.ui_applied_dsf = dsf;
-                    }
-                } else if self.ui_expanded {
-                    // A popup/context menu is open: keep the UI layer
-                    // full-window (never collapse out from under the
-                    // menu) and on top, but still follow window
-                    // resizes/DPI changes. No-op when nothing drifted.
-                    // An internal page owns the whole window and must
-                    // never be clipped to a bounded popup slice.
-                    if self.ui_applied_visible != Some(true) || !ui_vis {
-                        if ui.set_visible(true).is_ok() {
-                            self.ui_applied_visible = Some(true);
-                        }
-                    }
-                    raise_ui_child_to_top(parent);
-                    let bounded = if active_internal {
-                        full_rect
-                    } else {
-                        self.expanded_rect(full_rect, dsf)
-                    };
-                    if surface_needs_apply(self.ui_hwnd, parent, bounded, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
-                        apply_surface_rect(ui, self.ui_hwnd, bounded, dsf);
-                        self.ui_applied_rect = Some(bounded);
-                        self.ui_applied_dsf = dsf;
                     }
                 } else {
                     if self.ui_applied_visible != Some(true) || !ui_vis {
@@ -2938,34 +3082,93 @@ mod imp {
                             self.ui_applied_visible = Some(true);
                         }
                     }
-                    let bounds = if active_internal { full_rect } else { ui_rect };
-                    if surface_needs_apply(self.ui_hwnd, parent, bounds, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
-                        apply_surface_rect(ui, self.ui_hwnd, bounds, dsf);
-                        self.ui_applied_rect = Some(bounds);
-                        self.ui_applied_dsf = dsf;
+                }
+                if surface_needs_apply(self.ui_hwnd, parent, full_rect, self.ui_applied_rect, self.ui_applied_dsf, dsf) {
+                    apply_surface_rect(ui, self.ui_hwnd, full_rect, dsf);
+                    self.ui_applied_rect = Some(full_rect);
+                    self.ui_applied_dsf = dsf;
+                }
+            }
+            // Phase A: make the active page visible FIRST and insert it
+            // directly below the always-on-top UI child, while the
+            // outgoing page is still visible underneath. Previously the
+            // outgoing page was hidden before the incoming one was
+            // shown, which let a software-composited frame expose the
+            // window background (dark/white flash) on every tab click.
+            // Only touch z-order when the active page is not already
+            // directly below the UI child (steady-state layout = no-op).
+            for tab in self.tabs.iter_mut() {
+                if let Some(wv) = &tab.webview {
+                    let active_web = tab.id == self.active_id && tab.internal.is_none();
+                    if !active_web {
+                        continue;
+                    }
+                    let desired = if fs_active { full_rect } else { page_rect };
+                    if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
+                        apply_surface_rect(wv, tab.hwnd, desired, dsf);
+                        tab.applied_rect = Some(desired);
+                        tab.applied_dsf = dsf;
+                    }
+                    let was_hidden = tab.applied_visible != Some(true) || !wv.is_visible();
+                    if was_hidden {
+                        if wv.set_visible(true).is_ok() {
+                            tab.applied_visible = Some(true);
+                        }
+                    }
+                    if let Some(h) = tab.hwnd {
+                        // While an outgoing cover is held, insert the new
+                        // active page BELOW that already-painted page so it
+                        // can paint hidden behind it (its blank first frame
+                        // is never shown). Once the cover is swept, the
+                        // active page is inserted directly below the UI
+                        // child, above the still-visible old page, and only
+                        // then is the old page hidden.
+                        let anchor = cover_hwnd.or(self.ui_hwnd);
+                        let already_below_ui = unsafe {
+                            let parent_h = parent as *mut std::ffi::c_void;
+                            let h_h = h as *mut std::ffi::c_void;
+                            if let Some(cov) = cover_hwnd {
+                                GetWindow(cov as *mut std::ffi::c_void, 2) == h_h
+                            } else if let Some(ui) = self.ui_hwnd {
+                                let ui_h = ui as *mut std::ffi::c_void;
+                                GetWindow(parent_h, 5) == ui_h && GetWindow(ui_h, 2) == h_h
+                            } else {
+                                GetWindow(parent_h, 5) == h_h
+                            }
+                        };
+                        if !already_below_ui {
+                            unsafe {
+                                SetWindowPos(
+                                    h as *mut std::ffi::c_void,
+                                    anchor
+                                        .map(|a| a as *mut std::ffi::c_void)
+                                        .unwrap_or(std::ptr::null_mut()),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0x0001 | 0x0002 | 0x0010 | 0x0200,
+                                );
+                            }
+                        }
                     }
                 }
             }
-            // Phase 1: hide inactive page surfaces first. They stay at
-            // full page bounds while hidden (a hidden child HWND does
-            // not hit-test), so switching tabs only flips visibility.
-            // Previously every switch resized the outgoing WebView2 to
-            // 1x1 and the incoming one from 1x1 to full-window; the
-            // compositor painted blank/white frames during that resize,
-            // which was the big flicker when clicking another tab.
+            // Phase B: keep backdrop/prewarm surfaces alive, hide every
+            // other inactive page. Hiding the outgoing page here happens
+            // only after the incoming active page is already visible
+            // above it, so no frame ever has zero page surfaces shown.
             for tab in self.tabs.iter_mut() {
                 if let Some(wv) = &tab.webview {
-                    let visible = tab.id == self.active_id && tab.internal.is_none();
-                    if visible {
+                    let active_web = tab.id == self.active_id && tab.internal.is_none();
+                    if active_web {
                         continue;
                     }
-                    // Keep the outgoing web page visible behind an
-                    // internal page until the UI acks its paint, and
-                    // keep a hover-prewarmed tab visible behind the
-                    // active page across incidental layouts.
                     let keep_backdrop = active_internal && self.internal_backdrop == Some(tab.id);
                     let keep_prewarm = self.prewarm_id == Some(tab.id);
-                    if keep_backdrop || keep_prewarm {
+                    let keep_grace = self.outgoing_keep_id == Some(tab.id)
+                        && now_ms < self.outgoing_keep_until_ms;
+                    if keep_backdrop || keep_prewarm || keep_grace {
                         let desired = if fs_active { full_rect } else { page_rect };
                         if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
                             apply_surface_rect(wv, tab.hwnd, desired, dsf);
@@ -2982,73 +3185,78 @@ mod imp {
                     if (tab.applied_visible != Some(false) || probe_hidden)
                         && (tab.applied_visible != Some(false) || wv.is_visible())
                     {
-                        // Cache only on success: a dropped visibility
-                        // change during activation churn must retry,
-                        // not strand an invisible background page.
                         if wv.set_visible(false).is_ok() {
                             tab.applied_visible = Some(false);
                         }
                     }
-                    // Deliberately do NOT resize hidden background
-                    // surfaces on every window resize tick: resizing N
-                    // hidden WebView2 controllers/child HWNDs at drag
-                    // rate was a major drag-resize stutter. They are
-                    // resized lazily in phase 2 when they become active
-                    // (or when prewarmed), while still hidden.
+                    // Hidden background surfaces are resized lazily when
+                    // activated/prewarmed (resizing N hidden WebView2s on
+                    // every drag tick caused resize stutter).
                 }
             }
-            // Phase 2: resize (if needed) and reveal the active page only
-            // after the previous one is already hidden.
-            for tab in self.tabs.iter_mut() {
-                if let Some(wv) = &tab.webview {
-                    let visible = tab.id == self.active_id && tab.internal.is_none();
-                    if !visible {
-                        continue;
+            if !fs_active {
+                // UI is always the topmost child; its window region clips
+                // it to the strip + open overlays (or full window on a
+                // ready internal page), so it never covers the page
+                // outside those areas. While web->internal is pending the
+                // region stays at strip height and the outgoing web page
+                // (backdrop) remains visible full-size until the delayed
+                // reveal expands the region once the internal DOM has
+                // actually painted.
+                let reveal_pending = active_internal
+                    && self.internal_reveal_pending == Some(self.active_id);
+                let pending_backdrop_hwnd = if reveal_pending {
+                    let from_tabs = self.internal_backdrop.and_then(|bid| {
+                        self.tabs
+                            .iter()
+                            .find(|t| t.id == bid)
+                            .and_then(|t| t.hwnd)
+                    });
+                    from_tabs.or_else(|| {
+                        self.internal_backdrop_retired
+                            .as_ref()
+                            .and_then(|(_, h)| *h)
+                    })
+                } else {
+                    None
+                };
+                if let Some(bh) = pending_backdrop_hwnd {
+                    // Keep the outgoing page ABOVE the full-window UI
+                    // child (UI is clipped to the strip) while the
+                    // internal page paints: a background WebView2 that
+                    // becomes geometrically covered by a topmost
+                    // full-window sibling can be occlusion-culled and
+                    // blank out, which was the dark flash during the wait.
+                    unsafe {
+                        SetWindowPos(
+                            bh as *mut std::ffi::c_void,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0x0001 | 0x0002 | 0x0010 | 0x0200,
+                        );
                     }
-                    let desired = if fs_active { full_rect } else { page_rect };
-                    if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
-                        apply_surface_rect(wv, tab.hwnd, desired, dsf);
-                        tab.applied_rect = Some(desired);
-                        tab.applied_dsf = dsf;
-                    }
-                    let was_hidden =
-                        tab.applied_visible != Some(true) || !wv.is_visible();
-                    if was_hidden {
-                        if wv.set_visible(true).is_ok() {
-                            tab.applied_visible = Some(true);
-                        }
-                    }
-                    // A pre-warmed page was already visible behind the
-                    // old tab; bring it above all sibling page surfaces
-                    // now that the outgoing one is hidden. While the UI
-                    // is expanded, the page must stay BELOW the UI.
-                    // Only touch z-order when the page actually became
-                    // visible in this pass: re-raising an already shown
-                    // page on every layout flickers over sibling UI.
-                    if !self.ui_expanded && (was_hidden || self.prewarm_id == Some(tab.id)) {
-                        if let Some(h) = tab.hwnd {
-                            unsafe {
-                                SetWindowPos(
-                                    h as *mut std::ffi::c_void,
-                                    std::ptr::null_mut(),
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0x0001 | 0x0002 | 0x0010,
-                                );
-                            }
-                        }
-                    }
+                } else if let Some(h) = self.ui_hwnd {
+                    raise_specific_child_to_top(parent, h);
                 }
-            }
-            if self.ui_expanded || active_internal {
-                raise_ui_child_to_top(parent);
+                self.apply_ui_region();
             }
             self.prewarm_id = None;
         }
 
         fn push_state(&self) {
+            if self.web_shrink_pending
+                && !self
+                    .active_tab()
+                    .map(|t| t.internal.is_some())
+                    .unwrap_or(false)
+            {
+                self.state_push_deferred.set(true);
+                return;
+            }
+            self.state_push_deferred.set(false);
             let Some(ui) = &self.ui else { return };
             let tabs: Vec<Value> = self
                 .tabs
@@ -3619,6 +3827,16 @@ mod imp {
             let dsf = self.bound_factor().max(0.01);
             let parent = self.window_hwnd();
             let ui_hwnd = self.ui_hwnd;
+            let backdrop_hwnd = if active_is_internal && self.internal_reveal_pending.is_some() {
+                self.internal_backdrop.and_then(|bid| {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.id == bid)
+                        .and_then(|t| t.hwnd)
+                })
+            } else {
+                None
+            };
             let mut prewarmed = false;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                 if let (Some(wv), Some(h)) = (&t.webview, t.hwnd) {
@@ -3649,32 +3867,30 @@ mod imp {
                             );
                         } else if active_is_internal {
                             // The active tab is an internal page painted
-                            // by the full-window UI surface. Insert the
-                            // target directly *below* the UI child so
-                            // there is never an intermediate z-order
-                            // where it paints over the internal page.
-                            if let Some(ui_h) = ui_hwnd {
-                                SetWindowPos(
-                                    h as *mut std::ffi::c_void,
-                                    ui_h as *mut std::ffi::c_void,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0x0001 | 0x0002 | 0x0010 | 0x0040,
-                                );
-                            } else {
-                                SetWindowPos(
-                                    h as *mut std::ffi::c_void,
-                                    std::ptr::null_mut(),
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0x0001 | 0x0002 | 0x0010 | 0x0040,
-                                );
-                                raise_ui_child_to_top(parent);
-                            }
+                            // by the UI surface. On a fully revealed
+                            // internal page insert the target directly
+                            // *below* the UI child so it can never paint
+                            // over the internal page. While a web->internal
+                            // reveal is still pending, the UI is clipped to
+                            // the strip and the outgoing page is the
+                            // backdrop: put the prewarmed target below that
+                            // backdrop so it doesn't cover it.
+                            let after = backdrop_hwnd
+                                .or(ui_hwnd)
+                                .unwrap_or(0);
+                            SetWindowPos(
+                                h as *mut std::ffi::c_void,
+                                if after != 0 {
+                                    after as *mut std::ffi::c_void
+                                } else {
+                                    std::ptr::null_mut()
+                                },
+                                0,
+                                0,
+                                0,
+                                0,
+                                0x0001 | 0x0002 | 0x0010 | 0x0040,
+                            );
                         }
                     }
                     prewarmed = true;
@@ -3703,6 +3919,8 @@ mod imp {
         /// A backdrop tab that just became the active web tab is left
         /// visible; everything else is hidden/retired.
         fn clear_internal_backdrop(&mut self) {
+            self.internal_reveal_pending = None;
+            self.internal_reveal_gen = self.internal_reveal_gen.wrapping_add(1);
             if let Some(id) = self.internal_backdrop.take() {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                     if t.id != self.active_id || t.internal.is_some() {
@@ -3737,6 +3955,10 @@ mod imp {
             });
             if ok {
                 self.internal_backdrop = Some(prev_active);
+                // Keep the UI region clipped to the strip (outgoing page
+                // visible) until the UI acks that the internal DOM was
+                // painted, then layout() expands the region full-window.
+                self.internal_reveal_pending = Some(self.active_id);
             }
         }
 
@@ -4136,15 +4358,17 @@ mod imp {
         fn make_ui_webview(&self, profile_dir: Option<PathBuf>) -> Result<WebView, String> {
             set_phase(PHASE_BUILD_UI);
             let proxy = self.proxy.clone();
+            let full = self.surface_layout().2;
             let mut ctx = self.web_context.borrow_mut();
             let builder = WebViewBuilder::new_with_web_context(&mut ctx)
-                .with_bounds(self.phys_rect_to_wry(self.surface_layout().0))
-                // Transparent overlay surface: when expanded for a
-                // popup, only the popup (and the strip) paint; the
-                // page shows through everywhere else. With an opaque
-                // default background the expanded UI surface covered
-                // the page with a blank frame.
-                .with_transparent(true)
+                .with_bounds(self.phys_rect_to_wry(full))
+                // Permanently full-window surface clipped by a Win32
+                // window region (strip + open popups, or full window on
+                // internal pages). Keeping it opaque and never resizing
+                // it removes the transparent full-window overlay that
+                // flashed/flickered under SwiftShader and the per-popup
+                // WebView2 resize commits.
+                .with_background_color((32, 33, 36, 255))
                 .with_url("app://localhost/index.html")
                 .with_custom_protocol("app".to_string(), move |_id, request| {
                     serve_app_request(request, profile_dir.as_deref())
@@ -5079,8 +5303,17 @@ mod imp {
                     retire_surface(&ow, oh);
                 }
                 self.internal_backdrop_retired = Some((wv, hwnd));
-            } else if let Some((ow, oh)) = self.internal_backdrop_retired.take() {
-                retire_surface(&ow, oh);
+                // Same reveal gate as a fresh internal tab: keep the UI
+                // region at strip height so the still-visible converted
+                // page shows until the internal DOM is painted.
+                self.internal_reveal_gen = self.internal_reveal_gen.wrapping_add(1);
+                self.internal_reveal_pending = Some(self.active_id);
+            } else {
+                self.internal_reveal_pending = None;
+                self.internal_reveal_gen = self.internal_reveal_gen.wrapping_add(1);
+                if let Some((ow, oh)) = self.internal_backdrop_retired.take() {
+                    retire_surface(&ow, oh);
+                }
             }
             if self.fullscreen_tab == Some(self.active_id) {
                 self.fullscreen_tab = None;
@@ -5762,6 +5995,30 @@ mod imp {
                 "popup-closed" => {
                     self.set_ui_expanded(false, 0.0);
                 }
+                "popup-region" => {
+                    let rects: Vec<(f64, f64, f64, f64)> = value["rects"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|r| {
+                                    let a = r.as_array()?;
+                                    if a.len() != 4 {
+                                        return None;
+                                    }
+                                    Some((
+                                        a[0].as_f64()?,
+                                        a[1].as_f64()?,
+                                        a[2].as_f64()?,
+                                        a[3].as_f64()?,
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let expanded = value["expanded"].as_bool().unwrap_or(!rects.is_empty());
+                    let h = value["h"].as_f64().unwrap_or(0.0);
+                    self.set_ui_popup_region(rects, expanded, h);
+                }
                 "internal-rendered" => {
                     // Only the currently active internal tab/page may release
                     // its backdrop; a late ack from a previous internal tab
@@ -5772,7 +6029,31 @@ mod imp {
                         && id == self.active_id
                         && self.active_tab().and_then(|t| t.internal.as_deref()) == Some(page);
                     if ok {
-                        self.clear_internal_backdrop();
+                        if self.internal_reveal_pending == Some(id) {
+                            // The internal DOM is in the page, but WebView2
+                            // needs to rasterize/present the full-window
+                            // surface before the opaque UI region can be
+                            // expanded; doing it at the 2-rAF ack exposed a
+                            // dark blank page for a few hundred ms under
+                            // both GPU and software rendering. Keep the
+                            // strip-clipped UI above the outgoing web page
+                            // backdrop for a short paint window, then
+                            // reveal atomically in the main loop.
+                            let gen = self.internal_reveal_gen;
+                            let proxy = self.proxy.clone();
+                            let delay_ms: u64 = if !self.local.hw_accel.unwrap_or(true) {
+                                450
+                            } else {
+                                400
+                            };
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                                let _ = proxy.send_event(UserEvent::RevealInternal { id, gen });
+                            });
+
+                        } else {
+                            self.clear_internal_backdrop();
+                        }
                     }
                 }
                 "mouse-debug" => {
@@ -7336,6 +7617,10 @@ mod imp {
             ui_applied_rect: None,
             ui_applied_visible: None,
             ui_applied_dsf: 0.0,
+            ui_overlay_rects_css: Vec::new(),
+            ui_region_key: None,
+            internal_reveal_pending: None,
+            internal_reveal_gen: 0,
             show_on_ui_loaded: true,
             win_rect_phys: startup_placement
                 .map(|p| (p.x, p.y, p.w as i32, p.h as i32))
@@ -7344,6 +7629,13 @@ mod imp {
             win_dirty: false,
             page_menu_open: false,
             prewarm_id: None,
+            last_active_web: None,
+            outgoing_keep_id: None,
+            outgoing_keep_until_ms: 0,
+            prev_active_internal: false,
+            web_shrink_pending: false,
+            web_shrink_at_ms: 0,
+            state_push_deferred: std::cell::Cell::new(false),
             pending_maximized,
             hidden_probe_ms: std::cell::Cell::new(0),
             internal_backdrop: None,
@@ -8534,6 +8826,53 @@ mod imp {
                     );
                     set_phase(PHASE_GEOM);
                     app.sync_geometry();
+                }
+                Event::UserEvent(UserEvent::SweepSurfaces) => {
+                    let now = unix_now_ms();
+                    let mut changed = false;
+                    let mut next_rem: Option<u64> = None;
+                    if app.outgoing_keep_id.is_some() {
+                        if now >= app.outgoing_keep_until_ms {
+                            app.outgoing_keep_id = None;
+                            changed = true;
+                        } else {
+                            let rem = app.outgoing_keep_until_ms.saturating_sub(now);
+                            next_rem = Some(next_rem.map_or(rem, |r: u64| r.min(rem)));
+                        }
+                    }
+                    if app.web_shrink_pending {
+                        if now >= app.web_shrink_at_ms {
+                            app.web_shrink_pending = false;
+                            changed = true;
+                        } else {
+                            let rem = app.web_shrink_at_ms.saturating_sub(now);
+                            next_rem = Some(next_rem.map_or(rem, |r: u64| r.min(rem)));
+                        }
+                    }
+                    if changed {
+                        app.layout();
+                        if app.state_push_deferred.get() && !app.web_shrink_pending {
+                            app.state_push_deferred.set(false);
+                            app.push_state();
+                        }
+                    }
+                    if let Some(rem) = next_rem {
+                        let proxy = app.proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(rem + 20));
+                            let _ = proxy.send_event(UserEvent::SweepSurfaces);
+                        });
+                    }
+                }
+                Event::UserEvent(UserEvent::RevealInternal { id, gen }) => {
+                    if app.active_id == id
+                        && app.internal_reveal_pending == Some(id)
+                        && app.internal_reveal_gen == gen
+                    {
+                        app.internal_reveal_pending = None;
+                        app.layout();
+                        app.clear_internal_backdrop();
+                    }
                 }
                 Event::UserEvent(UserEvent::IdleTick) => {
                     app.save_window_placement();
