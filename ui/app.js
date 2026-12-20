@@ -97,6 +97,9 @@ let omniSyncedText = "";
 let omniTabId = null;
 let winBlurred = false;
 let omniWasEditingAtWindowBlur = false;
+let omniSavedSelStart = null;
+let omniSavedSelEnd = null;
+let omniRestoreSelection = false;
 let omniSuggestions = [];
 let omniSelected = -1;
 let internalState = {
@@ -105,6 +108,7 @@ let internalState = {
   bookmarksRoot: "bookmark_bar",
   extensionsQuery: "",
   collapsedFolders: {},
+  ntpQuery: "",
 };
 
 window.__chrome = {
@@ -404,7 +408,7 @@ function renderRestoreBubble() {
   const entries = closedEntriesList();
   const si = entries.findIndex((e) => e && e.session);
   if (!entries.length) restoreDismissed = false;
-  if (!tab || !tab.internal || si < 0 || restoreDismissed) {
+  if (!tab || tab.internal !== "newtab" || tab.incognito || si < 0 || restoreDismissed) {
     if (!el.hidden) {
       el.hidden = true;
       el.innerHTML = "";
@@ -448,6 +452,7 @@ function renderWindowControls() {
 }
 
 let lastTabsSig = "";
+let lastEnsuredActiveId = null;
 /* Chrome: the tab strip scrolls when tabs overflow instead of
    clipping them unreachable. Wheel over the strip scrolls
    horizontally, arrow buttons appear at the strip ends, and
@@ -488,14 +493,17 @@ function showTabTooltip(el) {
   const urlDisplay = url && url !== title ? "" : "none";
   if (urlEl.style.display !== urlDisplay) urlEl.style.display = urlDisplay;
   if (tip.hidden) tip.hidden = false;
-  gateUntilExpanded(tip);
-  tabTipOpen = true;
   const r = el.getBoundingClientRect();
   const tw = tip.offsetWidth || 200;
   const left = Math.max(4, Math.min(r.left, window.innerWidth - tw - 4)) + "px";
   const top = r.bottom + 6 + "px";
   if (tip.style.left !== left) tip.style.left = left;
   if (tip.style.top !== top) tip.style.top = top;
+  // Gate AFTER positioning: before left/top are set the fixed tooltip sits
+  // at its static layout position (possibly below the strip), which made
+  // the fit check hide a tooltip that actually fits inside the strip.
+  gateUntilExpanded(tip);
+  tabTipOpen = true;
   syncPopupExpanded();
 }
 function armTabTooltip(el) {
@@ -653,7 +661,10 @@ function renderTabs() {
       }
     }
     if (ok) {
-      ensureTabVisible(wrap0, wrap0.querySelector(".tab.active"));
+      if (S.activeTabId !== lastEnsuredActiveId) {
+        lastEnsuredActiveId = S.activeTabId;
+        ensureTabVisible(wrap0, wrap0.querySelector(".tab.active"));
+      }
       updateTabScrollButtons();
       return;
     }
@@ -837,6 +848,7 @@ function renderTabs() {
     });
     wrap.appendChild(el);
   }
+  lastEnsuredActiveId = S.activeTabId;
   ensureTabVisible(wrap, wrap.querySelector(".tab.active"));
   updateTabScrollButtons();
 }
@@ -1144,6 +1156,22 @@ let popupRevealPending = false;
 let popupExpandedDesired = false;
 let popupSyncQueued = false;
 let popupSentH = 0; // 0 = collapsed, -1 = full window, >0 = bounded css px from top
+function popupFitsViewport(el) {
+  if (!el || el.hidden) return false;
+  if (el.id === "menu-popup") {
+    // Menus want the full window. While the surface is still just the
+    // chrome strip, CSS max-height calc(100vh - 24px) shrinks the menu to
+    // ~98px, which would falsely "fit" the strip and paint a clipped
+    // scroller for a frame before the host expands. Only the main menu
+    // (popupSentH === -1) or an internal page (already full-window) may
+    // paint immediately.
+    const tab = activeTab();
+    const internalFull = Boolean(tab && tab.internal);
+    if (!internalFull && popupSentH !== -1) return false;
+  }
+  const r = el.getBoundingClientRect();
+  return r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5;
+}
 function syncPopupExpanded() {
   if (popupSyncQueued) return;
   popupSyncQueued = true;
@@ -1154,15 +1182,19 @@ function syncPopupExpanded() {
     const fbOpen = !document.getElementById("find-bar").hidden;
     const chromeH = 92 + (S && S.bookmarkBarVisible ? 30 : 0);
     // Menus may extend anywhere: full window. The suggestions
-    // dropdown and find bar only need a slice below the strip;
-    // expanding full-window for them made the transparent UI
-    // surface eat page clicks over the whole viewport.
+    // dropdown, find bar, tab search and tooltip only need enough
+    // height to show their own bottom edge (+8px margin). Measuring
+    // the real rect avoids clipping (old chromeH+offsetHeight math
+    // was off by the toolbar/dropdown offset) and shrinking the UI
+    // surface below the chrome strip. If the popup already fits in
+    // the strip (tab hover card), no host expansion is needed.
     let want = 0;
     if (menuOpen) want = -1;
-    else if (ddOpen) want = chromeH + (omniDrop.offsetHeight || 0) + 12;
-    else if (tsOpen) want = chromeH + ($('#tabsearch-popup').offsetHeight || 220) + 12;
-    else if (fbOpen) want = chromeH + 52;
-    else if (tabTipOpen) want = chromeH + ($("#tab-tooltip").offsetHeight || 56) + 12;
+    else if (ddOpen) want = Math.ceil(omniDrop.getBoundingClientRect().bottom + 8);
+    else if (tsOpen) want = Math.ceil($("#tabsearch-popup").getBoundingClientRect().bottom + 8);
+    else if (fbOpen) want = Math.ceil($("#find-bar").getBoundingClientRect().bottom + 8);
+    else if (tabTipOpen) want = Math.ceil($("#tab-tooltip").getBoundingClientRect().bottom + 8);
+    if (want > 0 && want <= chromeH) want = 0;
     if (want !== popupSentH) {
       popupSentH = want;
       popupExpandedDesired = want !== 0;
@@ -1178,16 +1210,24 @@ function syncPopupExpanded() {
    response to syncPopupExpanded's IPC, which lands a task later;
    painting in between shows the popup clipped at the strip
    bottom (or vh-clamped to a stub then jumping) — the classic
-   one-frame flicker. So: while the surface is still strip-sized
-   (popupSentH === 0), keep the popup visibility-hidden until the
-   host's onPopupExpanded confirms the expand, then reposition
-   (menus) and reveal in the same frame. When the surface is
-   already expanded, paint immediately — no gating cost. A 250ms
-   fallback reveals in place if the host callback never arrives
-   (standalone preview, dropped eval during surface recreation). */
+   one-frame flicker. So: while the popup does not fit in the
+   current viewport, keep it visibility-hidden until the host's
+   onPopupExpanded confirms the expand, then reposition (menus)
+   and reveal in the same frame. When the popup already fits
+   (surface already expanded, internal full-window page, or a
+   tooltip that fits inside the strip), paint immediately — no
+   gating cost. A 250ms fallback reveals in place if the host
+   callback never arrives (standalone preview, dropped eval). */
 const revealPendingEls = new Set();
-function gateUntilExpanded(el) {
-  if (!el || popupSentH !== 0) return;
+function gateUntilExpanded(el, afterReveal) {
+  if (!el) return;
+  if (popupFitsViewport(el)) {
+    el._afterReveal = null;
+    ungateReveal(el);
+    if (afterReveal) afterReveal();
+    return;
+  }
+  el._afterReveal = afterReveal || null;
   revealPendingEls.add(el);
   popupRevealPending = true;
   if (el.style.visibility !== "hidden") el.style.visibility = "hidden";
@@ -1201,16 +1241,16 @@ function ungateReveal(el) {
   el._revealTimer = 0;
   if (el.style.visibility === "hidden") el.style.visibility = "";
   if (!revealPendingEls.size) popupRevealPending = false;
+  const cb = el._afterReveal;
+  el._afterReveal = null;
+  if (cb && !el.hidden) cb();
 }
 function armPopupReveal(el, apply) {
   popupPosFn = apply;
-  if (popupSentH === -1) {
-    // The UI layer is already full-window (e.g. switching from the main
-    // menu to History/folder/extension submenu). Nothing needs to
-    // expand, so don't hide the fresh menu waiting for a callback that
-    // will never arrive — that showed a blank 250 ms gap/flicker.
+  if (popupFitsViewport(el)) {
+    // Surface already tall enough (full-window menu/internal page or
+    // a popup that fits the current expanded slice): reveal now.
     ungateReveal(el);
-    apply();
     return;
   }
   popupRevealPending = true;
@@ -1235,6 +1275,7 @@ function closePopup() {
   }
 }
 function openPopup(html, anchorEl, alignRight) {
+  hideTabTooltip();
   if (tsOpen) closeTabSearch();
   hideSuggestions();
   // Reopening without an intervening close must not leak the
@@ -1243,21 +1284,36 @@ function openPopup(html, anchorEl, alignRight) {
   if (popupAnchorCleanup) { popupAnchorCleanup(); popupAnchorCleanup = null; }
   const gen = ++popupGen;
   const p = $("#menu-popup");
+  // Latch the anchor rect BEFORE p.innerHTML replaces its contents:
+  // folder drill-in / Back anchors are menu items inside the old popup,
+  // which would otherwise be detached and measure as (0,0). Callers
+  // drilling folders pass a synthetic anchor with _rcAnchorRect so the
+  // submenu stays exactly where the previous menu was.
+  const fakeRect = anchorEl && anchorEl._rcAnchorRect ? anchorEl._rcAnchorRect : null;
+  const latched = fakeRect || anchorEl.getBoundingClientRect();
+  const hasLiveAnchor = !fakeRect && anchorEl && anchorEl.isConnected;
+  const getAnchorRect = () => {
+    if (fakeRect) return fakeRect;
+    if (hasLiveAnchor && anchorEl.isConnected) return anchorEl.getBoundingClientRect();
+    return latched;
+  };
   p.innerHTML = html;
   p.hidden = false;
   const apply = () => {
-    const r = anchorEl.getBoundingClientRect();
+    const r = getAnchorRect();
     const pw = p.offsetWidth || 260;
+    const ph = p.offsetHeight || 200;
     let x = alignRight ? r.right - pw : r.left;
     x = Math.max(4, Math.min(x, window.innerWidth - pw - 4));
+    const maxTop = Math.max(4, window.innerHeight - ph - 4);
     p.style.left = x + "px";
-    p.style.top = (r.bottom + 4) + "px";
+    p.style.top = Math.max(4, Math.min(r.bottom + 4, maxTop)) + "px";
   };
   apply();
   armPopupReveal(p, apply);
   syncPopupExpanded();
   const onDown = (e) => {
-    if (!p.contains(e.target) && e.target !== anchorEl && !anchorEl.contains(e.target)) {
+    if (!p.contains(e.target) && e.target !== anchorEl && !(anchorEl && anchorEl.contains && anchorEl.contains(e.target))) {
       closePopup();
     }
   };
@@ -1285,6 +1341,17 @@ function menuItem(iconName, label, action, arg, shortcut) {
 function decodeArg(el) {
   const raw = el.dataset.arg;
   return raw ? JSON.parse(decodeURIComponent(raw)) : null;
+}
+/* Synthetic anchor keeping a drilled folder submenu at the same screen
+   position (top = previous top via bottom = top - 4, since openPopup
+   adds the 4px gap). */
+function currentPopupAnchor() {
+  const p = $("#menu-popup");
+  const r = p.getBoundingClientRect();
+  return {
+    _rcAnchorRect: { left: r.left, right: r.right, top: r.top, bottom: r.top - 4, width: r.width, height: 0 },
+    contains: () => false,
+  };
 }
 
 /* folder popup with drill-in stack */
@@ -1333,7 +1400,6 @@ function showMainMenu(anchor, view) {
   const html = `
     ${menuItem("plus", "New tab", "new-tab", null, "Ctrl+T")}
     ${menuItem("incognito", "New incognito tab", "new-incognito", null, "Ctrl+Shift+N")}
-    ${menuItem("restoreIcon", "New window", "new-window")}
     <div class="menu-separator"></div>
     <div class="menu-item" data-action="history-menu">${icon("history", 18)}<span class="menu-label">History</span><span class="menu-chevron">${icon("chevronRight", 16)}</span></div>
     ${menuItem("download", "Downloads", "open-internal", "downloads", "Ctrl+J")}
@@ -1451,16 +1517,37 @@ document.addEventListener("click", (e) => {
     case "reopen-closed-index": send({ cmd: "reopen-closed-index", index: arg }); break;
     case "history-menu": showMainMenu($("#menu-btn"), "history"); break;
     case "history-menu-back": showMainMenu($("#menu-btn"), "main"); break;
-    case "folder-open": showFolderMenu([...folderStack, arg], el.closest(".menu-item") || el); break;
+    case "folder-open": showFolderMenu([...folderStack, arg], currentPopupAnchor()); break;
     case "folder-back": {
       const stack = folderStack.slice(0, -1);
-      showFolderMenu(stack.length ? stack : [folderStack[0]], el);
+      showFolderMenu(stack.length ? stack : [folderStack[0]], currentPopupAnchor());
       break;
     }
     case "bm-open": closePopup(); send({ cmd: "navigate", url: arg.url }); break;
     case "ext-toggle": {
       const ext = (S.extensions || []).find((x) => x.id === arg);
-      if (ext) send({ cmd: "ext-set-enabled", id: ext.id, enabled: !ext.enabled });
+      if (ext) {
+        const next = !ext.enabled;
+        ext.enabled = next; // optimistic; host full push confirms
+        send({ cmd: "ext-set-enabled", id: ext.id, enabled: next });
+        const isSwitch = el.classList.contains("switch");
+        const sw = isSwitch ? el : el.querySelector(".switch");
+        if (sw) {
+          sw.classList.toggle("on", next);
+          sw.setAttribute("aria-checked", String(next));
+          sw.title = next ? "Disable" : "Enable";
+        }
+        const lbl = isSwitch
+          ? el.closest(".menu-item")?.querySelector(".menu-label")
+          : el.querySelector(".menu-label");
+        if (lbl) {
+          if (isSwitch) {
+            lbl.innerHTML = `${esc(ext.name)}${next ? "" : '<br><span style="color:var(--text-dim);font-size:11.5px">Disabled</span>'}`;
+          } else {
+            lbl.textContent = next ? "Disable extension" : "Enable extension";
+          }
+        }
+      }
       break;
     }
     case "ext-pin": {
@@ -1509,9 +1596,11 @@ document.addEventListener("click", (e) => {
 /* ------------------------------------------------------------- internal pages */
 let lastInternalSig = null;
 let lastInternalPage = null;
+let lastInternalTabId = null;
 let internalAckRaf = 0;
 function internalSignature(tab) {
   const p = S.profile;
+  const ver = S.snapVer ?? 0;
   switch (tab.internal) {
     case "settings": {
       let bmCount = 0;
@@ -1519,9 +1608,9 @@ function internalSignature(tab) {
         bmCount += flattenBookmarks(root.children).filter((n) => n.url).length;
       }
       return JSON.stringify([
-        settingsSection, settingsQuery, p.name, p.avatar_url, p.theme_color, p.dark_theme,
-        p.bookmark_bar_mode, p.color_mode, p.font_size, p.show_home_button, p.homepage,
-        p.search_url_template, p.startup_mode, p.startup_urls, p.download_dir,
+        ver, settingsSection, settingsQuery, p.name, p.account_email, p.avatar_url, p.theme_color,
+        p.dark_theme, p.bookmark_bar_mode, p.color_mode, p.font_size, p.show_home_button,
+        p.homepage, p.search_url_template, p.startup_mode, p.startup_urls, p.download_dir,
         p.ask_where_download, p.profile_source, p.profile_dir, S.sync_ok, S.appVersion,
         p.hw_accel, p.background_mode, p.memory_saver, p.memory_saver_minutes,
         bmCount, (S.extensions || []).length,
@@ -1530,7 +1619,7 @@ function internalSignature(tab) {
     case "history": {
       const h = S.history || [];
       const last = h[h.length - 1] || {};
-      return [internalState.historyQuery, h.length, (h[0] && h[0].url) || "", last.url || "", last.title || "", closedEntriesSig()].join("|");
+      return [ver, internalState.historyQuery, h.length, (h[0] && h[0].url) || "", last.url || "", last.title || "", closedEntriesSig()].join("|");
     }
     case "bookmarks": {
       let count = 0;
@@ -1540,18 +1629,20 @@ function internalSignature(tab) {
         count += flat.filter((n) => n.url).length;
         if (!first && flat[0]) first = flat[0].name || "";
       }
-      return [internalState.bookmarksQuery, internalState.bookmarksRoot, count, first, JSON.stringify(internalState.collapsedFolders)].join("|");
+      return [ver, internalState.bookmarksQuery, internalState.bookmarksRoot, count, first, JSON.stringify(internalState.collapsedFolders)].join("|");
     }
     case "extensions":
       return (
-        JSON.stringify((S.extensions || []).map((e) => [e.id, e.enabled ? 1 : 0, e.pinned ? 1 : 0])) +
+        JSON.stringify([ver, (S.extensions || []).map((e) => [e.id, e.enabled ? 1 : 0, e.pinned ? 1 : 0, e.name, e.description, e.version, e.icon_url, (e.permissions || []).join("\u0001")])]) +
         "|" + internalState.extensionsQuery
       );
     case "downloads":
-      return JSON.stringify(S.downloads || []);
+      return JSON.stringify([ver, S.downloads || []]);
     case "newtab":
-      return JSON.stringify((S.top_sites || []).slice(0, 10).map((s) => s.url)) + "|" + p.name +
-        "|" + (S.sync_ok ? 1 : 0) + "|" + (S.bookmark_count ?? 0) + "|" + (S.extensions || []).length;
+      return JSON.stringify([
+        ver, (S.top_sites || []).slice(0, 10), p.name, p.account_email || "",
+        S.sync_ok ? 1 : 0, S.bookmark_count ?? 0, (S.extensions || []).length,
+      ]);
     default:
       return tab.internal || "";
   }
@@ -1563,7 +1654,9 @@ function renderInternal() {
   if (!page) return;
   if (!tab || !tab.internal) {
     if (!page.hidden) page.hidden = true;
+    if (internalAckRaf) { cancelAnimationFrame(internalAckRaf); internalAckRaf = 0; }
     lastInternalPage = null;
+    lastInternalTabId = null;
     lastInternalSig = null;
     return;
   }
@@ -1572,15 +1665,17 @@ function renderInternal() {
   // changed: onState fires many times per page load, and rebuilding
   // the DOM each time flickered, dropped input focus, and reset
   // scroll. Real re-renders also preserve the scroll position.
+  const samePage = tab.id === lastInternalTabId && tab.internal === lastInternalPage;
   const sig = internalSignature(tab);
-  if (tab.internal === lastInternalPage && sig === lastInternalSig) return;
-  const samePage = tab.internal === lastInternalPage;
-  const prevScroll = page.scrollTop;
+  if (samePage && sig === lastInternalSig) return;
+  const prevScroll = samePage ? page.scrollTop : 0;
   // Remember the focused field (if any) so a host-driven
   // re-render (sync/navigation changing the sig) does not steal
-  // focus/caret from text the user is actively editing.
+  // focus/caret or wipe uncommitted text in settings/NTP inputs.
   const ae = document.activeElement;
   const focusId = samePage && ae && page.contains(ae) ? ae.id : null;
+  const focusValue = focusId && "value" in ae ? ae.value : null;
+  const focusChecked = focusId && typeof ae.checked === "boolean" ? ae.checked : null;
   const selStart = ae && typeof ae.selectionStart === "number" ? ae.selectionStart : null;
   const selEnd = ae && typeof ae.selectionEnd === "number" ? ae.selectionEnd : selStart;
   const c = $("#internal-content");
@@ -1597,25 +1692,33 @@ function renderInternal() {
     default: c.innerHTML = "";
   }
   lastInternalPage = tab.internal;
+  lastInternalTabId = tab.id;
   lastInternalSig = sig;
   // Tell the host this internal page has painted so it can release the
   // previous web page held visible behind the full-window UI surface.
   // Wait two frames: the first paints the internal DOM, the second
   // ensures that frame was presented before the backdrop is hidden
-  // (no one-frame window-background flash).
+  // (no one-frame window-background flash). The ack carries tab id +
+  // page so a stale ack from a previous internal tab can never hide
+  // the new tab's freshly primed backdrop.
   if (internalAckRaf) cancelAnimationFrame(internalAckRaf);
   const ackPage = tab.internal;
+  const ackTabId = tab.id;
   internalAckRaf = requestAnimationFrame(() => {
     internalAckRaf = requestAnimationFrame(() => {
       internalAckRaf = 0;
       const t = activeTab();
-      if (t && t.internal === ackPage) send({ cmd: "internal-rendered" });
+      if (t && t.id === ackTabId && t.internal === ackPage) {
+        send({ cmd: "internal-rendered", id: ackTabId, page: ackPage });
+      }
     });
   });
-  if (samePage) page.scrollTop = prevScroll;
+  page.scrollTop = samePage ? prevScroll : 0;
   if (focusId) {
     const el = document.getElementById(focusId);
     if (el) {
+      if (focusValue !== null && "value" in el && el.value !== focusValue) el.value = focusValue;
+      if (focusChecked !== null && "checked" in el) el.checked = focusChecked;
       el.focus();
       if (selStart !== null && el.setSelectionRange) {
         try { el.setSelectionRange(selStart, selEnd === null ? selStart : selEnd); } catch (e) {}
@@ -1646,16 +1749,21 @@ function renderNewTab() {
     .join("");
   return `<div id="ntp">
     <div id="ntp-logo" aria-label="Google"><span class="l1">G</span><span class="l2">o</span><span class="l3">o</span><span class="l4">g</span><span class="l5">l</span><span class="l6">e</span></div>
-    <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off"></form>
+    <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off" value="${esc(internalState.ntpQuery || "")}"></form>
     <div id="ntp-shortcuts">${tiles}</div>
     ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions${p.account_email ? " • " + esc(p.account_email) : ""}</span></div>` : ""}
   </div>`;
 }
 function wireNewTab() {
+  const ntpInput = $("#ntp-input");
+  if (ntpInput) ntpInput.addEventListener("input", () => { internalState.ntpQuery = ntpInput.value; });
   $("#ntp-search").addEventListener("submit", (e) => {
     e.preventDefault();
     const url = resolveInput($("#ntp-input").value);
-    if (url) send({ cmd: "navigate", url });
+    if (url) {
+      internalState.ntpQuery = "";
+      send({ cmd: "navigate", url });
+    }
   });
   $$(".ntp-tile").forEach((t) =>
     t.addEventListener("click", () => send({ cmd: "navigate", url: t.dataset.ntpUrl }))
@@ -1769,8 +1877,14 @@ function bookmarkTreeHtml(nodes, depth, query) {
 
 function bookmarksCardHtml(q) {
   const roots = S.bookmarks || [];
+  const query = (q || "").trim();
+  if (query) {
+    // Chrome's bookmark manager searches across every root/folder.
+    const body = roots.map((root) => bookmarkTreeHtml(root.children, 0, query)).join("");
+    return body || `<div class="empty-state">No bookmarks match your search.</div>`;
+  }
   const root = roots.find((r) => r.key === internalState.bookmarksRoot) || roots[0];
-  const body = root ? bookmarkTreeHtml(root.children, 0, q) : "";
+  const body = root ? bookmarkTreeHtml(root.children, 0, "") : "";
   return body || `<div class="empty-state">No bookmarks here yet.</div>`;
 }
 function wireBookmarkCards() {
@@ -1982,6 +2096,7 @@ const THEME_SWATCHES = ["#202124", "#000000", "#1a73e8", "#7b1fa2", "#00695c", "
  * is wired to a real preference (see wireSettings). */
 let settingsSection = "you";
 let settingsQuery = "";
+let settingsPanelsOpen = {};
 
 const SET_NAV_ICONS = {
   you: `<circle cx="12" cy="8" r="3.6"/><path d="M5 20c1.2-3.2 3.9-4.8 7-4.8s5.8 1.6 7 4.8"/>`,
@@ -2042,19 +2157,41 @@ function applySettingsFilter() {
     if (!q) {
       sec.hidden = sec.dataset.setSec !== settingsSection;
       sec.style.display = "";
-      sec.querySelectorAll(".set-row, .set-heading, .set-card").forEach((el) => (el.style.display = ""));
+      sec.querySelectorAll(".set-row, .set-heading, .set-card, .set-panel").forEach((el) => (el.style.display = ""));
+      sec.querySelectorAll(".set-panel").forEach((pan) => {
+        pan.hidden = !settingsPanelsOpen[pan.id];
+      });
       return;
     }
     let any = false;
     sec.hidden = false;
+    const panels = Array.from(sec.querySelectorAll(".set-panel"));
+    const panelHits = new Map();
+    const toggleRows = new Set();
+    panels.forEach((pan) => {
+      const toggle = pan.dataset.for ? document.getElementById(pan.dataset.for) : null;
+      const hit = Boolean(
+        (toggle && toggle.textContent.toLowerCase().includes(q)) ||
+        pan.textContent.toLowerCase().includes(q)
+      );
+      panelHits.set(pan, hit);
+      if (toggle) toggleRows.add(toggle);
+    });
     sec.querySelectorAll(".set-row").forEach((r) => {
-      const hit = r.textContent.toLowerCase().includes(q);
+      let insidePanel = null;
+      for (const pan of panels) {
+        if (pan.contains(r)) { insidePanel = pan; break; }
+      }
+      const hit = insidePanel
+        ? panelHits.get(insidePanel)
+        : (toggleRows.has(r) || r.textContent.toLowerCase().includes(q));
       r.style.display = hit ? "" : "none";
       if (hit) any = true;
     });
-    sec.querySelectorAll(".set-panel").forEach((pan) => {
-      const r = pan.dataset.for ? document.getElementById(pan.dataset.for) : null;
-      pan.style.display = !r || r.style.display !== "none" ? "" : "none";
+    panels.forEach((pan) => {
+      const hit = Boolean(panelHits.get(pan));
+      pan.style.display = hit ? "" : "none";
+      pan.hidden = !hit;
     });
     sec.querySelectorAll(".set-heading").forEach((h) => (h.style.display = any ? "" : "none"));
     sec.querySelectorAll(".set-card").forEach((c) => {
@@ -2119,7 +2256,7 @@ function renderSettings() {
         `<span class="set-chev">${icon("chevronDown", 20)}</span>`,
         `id="set-clear-btn"`
       )}
-      <div class="set-panel" id="set-clear-panel" data-for="set-clear-btn" hidden>
+      <div class="set-panel" id="set-clear-panel" data-for="set-clear-btn" ${settingsPanelsOpen["set-clear-panel"] ? "" : "hidden"}>
         ${row("Time range", "", `<select class="set-select" id="set-clear-range">
             <option value="3600">Last hour</option>
             <option value="86400">Last 24 hours</option>
@@ -2195,10 +2332,11 @@ function renderSettings() {
     "https://www.duckduckgo.com/?q={searchTerms}": "DuckDuckGo",
     "https://www.bing.com/search?q={searchTerms}": "Bing",
   };
-  const engineOptions = Object.entries(engines)
-    .map(([tpl, name]) => `<option value="${esc(tpl)}" ${p.search_url_template === tpl ? "selected" : ""}>${esc(name)}</option>`)
-    .join("");
   const isCustomEngine = !Object.prototype.hasOwnProperty.call(engines, p.search_url_template);
+  const engineOptions = (isCustomEngine ? `<option value="${esc(p.search_url_template || "")}" selected>Custom search engine</option>` : "") +
+    Object.entries(engines)
+      .map(([tpl, name]) => `<option value="${esc(tpl)}" ${p.search_url_template === tpl ? "selected" : ""}>${esc(name)}</option>`)
+      .join("");
   const searchInner = `<div class="set-card">
       ${row("Search engine used in the address bar", "", `<select class="set-select" id="set-search-engine">${engineOptions}</select>`)}
       ${row(
@@ -2468,7 +2606,11 @@ function wireSettings() {
   const clearBtn = $("#set-clear-btn");
   if (clearBtn) clearBtn.addEventListener("click", () => {
     const panel = $("#set-clear-panel");
-    if (panel) panel.hidden = !panel.hidden;
+    if (panel) {
+      const open = panel.hidden;
+      panel.hidden = !open;
+      settingsPanelsOpen[panel.id] = open;
+    }
   });
   const clearGo = $("#set-clear-go");
   if (clearGo) clearGo.addEventListener("click", () => {
@@ -2608,6 +2750,7 @@ function renderSuggestions() {
     row.addEventListener("mouseenter", () => setStatus(sugUrl(row)));
   });
 }
+omniDrop.addEventListener("mouseleave", () => setStatus(""));
 function sugUrl(row) {
   const sug = omniSuggestions[Number(row.dataset.sug)];
   return sug ? sug.url : "";
@@ -2633,7 +2776,14 @@ omniInput.addEventListener("focus", () => {
   send({ cmd: "omnibox-focus" });
   omniEditing = true;
   omniBox.classList.add("focused");
-  omniInput.select();
+  if (omniRestoreSelection && omniSavedSelStart !== null) {
+    try {
+      omniInput.setSelectionRange(omniSavedSelStart, omniSavedSelEnd === null ? omniSavedSelStart : omniSavedSelEnd);
+    } catch (e) {}
+  } else {
+    omniInput.select();
+  }
+  omniRestoreSelection = false;
   renderSuggestions();
 });
 omniInput.addEventListener("blur", () => {
@@ -2646,6 +2796,8 @@ omniInput.addEventListener("blur", () => {
   omniEditing = false;
   if (windowBlur) {
     omniWasEditingAtWindowBlur = true;
+    omniSavedSelStart = typeof omniInput.selectionStart === "number" ? omniInput.selectionStart : null;
+    omniSavedSelEnd = typeof omniInput.selectionEnd === "number" ? omniInput.selectionEnd : omniSavedSelStart;
     // Keep the host's editing flag set across the Alt-Tab: on
     // return, the host focuses the UI surface (not the page)
     // while this is true. (Focus event on return re-sends
@@ -2653,6 +2805,9 @@ omniInput.addEventListener("blur", () => {
     send({ cmd: "omnibox-focus" });
   } else {
     omniDirty = false;
+    omniSavedSelStart = null;
+    omniSavedSelEnd = null;
+    omniRestoreSelection = false;
     send({ cmd: "omnibox-blur" });
   }
   if (omniBox.classList.contains("focused")) omniBox.classList.remove("focused");
@@ -2667,6 +2822,8 @@ window.addEventListener("focus", () => {
     omniWasEditingAtWindowBlur = false;
     omniEditing = true;
     omniBox.classList.add("focused");
+    // Preserve text + caret/selection across Alt-Tab (don't select-all).
+    omniRestoreSelection = true;
     omniInput.focus();
   }
 });
@@ -2874,19 +3031,25 @@ $("#win-close").addEventListener("click", () => send({ cmd: "close-window" }));
 
 /* find bar */
 function showFindBar(focus) {
+  hideTabTooltip();
+  hideSuggestions();
   const bar = $("#find-bar");
   bar.hidden = false;
-  gateUntilExpanded(bar);
-  syncPopupExpanded();
-  const input = $("#find-input");
-  if (focus) {
+  const focusInput = () => {
+    if (bar.hidden) return;
+    const input = $("#find-input");
     input.focus();
     input.select();
-  }
+  };
+  // Focus can only land once visibility gating is cleared; pass it as
+  // the reveal callback (runs immediately if the bar already fits).
+  gateUntilExpanded(bar, focus ? focusInput : null);
+  syncPopupExpanded();
 }
 function hideFindBar() {
-  ungateReveal($("#find-bar"));
-  $("#find-bar").hidden = true;
+  const bar = $("#find-bar");
+  bar.hidden = true;
+  ungateReveal(bar);
   syncPopupExpanded();
   send({ cmd: "find-close" });
 }
@@ -3039,6 +3202,7 @@ function tsOutside(e) {
 }
 function openTabSearch() {
   if (!S || !(S.tabs || []).length) return;
+  hideTabTooltip();
   closePopup();
   hideSuggestions();
   const p = $("#tabsearch-popup");
@@ -3046,13 +3210,18 @@ function openTabSearch() {
   p.style.top = chromeH + 4 + "px";
   p.style.left = "8px";
   p.hidden = false;
-  gateUntilExpanded(p);
   tsOpen = true;
   tsSelected = Math.max(0, (S.tabs || []).findIndex((t) => t.id === S.activeTabId));
   $("#tabsearch-input").value = "";
   renderTabSearch();
+  // Focus after reveal: an input inside visibility:hidden cannot be focused.
+  gateUntilExpanded(p, () => {
+    if (!tsOpen || p.hidden) return;
+    const input = $("#tabsearch-input");
+    input.focus();
+    input.select();
+  });
   syncPopupExpanded();
-  $("#tabsearch-input").focus();
   // Guard the deferred attach: closing the popup before this timer runs
   // must not leave tsOutside registered on document after it closed.
   setTimeout(() => {
@@ -3061,9 +3230,10 @@ function openTabSearch() {
 }
 function closeTabSearch() {
   if (!tsOpen) return;
-  ungateReveal($("#tabsearch-popup"));
   tsOpen = false;
-  $("#tabsearch-popup").hidden = true;
+  const p = $("#tabsearch-popup");
+  p.hidden = true;
+  ungateReveal(p);
   document.removeEventListener("mousedown", tsOutside, true);
   syncPopupExpanded();
 }
@@ -3212,6 +3382,7 @@ document.addEventListener("contextmenu", (e) => {
 }, true);
 
 function openContextPopup(html, x, y) {
+  hideTabTooltip();
   if (tsOpen) closeTabSearch();
   hideSuggestions();
   const p = $("#menu-popup");
@@ -3284,7 +3455,6 @@ function showBookmarkContextMenu(node, x, y) {
     html += `<div class="menu-separator"></div>`;
   } else {
     html += menuItem("plus", "Open in new tab", "ctx-open-tab-bg", node.url);
-    html += menuItem("restoreIcon", "Open in new window", "ctx-open-tab", node.url);
     html += `<div class="menu-separator"></div>`;
     html += menuItem("external", "Copy link address", "ctx-copy", node.url);
     html += `<div class="menu-separator"></div>`;
@@ -3300,7 +3470,6 @@ window.__rustChromeContextMenu = (x, y, href) => {
   if (href) {
     html += menuItem("plus", "Open link in new tab", "ctx-open-tab-bg", href);
     html += menuItem("incognito", "Open link in Incognito tab", "ctx-open-incognito", href);
-    html += menuItem("restoreIcon", "Open link in new window", "ctx-open-tab", href);
     html += `<div class="menu-separator"></div>`;
     html += menuItem("external", "Copy link address", "ctx-copy", href);
     html += `<div class="menu-separator"></div>`;
@@ -3350,9 +3519,14 @@ window.addEventListener("dragover", (e) => {
 window.addEventListener("drop", (e) => {
   if (tabDrag && isTabDragEvent(e)) return; // tab reorder, not a URL drop
   const raw = dropText(e);
-  if (!raw) return;
   const el = e.target && e.target.closest ? e.target : null;
   if (!el) return;
+  const editable = el.closest("input, textarea, [contenteditable='true'], [contenteditable='']");
+  // Never let an unhandled URL/text drop navigate the UI WebView
+  // document away from the chrome (internal pages, popups, NTP).
+  // Editable fields keep native text-drop insertion.
+  if (!editable && !el.closest("#omnibox-wrap")) e.preventDefault();
+  if (!raw) return;
   if (el.closest("#omnibox-wrap")) {
     // Dragging the omnibox's own selection within itself: let the
     // native text-move happen instead of replacing the value.
@@ -3361,8 +3535,13 @@ window.addEventListener("drop", (e) => {
     e.preventDefault();
     omniInput.value = raw;
     omniInput.focus();
+    omniInput.select();
+    // Update omniDirty / suggestions / live-suggest timer as if typed
+    // (a focused omnibox gets no focus event from this drop).
+    omniInput.dispatchEvent(new Event("input", { bubbles: true }));
     return;
   }
+  if (editable) return;
   const url = resolveInput(raw);
   if (!url) return;
   const tabEl = el.closest(".tab");
@@ -3462,6 +3641,10 @@ window.addEventListener("resize", () => {
   // popup against its anchor instead (real window resizes keep it
   // attached; positions are clamped to the viewport).
   if (popupPosFn) requestAnimationFrame(popupPosFn);
+  // Keep a bounded popup's slice in sync when the window itself is
+  // resized while it is open (tab search list does not use vh, but
+  // this also re-clamps the host rect after DPI/height changes).
+  syncPopupExpanded();
   // Popup expand/collapse changes only the UI surface HEIGHT. Width-
   // dependent layout (bookmark overflow, tab scroll arrows) does not
   // change, so don't re-measure the whole bookmark bar on every
@@ -3474,6 +3657,7 @@ window.addEventListener("resize", () => {
       requestAnimationFrame(() => {
         resizeMeasureQueued = false;
         measureBookmarkBar();
+        ensureTabVisible($("#tabs"), $("#tabs .tab.active"));
         updateTabScrollButtons();
       });
     }
@@ -3625,14 +3809,19 @@ window.__chromeUi = {
   onPopupExpanded() {
     const p = $("#menu-popup");
     if (!p.hidden && popupPosFn) popupPosFn();
-    for (const el of [...revealPendingEls]) {
-      if (el.hidden) { ungateReveal(el); continue; }
-      if (el.style.visibility !== "") el.style.visibility = "";
-      revealPendingEls.delete(el);
-      clearTimeout(el._revealTimer);
-      el._revealTimer = 0;
-    }
+    for (const el of [...revealPendingEls]) ungateReveal(el);
     popupRevealPending = false;
+  },
+  // Host collapsed the surface without a UI popup-closed round-trip
+  // (fullscreen toggle, tab-switch dismissal): reset the mirror and
+  // close any popup so the next open always sends a fresh popup-open.
+  onPopupCollapsed() {
+    popupSentH = 0;
+    popupExpandedDesired = false;
+    if (!$("#menu-popup").hidden) closePopup();
+    if (!omniDrop.hidden) hideSuggestions();
+    if (!$("#find-bar").hidden) hideFindBar();
+    if (tsOpen) closeTabSearch();
   },
 };
 

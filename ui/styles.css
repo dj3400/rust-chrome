@@ -60,6 +60,9 @@ button {
 button svg, .tab-close svg, .menu-item svg {
   width: 20px; height: 20px; fill: currentColor; flex: none;
 }
+.tab-audio svg, .tab-favicon svg, .omni-row svg, .ts-pin, .set-nav-item svg, .set-nav-ext svg, .set-chev svg {
+  fill: currentColor;
+}
 
 svg { pointer-events: none; }
 
@@ -505,7 +508,7 @@ svg { pointer-events: none; }
   font: inherit;
   font-size: 14px;
 }
-#tabsearch-list { max-height: 46vh; overflow-y: auto; }
+#tabsearch-list { max-height: 240px; overflow-y: auto; }
 .ts-item { display: flex; align-items: center; gap: 8px; padding: 6px 12px; cursor: pointer; }
 .ts-item:hover, .ts-item.selected { background: var(--hover); }
 .ts-item img { width: 16px; height: 16px; flex: none; }
@@ -795,7 +798,7 @@ select {
   flex: none;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: calc(100vh - var(--chrome-offset, 92px));
   overflow-y: auto;
   padding: 14px 12px 24px 16px;
   box-sizing: border-box;

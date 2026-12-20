@@ -1453,24 +1453,50 @@ impl InnerWebView {
 
   pub fn set_visible(&self, visible: bool) -> Result<()> {
     unsafe {
-      // Idempotent: layout()/focus/resize paths routinely re-assert
-      // the desired visibility; calling ShowWindow/SetIsVisible on an
-      // already-correct surface can force a visible repaint flash.
-      if IsWindowVisible(self.hwnd) == visible {
-        return Ok(());
-      }
+      // Idempotent per surface state, not effective visibility:
+      // IsWindowVisible(child) is false whenever the top-level parent is
+      // hidden/minimized, which would make hide calls no-ops (leaving
+      // WS_VISIBLE/controller-visible children behind a hidden window)
+      // and re-show calls fire repeatedly. Check the controller's own
+      // IsVisible plus our own GWL_STYLE WS_VISIBLE bit so each half
+      // heals independently if one was dropped during activation churn.
+      let mut ctrl_vis = BOOL(0);
+      let ctrl_vis = self.controller.IsVisible(&mut ctrl_vis).is_ok() && ctrl_vis.0 != 0;
+      let own_vis = (GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0) != 0;
       if visible {
         // Make the controller visible before showing the HWND so the
         // compositor surface is already active when the window appears.
-        self.controller.SetIsVisible(true)?;
-        let _ = ShowWindow(self.hwnd, SW_SHOW);
+        if !ctrl_vis {
+          self.controller.SetIsVisible(true)?;
+        }
+        if !own_vis {
+          let _ = ShowWindow(self.hwnd, SW_SHOW);
+        }
       } else {
-        let _ = ShowWindow(self.hwnd, SW_HIDE);
-        self.controller.SetIsVisible(false)?;
+        if own_vis {
+          let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        if ctrl_vis {
+          self.controller.SetIsVisible(false)?;
+        }
       }
     }
 
     Ok(())
+  }
+
+  /// Whether this surface is meant to be visible: both its HWND carries
+  /// WS_VISIBLE and its WebView2 controller reports visible. Unlike
+  /// IsWindowVisible this ignores the parent's visibility, so layout can
+  /// detect a visible HWND whose controller was hidden (or vice versa)
+  /// even while the top-level window is hidden/minimized.
+  pub fn is_visible(&self) -> bool {
+    unsafe {
+      let mut ctrl_vis = BOOL(0);
+      let ctrl_vis = self.controller.IsVisible(&mut ctrl_vis).is_ok() && ctrl_vis.0 != 0;
+      let own_vis = (GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0) != 0;
+      ctrl_vis && own_vis
+    }
   }
 
   pub fn focus(&self) -> Result<()> {

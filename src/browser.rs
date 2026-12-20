@@ -990,6 +990,10 @@ mod imp {
         /// SPA replaceState sites can fire url-change at input rate,
         /// and each pass used to rewrite the whole overlay file).
         last_persist_write_ms: u64,
+        /// Session fields were updated in memory but not yet written to
+        /// disk (throttled URL/title drift); flushed by the idle tick once
+        /// the throttle window elapses.
+        session_dirty: bool,
         /// Cached bound_factor (value, computed-at ms): resolving it
         /// enumerates child windows + class names, which ran on
         /// every Resized event during drags. 1s TTL is ample: child
@@ -1213,7 +1217,6 @@ mod imp {
     extern "system" {
         fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
         fn LockWindowUpdate(hwnd: *mut std::ffi::c_void) -> i32;
-        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
         fn GetWindow(hwnd: *mut std::ffi::c_void, u_cmd: u32) -> *mut std::ffi::c_void;
         fn GetWindowRect(hwnd: *mut std::ffi::c_void, lp_rect: *mut std::ffi::c_void) -> i32;
         fn GetClassNameW(hwnd: *mut std::ffi::c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
@@ -2412,16 +2415,16 @@ mod imp {
             // set_visible during activation churn). The GeomTick
             // watchdog must treat that as drift so layout retries.
             if !fs_active {
-                if let Some(h) = self.ui_hwnd {
-                    if unsafe { IsWindowVisible(h as *mut std::ffi::c_void) } == 0 {
+                if let Some(ui) = &self.ui {
+                    if !ui.is_visible() {
                         return true;
                     }
                 }
             }
             if let Some(tab) = self.active_tab() {
                 if tab.internal.is_none() && tab.webview.is_some() {
-                    if let Some(h) = tab.hwnd {
-                        if unsafe { IsWindowVisible(h as *mut std::ffi::c_void) } == 0 {
+                    if let Some(wv) = &tab.webview {
+                        if !wv.is_visible() {
                             return true;
                         }
                     }
@@ -2483,7 +2486,10 @@ mod imp {
             let h = self.ui_expand_css_h.get();
             if h > 0.0 {
                 let want = (h * dsf).round() as i32;
-                (full.0, full.1, full.2, want.clamp(1, full.3))
+                // Never shrink the UI surface below the chrome strip:
+                // a bounded request must only add space below the strip.
+                let strip_h = self.surface_layout().0.3.max(1);
+                (full.0, full.1, full.2, want.clamp(strip_h, full.3.max(strip_h)))
             } else {
                 full
             }
@@ -2645,16 +2651,24 @@ mod imp {
             // mismatch would strand it forever (dead clicks after
             // Alt-Tab). So every visibility gate below also fires
             // when reality disagrees with the desired state.
-            let vis_of = |h: Option<isize>| -> Option<bool> {
-                h.map(|h| unsafe { IsWindowVisible(h as *mut std::ffi::c_void) } != 0)
-            };
+            let ui_vis = self.ui.as_ref().map(|u| u.is_visible()).unwrap_or(false);
             if let Some(ui) = &self.ui {
                 if fs_active {
                     // True fullscreen: hide the Chrome UI strip entirely
                     // and shrink it to nothing so the hidden surface can
                     // never intercept clicks meant for the page.
+                    let was_expanded = self.ui_expanded;
                     self.ui_expanded = false;
-                    if self.ui_applied_visible != Some(false) || vis_of(self.ui_hwnd) == Some(true) {
+                    if was_expanded {
+                        // Fullscreen collapsed the surface behind the UI's
+                        // back; reset its popup mirror so the next popup
+                        // sends a fresh popup-open instead of thinking the
+                        // host is still expanded.
+                        let _ = ui.evaluate_script(
+                            "window.__chromeUi && window.__chromeUi.onPopupCollapsed && window.__chromeUi.onPopupCollapsed()",
+                        );
+                    }
+                    if self.ui_applied_visible != Some(false) || ui_vis {
                         // Cache ONLY on success: a failed apply here
                         // (activation churn) otherwise desyncs the
                         // cache from the real visibility forever —
@@ -2677,7 +2691,7 @@ mod imp {
                     // resizes/DPI changes. No-op when nothing drifted.
                     // An internal page owns the whole window and must
                     // never be clipped to a bounded popup slice.
-                    if self.ui_applied_visible != Some(true) || vis_of(self.ui_hwnd) == Some(false) {
+                    if self.ui_applied_visible != Some(true) || !ui_vis {
                         if ui.set_visible(true).is_ok() {
                             self.ui_applied_visible = Some(true);
                         }
@@ -2694,7 +2708,7 @@ mod imp {
                         self.ui_applied_dsf = dsf;
                     }
                 } else {
-                    if self.ui_applied_visible != Some(true) || vis_of(self.ui_hwnd) == Some(false) {
+                    if self.ui_applied_visible != Some(true) || !ui_vis {
                         if ui.set_visible(true).is_ok() {
                             self.ui_applied_visible = Some(true);
                         }
@@ -2733,14 +2747,14 @@ mod imp {
                             tab.applied_rect = Some(desired);
                             tab.applied_dsf = dsf;
                         }
-                        if tab.applied_visible != Some(true) || vis_of(tab.hwnd) == Some(false) {
+                        if tab.applied_visible != Some(true) || !wv.is_visible() {
                             if wv.set_visible(true).is_ok() {
                                 tab.applied_visible = Some(true);
                             }
                         }
                         continue;
                     }
-                    if tab.applied_visible != Some(false) || vis_of(tab.hwnd) == Some(true) {
+                    if tab.applied_visible != Some(false) || wv.is_visible() {
                         // Cache only on success: a dropped visibility
                         // change during activation churn must retry,
                         // not strand an invisible background page.
@@ -2771,7 +2785,7 @@ mod imp {
                         tab.applied_dsf = dsf;
                     }
                     let was_hidden =
-                        tab.applied_visible != Some(true) || vis_of(tab.hwnd) == Some(false);
+                        tab.applied_visible != Some(true) || !wv.is_visible();
                     if was_hidden {
                         if wv.set_visible(true).is_ok() {
                             tab.applied_visible = Some(true);
@@ -3116,6 +3130,8 @@ mod imp {
         fn save_and_refresh(&mut self) {
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 eprintln!("warning: {e}");
+            } else {
+                self.session_dirty = false;
             }
             self.refresh_snapshot();
             self.apply_ui_zoom();
@@ -3430,8 +3446,11 @@ mod imp {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                     if t.id != self.active_id || t.internal.is_some() {
                         if let Some(wv) = &t.webview {
-                            let _ = wv.set_visible(false);
-                            t.applied_visible = Some(false);
+                            // Only cache success: a failed hide must be retried
+                            // by layout instead of being treated as applied.
+                            if wv.set_visible(false).is_ok() {
+                                t.applied_visible = Some(false);
+                            }
                         }
                     }
                 }
@@ -3530,7 +3549,7 @@ mod imp {
                         && a.pinned == b.pinned
                         && (a.zoom - b.zoom).abs() < 0.001
                 });
-            if unchanged {
+            if unchanged && !self.session_dirty {
                 // SPA navigations call this constantly; the session
                 // did not change, so skip rewriting the overlay file.
                 return;
@@ -3538,9 +3557,10 @@ mod imp {
             // Structural changes (tab add/remove/reorder, active
             // switch, pin/internal flips) write immediately.
             // Url/title-only drift (SPA replaceState churn during
-            // playback or scroll) throttles disk writes to 5s: the
-            // in-memory baseline always updates above, so the next
-            // persist after the window flushes the latest urls.
+            // playback or scroll) throttles disk writes to 5s. Track
+            // session_dirty so the in-memory baseline update doesn't make
+            // the next call look unchanged and strand the stale disk copy;
+            // IdleTick flushes it once the throttle window elapses.
             let structural = self.local.session_tabs.len() != new_tabs.len()
                 || self.local.session_active != active_pos
                 || self.local.session_tabs.iter().zip(new_tabs.iter()).any(|(a, b)| {
@@ -3548,12 +3568,14 @@ mod imp {
                 });
             self.local.session_active = active_pos;
             self.local.session_tabs = new_tabs;
+            self.session_dirty = true;
             let now_ms = unix_now_ms();
             if structural || now_ms.saturating_sub(self.last_persist_write_ms) >= 5000 {
                 self.last_persist_write_ms = now_ms;
                 if let Err(e) = profile_sync::save_local_state(&self.local) {
                     debug_log(&format!("session persist failed: {e}"));
                 } else {
+                    self.session_dirty = false;
                     self.last_state_save_unix = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
@@ -3572,6 +3594,8 @@ mod imp {
             self.history_dirty = false;
             if let Err(e) = profile_sync::save_local_state(&self.local) {
                 debug_log(&format!("exit state flush failed: {e}"));
+            } else {
+                self.session_dirty = false;
             }
         }
 
@@ -3587,6 +3611,7 @@ mod imp {
                     debug_log(&format!("throttled state save failed: {e}"));
                 } else {
                     self.last_state_save_unix = now;
+                    self.session_dirty = false;
                 }
             }
         }
@@ -3747,6 +3772,13 @@ mod imp {
             if self.ext_recreate_pending.is_some() {
                 return;
             }
+            // Release held backdrop/prewarm surfaces before dropping the
+            // tab webviews: they live outside `tabs` (retired backdrop) or
+            // would be re-shown by a stale id after recreate, and keeping
+            // the old controllers alive defeats the old-environment
+            // release that phase 2 waits for.
+            self.clear_internal_backdrop();
+            self.prewarm_id = None;
             // Leaving the old webviews fullscreen while replacing them
             // would keep the new page in host fullscreen with the Chrome
             // UI hidden. Exit first; the rebuilt page starts windowed.
@@ -3805,6 +3837,10 @@ mod imp {
             let Some(jobs) = self.ext_recreate_pending.take() else {
                 return;
             };
+            // Defensive: clear any backdrop/prewarm ids that could refer to
+            // pre-recreate surfaces before the rebuilt webviews enter layout.
+            self.clear_internal_backdrop();
+            self.prewarm_id = None;
             for (id, url, y) in jobs {
                 if self.tab_mut(id).is_none() {
                     continue;
@@ -4528,7 +4564,6 @@ mod imp {
                 items.push(json!({"sep":true}));
             } else if !node_url.is_empty() {
                 items.push(json!({"label":"Open in new tab","action":"open-tab-bg","arg":node_url}));
-                items.push(json!({"label":"Open in new window","action":"open-tab","arg":node_url}));
                 items.push(json!({"sep":true}));
                 items.push(json!({"label":"Copy link address","action":"copy-text","arg":node_url}));
                 items.push(json!({"sep":true}));
@@ -4582,6 +4617,14 @@ mod imp {
                 return false; // pinned tabs close only after unpinning
             }
             let tab = self.tabs.remove(pos);
+            // Drop stale held-surface ids if they named the removed tab
+            // (background tab close while it was a backdrop/prewarm target).
+            if self.internal_backdrop == Some(id) {
+                self.internal_backdrop = None;
+            }
+            if self.prewarm_id == Some(id) {
+                self.prewarm_id = None;
+            }
             if let (Some(core), Some(token)) = (&tab.fs_core, tab.fs_token) {
                 let _ = unsafe { core.remove_ContainsFullScreenElementChanged(token) };
             }
@@ -5049,6 +5092,11 @@ mod imp {
                     tab.hist_index = None;
                     tab.pending_hist = None;
                 }
+                // The internal tab may have held its previous page surface
+                // behind the UI (convert_active_to_internal): release it
+                // now that a fresh web page is active, and hide any other
+                // tab still parked as an internal backdrop.
+                self.clear_internal_backdrop();
             } else if let Some(tab) = self.active_tab_mut() {
                 if let Some(wv) = &tab.webview {
                     wv.load_url(url).map_err(|e| format!("navigation failed: {e}"))?;
@@ -5446,11 +5494,15 @@ mod imp {
                     self.set_ui_expanded(false, 0.0);
                 }
                 "internal-rendered" => {
-                    let active_internal = self
-                        .active_tab()
-                        .map(|t| t.internal.is_some())
-                        .unwrap_or(false);
-                    if active_internal {
+                    // Only the currently active internal tab/page may release
+                    // its backdrop; a late ack from a previous internal tab
+                    // must not uncover the blank window behind a fresh page.
+                    let id = value["id"].as_u64().unwrap_or(0);
+                    let page = value["page"].as_str().unwrap_or("");
+                    let ok = id != 0
+                        && id == self.active_id
+                        && self.active_tab().and_then(|t| t.internal.as_deref()) == Some(page);
+                    if ok {
                         self.clear_internal_backdrop();
                     }
                 }
@@ -6313,13 +6365,10 @@ mod imp {
                 // YouTube (real Chrome imports the sign-in state;
                 // app-bound cookie encryption blocks that here).
                 if self.tabs.iter().any(|t| t.id == tab_id) {
-                    self.active_id = tab_id;
-                    self.dismiss_ui_popups();
-                    self.revive_tab_if_discarded(tab_id);
-                    self.touch_tab_activity(tab_id);
-                    self.layout();
-                    self.push_state();
-                    self.persist_session();
+                    // Route through the shared activation path so popup
+                    // dismissal, backdrop priming/clearing and prewarm state
+                    // stay consistent with tab-click activation.
+                    self.activate_tab_by_id(tab_id);
                     if let Some(wv) = self.tab_mut(tab_id).and_then(|t| t.webview.as_ref()) {
                         let _ = wv.load_url("https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fwww.youtube.com%2F");
                         let _ = wv.focus();
@@ -6402,7 +6451,6 @@ mod imp {
                 let mut items: Vec<Value> = Vec::new();
                 if !href.is_empty() {
                     items.push(json!({"label":"Open link in new tab","action":"open-tab-bg","arg":href}));
-                    items.push(json!({"label":"Open link in new window","action":"open-tab","arg":href}));
                     items.push(json!({"label":"Save link as\u{2026}","action":"save-link","arg":href}));
                     items.push(json!({"sep":true}));
                     items.push(json!({"label":"Copy link address","action":"copy-text","arg":href}));
@@ -6947,6 +6995,7 @@ mod imp {
             last_state_save_unix: 0,
             last_resize_push_ms: 0,
             last_persist_write_ms: 0,
+            session_dirty: false,
             bound_cache: std::cell::Cell::new((0.0, 0)),
             cursor_icon_code: std::cell::Cell::new(0),
             ui_expanded: false,
@@ -8136,6 +8185,9 @@ mod imp {
                 }
                 Event::UserEvent(UserEvent::IdleTick) => {
                     app.save_window_placement();
+                    // Flush throttled SPA URL/title session drift once its
+                    // 5s window elapses, even if no further event arrives.
+                    app.persist_session();
                     if app.local.memory_saver.unwrap_or(true)
                         && app.ext_recreate_pending.is_none()
                     {
@@ -8156,6 +8208,8 @@ mod imp {
                                 || tab.loading
                                 || tab.audible
                                 || fs_tab == Some(tab.id)
+                                || app.internal_backdrop == Some(tab.id)
+                                || app.prewarm_id == Some(tab.id)
                                 || now.saturating_sub(tab.last_active_unix) <= threshold
                             {
                                 continue;

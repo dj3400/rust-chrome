@@ -2146,6 +2146,12 @@ impl WebView {
     self.webview.set_visible(visible)
   }
 
+  /// Whether the webview's HWND and controller both report visible.
+  #[cfg(windows)]
+  pub fn is_visible(&self) -> bool {
+    self.webview.is_visible()
+  }
+
   /// Try moving focus to the webview.
   pub fn focus(&self) -> Result<()> {
     self.webview.focus()
