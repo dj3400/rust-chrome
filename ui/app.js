@@ -86,6 +86,11 @@ function send(obj) {
 /* ------------------------------------------------------------- state */
 let S = null;
 let nativeReceived = false;
+// snapVer of the last full state push merged into S. Light pushes are
+// only safe to merge onto that exact snapshot; if a full push was lost
+// (evaluate_script raced a reload) we must ignore the partial state and
+// ask the host to resend instead of replacing S with a partial object.
+let lastFullSnapVer = null;
 let omniEditing = false;
 // Chrome keeps an in-progress omnibox edit across a window
 // Alt-Tab round-trip (text and focus); it only cancels the edit
@@ -108,28 +113,40 @@ let internalState = {
   bookmarksRoot: "bookmark_bar",
   extensionsQuery: "",
   collapsedFolders: {},
-  ntpQuery: "",
+  ntpQueries: {},
+  settingsClearDone: false,
+  settingsClear: { history: true, downloads: false, cookies: true, cache: true },
 };
 
 window.__chrome = {
   onState(state) {
     nativeReceived = true;
+    const ver = state.snapVer ?? 0;
     // Light pushes (same snapVer) carry only volatile fields;
     // merge them into the existing state so the heavy arrays
     // (history/bookmarks/extensions) keep their identity and
     // downstream renderers can skip re-rendering unchanged data.
-    if (state._light && S && state.snapVer === S.snapVer) {
-      S.tabs = state.tabs;
-      S.activeTabId = state.activeTabId;
-      S.maximized = state.maximized;
-      S.bookmarkBarVisible = state.bookmarkBarVisible;
-      S.closedEntries = state.closedEntries;
-      S.closedCount = state.closedCount;
-      S.downloads = state.downloads;
-      S.findStatus = state.findStatus;
-      S.appVersion = state.appVersion;
+    if (state._light) {
+      if (S && lastFullSnapVer === ver) {
+        S.tabs = state.tabs;
+        S.activeTabId = state.activeTabId;
+        S.maximized = state.maximized;
+        S.bookmarkBarVisible = state.bookmarkBarVisible;
+        S.closedEntries = state.closedEntries;
+        S.closedCount = state.closedCount;
+        S.downloads = state.downloads;
+        S.findStatus = state.findStatus;
+        S.appVersion = state.appVersion;
+        S.snapVer = ver;
+      } else {
+        // Never replace S with a partial light state: request a full
+        // resend from the host and wait for it.
+        send({ cmd: "resync-state" });
+        return;
+      }
     } else {
       S = state;
+      lastFullSnapVer = ver;
       // A full push may carry fresher history (host refreshes the
       // snapshot lazily); rebuild an open omnibox dropdown from it.
       if (window.__omniReadyReady && !omniDrop.hidden) renderSuggestions();
@@ -453,6 +470,7 @@ function renderWindowControls() {
 
 let lastTabsSig = "";
 let lastEnsuredActiveId = null;
+let lastRenderedActiveTabId = null;
 /* Chrome: the tab strip scrolls when tabs overflow instead of
    clipping them unreachable. Wheel over the strip scrolls
    horizontally, arrow buttons appear at the strip ends, and
@@ -582,6 +600,10 @@ document.addEventListener("drop", (e) => {
   tabDrag.commit(tabDrag.insertAt(e.clientX));
 }, true);
 function renderTabs() {
+  if (S.activeTabId !== lastRenderedActiveTabId) {
+    lastRenderedActiveTabId = S.activeTabId;
+    hideTabTooltip();
+  }
   // Structural sig: tab ids (in order), internal kind, pinned.
   // Everything else — title, favicon, loading spinner, audible
   // speaker, discarded fade, active highlight — patches in place
@@ -628,6 +650,15 @@ function renderTabs() {
           el.dataset.fav = "";
           fav.innerHTML = `<span class="spinner"></span>`;
         }
+      } else if (fav && tab.internal) {
+        // Internal pages have their own icons (Chrome logo, history,
+        // settings...). Re-rendering them as a generic globe on a later
+        // state push was a visible regression.
+        const wantFav = "__internal__:" + tab.internal;
+        if (el.dataset.fav !== wantFav || fav.querySelector(".spinner") || !fav.firstElementChild) {
+          el.dataset.fav = wantFav;
+          fav.innerHTML = internalIcon(tab.internal);
+        }
       } else if (fav && tab.url && !tab.internal) {
         const wantFav = faviconUrl(tab.url);
         const img = fav.querySelector("img");
@@ -646,7 +677,10 @@ function renderTabs() {
           const nimg = fav.querySelector("img");
           if (nimg) {
             nimg.addEventListener("error", () => {
-              if (nimg.parentNode === fav) fav.innerHTML = icon("globe", 16);
+              if (nimg.parentNode === fav) {
+                el.dataset.fav = "__globe__";
+                fav.innerHTML = icon("globe", 16);
+              }
             });
           }
         }
@@ -664,8 +698,8 @@ function renderTabs() {
       if (S.activeTabId !== lastEnsuredActiveId) {
         lastEnsuredActiveId = S.activeTabId;
         ensureTabVisible(wrap0, wrap0.querySelector(".tab.active"));
+        updateTabScrollButtons();
       }
-      updateTabScrollButtons();
       return;
     }
   }
@@ -686,12 +720,17 @@ function renderTabs() {
     el.addEventListener("mouseleave", () => { hideTabTooltip(); cancelTabPrewarm(tab.id); });
     let fav;
     if (tab.loading) {
+      el.dataset.fav = "";
       fav = `<span class="tab-favicon"><span class="spinner"></span></span>`;
     } else if (tab.internal) {
+      el.dataset.fav = "__internal__:" + tab.internal;
       fav = `<span class="tab-favicon">${internalIcon(tab.internal)}</span>`;
     } else if (tab.url) {
-      fav = `<span class="tab-favicon"><img src="${esc(faviconUrl(tab.url))}" alt=""></span>`;
+      const wantFav = faviconUrl(tab.url);
+      el.dataset.fav = wantFav;
+      fav = `<span class="tab-favicon"><img src="${esc(wantFav)}" alt=""></span>`;
     } else {
+      el.dataset.fav = "__globe__";
       fav = `<span class="tab-favicon">${icon("globe", 16)}</span>`;
     }
     const audioTitle = tab.muted ? "Audio is muted \u2014 click to unmute" : "Audio is playing \u2014 click to mute";
@@ -880,9 +919,14 @@ function renderToolbar() {
 
   const input = $("#omni-input");
   if (omniTabId !== tab.id) {
-    // Tab switch cancels any in-progress omnibox edit (Chrome).
+    // Tab switch cancels any in-progress omnibox edit (Chrome), even
+    // while the input is still focused (Ctrl+Tab / Ctrl+PageDown).
     omniTabId = tab.id;
     omniDirty = false;
+    const switchedUrl = tab.internal ? "" : displayUrl(tab.url || "");
+    if (input.value !== switchedUrl) input.value = switchedUrl;
+    omniSyncedText = switchedUrl;
+    if (!omniDrop.hidden) hideSuggestions();
   }
   if (!omniEditing && !omniDirty) {
     const wantUrl = tab.internal ? "" : displayUrl(tab.url || "");
@@ -1161,13 +1205,16 @@ function popupFitsViewport(el) {
   if (el.id === "menu-popup") {
     // Menus want the full window. While the surface is still just the
     // chrome strip, CSS max-height calc(100vh - 24px) shrinks the menu to
-    // ~98px, which would falsely "fit" the strip and paint a clipped
-    // scroller for a frame before the host expands. Only the main menu
-    // (popupSentH === -1) or an internal page (already full-window) may
-    // paint immediately.
+    // ~68px, which would falsely "fit" the strip and paint a clipped
+    // stub before the host expands. Require both the full-window host
+    // request AND an actual viewport taller than the chrome strip (the
+    // onPopupExpanded eval can race the webview's resize event).
     const tab = activeTab();
     const internalFull = Boolean(tab && tab.internal);
-    if (!internalFull && popupSentH !== -1) return false;
+    if (!internalFull) {
+      const chromeH = 92 + (S && S.bookmarkBarVisible ? 30 : 0);
+      if (popupSentH !== -1 || window.innerHeight <= chromeH + 2) return false;
+    }
   }
   const r = el.getBoundingClientRect();
   return r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5;
@@ -1189,12 +1236,29 @@ function syncPopupExpanded() {
     // surface below the chrome strip. If the popup already fits in
     // the strip (tab hover card), no host expansion is needed.
     let want = 0;
-    if (menuOpen) want = -1;
-    else if (ddOpen) want = Math.ceil(omniDrop.getBoundingClientRect().bottom + 8);
-    else if (tsOpen) want = Math.ceil($("#tabsearch-popup").getBoundingClientRect().bottom + 8);
-    else if (fbOpen) want = Math.ceil($("#find-bar").getBoundingClientRect().bottom + 8);
-    else if (tabTipOpen) want = Math.ceil($("#tab-tooltip").getBoundingClientRect().bottom + 8);
+    if (menuOpen) {
+      want = -1;
+    } else {
+      // All open popups must be fully inside the expanded slice: use
+      // the maximum bottom, not the first match in a priority chain
+      // (find bar + omnibox dropdown otherwise clipped the find bar).
+      const bottoms = [];
+      if (ddOpen) bottoms.push(Math.ceil(omniDrop.getBoundingClientRect().bottom + 8));
+      if (tsOpen) bottoms.push(Math.ceil($("#tabsearch-popup").getBoundingClientRect().bottom + 8));
+      if (fbOpen) bottoms.push(Math.ceil($("#find-bar").getBoundingClientRect().bottom + 8));
+      if (!document.getElementById("tab-tooltip").hidden) {
+        bottoms.push(Math.ceil($("#tab-tooltip").getBoundingClientRect().bottom + 8));
+      }
+      if (bottoms.length) want = Math.max(...bottoms);
+    }
     if (want > 0 && want <= chromeH) want = 0;
+    const activeInternal = Boolean(activeTab() && activeTab().internal);
+    if (activeInternal && popupSentH === 0) {
+      // On internal pages the UI surface is already full-window; no
+      // host expand/collapse round-trip is needed (it used to call
+      // apply_surface_rect + raise on every omnibox focus).
+      return;
+    }
     if (want !== popupSentH) {
       popupSentH = want;
       popupExpandedDesired = want !== 0;
@@ -1221,7 +1285,13 @@ function syncPopupExpanded() {
 const revealPendingEls = new Set();
 function gateUntilExpanded(el, afterReveal) {
   if (!el) return;
-  if (popupFitsViewport(el)) {
+  // Never blink out a popup that is already painted (e.g. the omnibox
+  // dropdown growing past the current slice as suggestions arrive):
+  // keep it visible while syncPopupExpanded grows the host slice. New
+  // menus still go through the viewport/menu checks below.
+  const alreadyShown =
+    !el.hidden && el.style.visibility !== "hidden" && !revealPendingEls.has(el);
+  if (popupFitsViewport(el) || (alreadyShown && el.id !== "menu-popup")) {
     el._afterReveal = null;
     ungateReveal(el);
     if (afterReveal) afterReveal();
@@ -1233,6 +1303,16 @@ function gateUntilExpanded(el, afterReveal) {
   if (el.style.visibility !== "hidden") el.style.visibility = "hidden";
   clearTimeout(el._revealTimer);
   el._revealTimer = setTimeout(() => ungateReveal(el), 250);
+}
+function retryRevealPending() {
+  // Only reveal elements that genuinely fit the *current* viewport.
+  // onPopupExpanded can run before this webview has processed the
+  // host's resize, and revealing a menu measured against the stale
+  // strip-height viewport caused a 68px stub at the top of the screen.
+  for (const el of [...revealPendingEls]) {
+    if (popupFitsViewport(el)) ungateReveal(el);
+  }
+  if (!revealPendingEls.size) popupRevealPending = false;
 }
 function ungateReveal(el) {
   if (!el) return;
@@ -1600,7 +1680,10 @@ let lastInternalTabId = null;
 let internalAckRaf = 0;
 function internalSignature(tab) {
   const p = S.profile;
-  const ver = S.snapVer ?? 0;
+  // Signatures describe only the data each page actually displays.
+  // Including the global snapVer made every snapshot push rebuild the
+  // whole internal page (wiping settings controls, "Done" messages,
+  // scroll-behaviour helpers and forcing image re-decodes).
   switch (tab.internal) {
     case "settings": {
       let bmCount = 0;
@@ -1608,7 +1691,7 @@ function internalSignature(tab) {
         bmCount += flattenBookmarks(root.children).filter((n) => n.url).length;
       }
       return JSON.stringify([
-        ver, settingsSection, settingsQuery, p.name, p.account_email, p.avatar_url, p.theme_color,
+        settingsSection, settingsQuery, p.name, p.account_email, p.avatar_url, p.theme_color,
         p.dark_theme, p.bookmark_bar_mode, p.color_mode, p.font_size, p.show_home_button,
         p.homepage, p.search_url_template, p.startup_mode, p.startup_urls, p.download_dir,
         p.ask_where_download, p.profile_source, p.profile_dir, S.sync_ok, S.appVersion,
@@ -1618,29 +1701,37 @@ function internalSignature(tab) {
     }
     case "history": {
       const h = S.history || [];
+      const first = h[0] || {};
       const last = h[h.length - 1] || {};
-      return [ver, internalState.historyQuery, h.length, (h[0] && h[0].url) || "", last.url || "", last.title || "", closedEntriesSig()].join("|");
+      return [internalState.historyQuery, h.length, S.history_total ?? "", first.url || "", first.title || "", first.last_visit_unix || 0, last.url || "", last.title || "", closedEntriesSig()].join("|");
     }
     case "bookmarks": {
       let count = 0;
       let first = "";
+      let lastLabel = "";
       for (const root of S.bookmarks || []) {
         const flat = flattenBookmarks(root.children);
-        count += flat.filter((n) => n.url).length;
+        const urls = flat.filter((n) => n.url);
+        count += urls.length;
         if (!first && flat[0]) first = flat[0].name || "";
+        if (flat.length) {
+          const lastNode = flat[flat.length - 1];
+          lastLabel = (lastNode.name || lastNode.url || "") + "|" + urls.length;
+        }
       }
-      return [ver, internalState.bookmarksQuery, internalState.bookmarksRoot, count, first, JSON.stringify(internalState.collapsedFolders)].join("|");
+      const roots = (S.bookmarks || []).map((r) => [r.key, r.name || ""]);
+      return [internalState.bookmarksQuery, internalState.bookmarksRoot, count, first, lastLabel, JSON.stringify(roots), JSON.stringify(internalState.collapsedFolders)].join("|");
     }
     case "extensions":
       return (
-        JSON.stringify([ver, (S.extensions || []).map((e) => [e.id, e.enabled ? 1 : 0, e.pinned ? 1 : 0, e.name, e.description, e.version, e.icon_url, (e.permissions || []).join("\u0001")])]) +
+        JSON.stringify((S.extensions || []).map((e) => [e.id, e.enabled ? 1 : 0, e.pinned ? 1 : 0, e.name, e.description, e.version, e.icon_url, (e.permissions || []).join("\u0001")])) +
         "|" + internalState.extensionsQuery
       );
     case "downloads":
-      return JSON.stringify([ver, S.downloads || []]);
+      return JSON.stringify(S.downloads || []);
     case "newtab":
       return JSON.stringify([
-        ver, (S.top_sites || []).slice(0, 10), p.name, p.account_email || "",
+        (S.top_sites || []).slice(0, 10), p.name, p.account_email || "",
         S.sync_ok ? 1 : 0, S.bookmark_count ?? 0, (S.extensions || []).length,
       ]);
     default:
@@ -1749,19 +1840,21 @@ function renderNewTab() {
     .join("");
   return `<div id="ntp">
     <div id="ntp-logo" aria-label="Google"><span class="l1">G</span><span class="l2">o</span><span class="l3">o</span><span class="l4">g</span><span class="l5">l</span><span class="l6">e</span></div>
-    <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off" value="${esc(internalState.ntpQuery || "")}"></form>
+    <form id="ntp-search">${icon("search", 20)}<input id="ntp-input" type="text" placeholder="Search Google or type a URL" autocomplete="off" value="${esc((internalState.ntpQueries || {})[S.activeTabId || 0] || "")}"></form>
     <div id="ntp-shortcuts">${tiles}</div>
     ${S.sync_ok ? `<div id="ntp-sync-chip">${icon("sync", 15)}<span>Synced from your Chrome profile — ${S.bookmark_count} bookmarks • ${(S.extensions || []).length} extensions${p.account_email ? " • " + esc(p.account_email) : ""}</span></div>` : ""}
   </div>`;
 }
 function wireNewTab() {
   const ntpInput = $("#ntp-input");
-  if (ntpInput) ntpInput.addEventListener("input", () => { internalState.ntpQuery = ntpInput.value; });
+  if (ntpInput) ntpInput.addEventListener("input", () => {
+    internalState.ntpQueries[S.activeTabId || 0] = ntpInput.value;
+  });
   $("#ntp-search").addEventListener("submit", (e) => {
     e.preventDefault();
     const url = resolveInput($("#ntp-input").value);
     if (url) {
-      internalState.ntpQuery = "";
+      delete internalState.ntpQueries[S.activeTabId || 0];
       send({ cmd: "navigate", url });
     }
   });
@@ -2158,6 +2251,7 @@ function applySettingsFilter() {
       sec.hidden = sec.dataset.setSec !== settingsSection;
       sec.style.display = "";
       sec.querySelectorAll(".set-row, .set-heading, .set-card, .set-panel").forEach((el) => (el.style.display = ""));
+      sec.querySelectorAll(".set-row").forEach((r) => (r.style.borderTop = ""));
       sec.querySelectorAll(".set-panel").forEach((pan) => {
         pan.hidden = !settingsPanelsOpen[pan.id];
       });
@@ -2182,9 +2276,13 @@ function applySettingsFilter() {
       for (const pan of panels) {
         if (pan.contains(r)) { insidePanel = pan; break; }
       }
-      const hit = insidePanel
+      // A row with the hidden attribute (e.g. the Memory Saver delay
+      // row when Memory Saver is off) is never visible, even if its
+      // text matches the query. Counting it as visible left an empty
+      // "Performance" card with only a stray separator.
+      const hit = !r.hidden && (insidePanel
         ? panelHits.get(insidePanel)
-        : (toggleRows.has(r) || r.textContent.toLowerCase().includes(q));
+        : (toggleRows.has(r) || r.textContent.toLowerCase().includes(q)));
       r.style.display = hit ? "" : "none";
       if (hit) any = true;
     });
@@ -2195,8 +2293,15 @@ function applySettingsFilter() {
     });
     sec.querySelectorAll(".set-heading").forEach((h) => (h.style.display = any ? "" : "none"));
     sec.querySelectorAll(".set-card").forEach((c) => {
-      const vis = c.querySelector(".set-row:not([style*='display: none'])");
-      c.style.display = vis ? "" : "none";
+      let anyRowVisible = false;
+      c.querySelectorAll(".set-row").forEach((r) => {
+        const vis = !r.hidden && r.style.display !== "none";
+        // Suppress the sibling-border on the first visible row so a
+        // filtered card never opens with a stray horizontal line.
+        r.style.borderTop = vis && !anyRowVisible ? "none" : "";
+        if (vis) anyRowVisible = true;
+      });
+      c.style.display = anyRowVisible ? "" : "none";
     });
     sec.style.display = any ? "" : "none";
   });
@@ -2249,6 +2354,7 @@ function renderSettings() {
     </div>`;
 
   /* ---- Privacy and security ---- */
+  const clearState = internalState.settingsClear || {};
   const privacyInner = `<div class="set-card">
       ${row(
         "Delete browsing data",
@@ -2264,12 +2370,12 @@ function renderSettings() {
             <option value="2592000">Last 4 weeks</option>
             <option value="0" selected>All time</option>
           </select>`)}
-        <label class="set-check"><input type="checkbox" id="set-clear-history" checked> Browsing history</label>
-        <label class="set-check"><input type="checkbox" id="set-clear-downloads"> Download history</label>
-        <label class="set-check"><input type="checkbox" id="set-clear-cookies" checked> Cookies and other site data</label>
-        <label class="set-check"><input type="checkbox" id="set-clear-cache" checked> Cached images and files</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-history" ${clearState.history !== false ? "checked" : ""}> Browsing history</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-downloads" ${clearState.downloads ? "checked" : ""}> Download history</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-cookies" ${clearState.cookies !== false ? "checked" : ""}> Cookies and other site data</label>
+        <label class="set-check"><input type="checkbox" id="set-clear-cache" ${clearState.cache !== false ? "checked" : ""}> Cached images and files</label>
         <div class="set-panel-btns">
-          <span class="s-sub" id="set-clear-done" hidden>Done — browsing data cleared.</span>
+          <span class="s-sub" id="set-clear-done" ${internalState.settingsClearDone ? "" : "hidden"}>Done — browsing data cleared.</span>
           <button class="set-btn-primary" id="set-clear-go">Clear data</button>
         </div>
       </div>
@@ -2610,18 +2716,39 @@ function wireSettings() {
       const open = panel.hidden;
       panel.hidden = !open;
       settingsPanelsOpen[panel.id] = open;
+      if (open) {
+        internalState.settingsClearDone = false;
+        const done = $("#set-clear-done");
+        if (done) done.hidden = true;
+      }
     }
   });
+  for (const [id, key] of [
+    ["set-clear-history", "history"],
+    ["set-clear-downloads", "downloads"],
+    ["set-clear-cookies", "cookies"],
+    ["set-clear-cache", "cache"],
+  ]) {
+    const cb = $("#" + id);
+    if (cb) cb.addEventListener("change", () => {
+      internalState.settingsClear[key] = cb.checked;
+    });
+  }
   const clearGo = $("#set-clear-go");
   if (clearGo) clearGo.addEventListener("click", () => {
-    send({
-      cmd: "clear-browsing-data",
-      secs: Number($("#set-clear-range")?.value || 0),
+    const opts = {
       history: $("#set-clear-history")?.checked ?? true,
       downloads: $("#set-clear-downloads")?.checked ?? false,
       cookies: $("#set-clear-cookies")?.checked ?? false,
       cache: $("#set-clear-cache")?.checked ?? false,
+    };
+    internalState.settingsClear = { ...internalState.settingsClear, ...opts };
+    send({
+      cmd: "clear-browsing-data",
+      secs: Number($("#set-clear-range")?.value || 0),
+      ...opts,
     });
+    internalState.settingsClearDone = true;
     const done = $("#set-clear-done");
     if (done) done.hidden = false;
   });
@@ -2656,9 +2783,10 @@ window.__omniReadyReady = true;
 function buildSuggestions(query) {
   const q = query.trim().toLowerCase();
   const out = [];
+  // Empty query: don't emit a blank search row with a dead click.
+  if (!q) return out;
   const searchUrl = resolveInput(query);
   out.push({ kind: "search", label: query.trim(), url: searchUrl, hint: "Google Search" });
-  if (!q) return out;
   const seen = new Set();
   const add = (item) => {
     if (seen.has(item.url)) return;
@@ -2704,6 +2832,16 @@ function renderSuggestions() {
       seen.add(key);
       omniSuggestions.push({ kind: "live", label: text, url: resolveInput(text), hint: "" });
     }
+  }
+  if (omniSuggestions.length > 9) omniSuggestions.length = 9;
+  if (!omniSuggestions.length) {
+    ungateReveal(omniDrop);
+    if (!omniDrop.hidden) omniDrop.hidden = true;
+    if (omniDrop.innerHTML) omniDrop.innerHTML = "";
+    lastSugKey = "";
+    omniSelected = -1;
+    syncPopupExpanded();
+    return;
   }
   if (omniSelected >= omniSuggestions.length) omniSelected = -1;
   const sugKey = JSON.stringify(omniSuggestions);
@@ -2957,8 +3095,8 @@ document.addEventListener("click", (e) => {
   closePopup();
   send({ cmd: "history-go-to", index: Number(item.dataset.histIndex) });
 });
-$("#nav-back").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; send({ cmd: "back" }); });
-$("#nav-fwd").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; send({ cmd: "forward" }); });
+$("#nav-back").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; closePopup(); send({ cmd: "back" }); });
+$("#nav-fwd").addEventListener("click", () => { if (Date.now() < navClickSuppressUntil) return; closePopup(); send({ cmd: "forward" }); });
 /* Chrome: middle-click Back/Forward opens the adjacent history
    entry in a new tab instead of navigating this one. */
 function navMiddleOpen(dir) {
@@ -3117,10 +3255,11 @@ function renderTabSearch() {
   // rebuilding the list each time re-decoded favicons and could land
   // under the cursor / reset the hover highlight. Only rebuild when
   // the displayed rows actually change; selection moves patch classes.
+  const closedSig = closedEntriesSig();
   const sig = JSON.stringify([
     $("#tabsearch-input").value || "",
-    items.map((t) => [t.id, t.title, t.url, t.pinned, t.id === S.activeTabId]),
-    closedShown.map(({ e, idx }) => [idx, closedEntriesSig(), e.count, e.tabs]),
+    items.map((t) => [t.id, t.title, t.url, t.internal || "", t.pinned, t.id === S.activeTabId]),
+    closedShown.map(({ e, idx }) => [idx, closedSig, e.count, e.tabs]),
   ]);
   if (sig === lastTabSearchSig && list.children.length) {
     updateTabSearchSelection();
@@ -3142,7 +3281,9 @@ function renderTabSearch() {
     row.innerHTML =
       (t.pinned
         ? `<svg class="ts-pin" viewBox="0 0 24 24"><path d="${PATHS.pin}"/></svg>`
-        : `<img src="${esc(faviconUrl(t.url || ""))}" alt="" onerror="this.classList.add('fav-broken')">`) +
+        : t.internal
+          ? `<span class="ts-fav">${internalIcon(t.internal)}</span>`
+          : `<img src="${esc(faviconUrl(t.url || ""))}" alt="" onerror="this.classList.add('fav-broken')">`) +
       `<span class="ts-title">${esc(t.title || t.url || "New tab")}</span>` +
       `<span class="ts-url">${esc(tsHost(t.url || ""))}</span>`;
     const x = document.createElement("button");
@@ -3302,10 +3443,16 @@ $("#bookmark-bar").addEventListener("mousedown", (e) => {
 });
 
 let lastMouseSend = 0;
+let lastMouseWasEdge = false;
 document.addEventListener("mousemove", (e) => {
+  const nearEdge = e.clientX < 6 || e.clientY < 6 || e.clientX > window.innerWidth - 6;
+  // Only the resize-border edges need host hit-testing. Sending an IPC
+  // every 50ms for every interior mouse move was pure UI-thread churn.
+  if (!nearEdge && !lastMouseWasEdge) return;
   const now = performance.now();
-  if (now - lastMouseSend < 50) return;
+  if (nearEdge && now - lastMouseSend < 50) return;
   lastMouseSend = now;
+  lastMouseWasEdge = nearEdge;
   send({ cmd: "hit-test", kind: "move", x: e.clientX, y: e.clientY });
 });
 document.addEventListener("mousedown", (e) => {
@@ -3356,11 +3503,14 @@ document.addEventListener("contextmenu", (e) => {
     }
     return;
   }
-  // Internal pages render in this surface: images/selection get the
-  // same menu web pages get (open/copy/save image, copy selection).
-  const imgEl = e.target.closest ? e.target.closest("img") : null;
+  // Internal pages render in this surface: images/selection inside
+  // the internal page content get the same menu web pages get. Chrome
+  // UI chrome (extension icons, profile avatar, favicons) must not be
+  // treated as page images.
+  const inInternalContent = Boolean(e.target.closest && e.target.closest("#internal-content"));
+  const imgEl = inInternalContent && e.target.closest ? e.target.closest("img") : null;
   const imgSrc = imgEl && imgEl.src ? imgEl.src : "";
-  const selText = window.getSelection ? String(window.getSelection()) : "";
+  const selText = inInternalContent && window.getSelection ? String(window.getSelection()) : "";
   if (!e.target.closest("input, textarea, select") && (imgSrc || selText.trim())) {
     e.preventDefault();
     let html = "";
@@ -3633,6 +3783,7 @@ document.addEventListener("keydown", (e) => {
 
 let lastUiResizeW = window.innerWidth;
 let resizeMeasureQueued = false;
+let popupResizeRaf = 0;
 window.addEventListener("resize", () => {
   // Do NOT close the popup here: opening one makes the host expand
   // this webview from strip to full-window, which fires a resize
@@ -3640,7 +3791,16 @@ window.addEventListener("resize", () => {
   // menu (open -> expand -> resize -> close). Reposition the open
   // popup against its anchor instead (real window resizes keep it
   // attached; positions are clamped to the viewport).
-  if (popupPosFn) requestAnimationFrame(popupPosFn);
+  if ((popupPosFn && !$("#menu-popup").hidden) || revealPendingEls.size) {
+    if (!popupResizeRaf) {
+      popupResizeRaf = requestAnimationFrame(() => {
+        popupResizeRaf = 0;
+        const p = $("#menu-popup");
+        if (!p.hidden && popupPosFn) popupPosFn();
+        retryRevealPending();
+      });
+    }
+  }
   // Keep a bounded popup's slice in sync when the window itself is
   // resized while it is open (tab search list does not use vh, but
   // this also re-clamps the host rect after DPI/height changes).
@@ -3795,6 +3955,7 @@ window.__chromeUi = {
     // Only touch/close what is actually open. Unconditionally calling
     // hideFindBar() sent a find-close IPC and hideSuggestions() cleared
     // status on every tab click, adding needless churn to tab switches.
+    hideTabTooltip();
     if (!$("#menu-popup").hidden) closePopup();
     if (!omniDrop.hidden) hideSuggestions();
     if (!$("#find-bar").hidden) hideFindBar();
@@ -3809,8 +3970,14 @@ window.__chromeUi = {
   onPopupExpanded() {
     const p = $("#menu-popup");
     if (!p.hidden && popupPosFn) popupPosFn();
-    for (const el of [...revealPendingEls]) ungateReveal(el);
-    popupRevealPending = false;
+    retryRevealPending();
+    // If this eval arrived before the webview processed the resize, the
+    // resize event handler will retry; the rAF covers ordering where the
+    // resize happened but its event was coalesced.
+    requestAnimationFrame(() => {
+      if (!p.hidden && popupPosFn) popupPosFn();
+      retryRevealPending();
+    });
   },
   // Host collapsed the surface without a UI popup-closed round-trip
   // (fullscreen toggle, tab-switch dismissal): reset the mirror and
@@ -3818,6 +3985,7 @@ window.__chromeUi = {
   onPopupCollapsed() {
     popupSentH = 0;
     popupExpandedDesired = false;
+    hideTabTooltip();
     if (!$("#menu-popup").hidden) closePopup();
     if (!omniDrop.hidden) hideSuggestions();
     if (!$("#find-bar").hidden) hideFindBar();

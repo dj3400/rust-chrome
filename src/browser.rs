@@ -1029,6 +1029,15 @@ mod imp {
         /// (its HWND is visible but covered by the active page so its
         /// compositor surface is ready before a click).
         prewarm_id: Option<u64>,
+        /// True while the startup window should be shown maximized. We
+        /// must not call set_maximized(true) before WebView2/UI is ready:
+        /// tao implements it with ShowWindow(SW_MAXIMIZE), which would
+        /// reveal a blank window on top of the loading screen.
+        pending_maximized: bool,
+        /// Last time we probed hidden background surfaces' real
+        /// visibility; avoids per-tab COM IsVisible calls on every
+        /// layout during drag-resizing.
+        hidden_probe_ms: std::cell::Cell<u64>,
         /// Web tab left visible behind the full-window UI internal page
         /// until the UI confirms the internal DOM painted (masks the
         /// blank window-background frame on web -> newtab/bookmarks/
@@ -1249,7 +1258,24 @@ mod imp {
             timeout_ms: u32,
             result: *mut usize,
         ) -> isize;
+        fn EnumDisplayMonitors(
+            hdc: *mut std::ffi::c_void,
+            lprc_clip: *mut std::ffi::c_void,
+            lpfn_enum: Option<MonitorEnumProc>,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(
+            hmonitor: *mut std::ffi::c_void,
+            lpmi: *mut std::ffi::c_void,
+        ) -> i32;
     }
+
+    type MonitorEnumProc = unsafe extern "system" fn(
+        hmonitor: *mut std::ffi::c_void,
+        hdc: *mut std::ffi::c_void,
+        lprc_clip: *mut RectI,
+        dw_data: isize,
+    ) -> i32;
 
     /// Put text on the Windows clipboard (CF_UNICODETEXT) for the
     /// context-menu Copy actions.
@@ -1484,6 +1510,183 @@ mod imp {
     struct PointI {
         x: i32,
         y: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: RectI,
+        rc_work: RectI,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    #[derive(Clone)]
+    struct DisplayMonitor {
+        name: String,
+        // Physical monitor bounds and work area: (x, y, width, height).
+        rect: (i32, i32, i32, i32),
+        work: (i32, i32, i32, i32),
+        primary: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    struct StartupPlacement {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        maximized: bool,
+    }
+
+    unsafe extern "system" fn monitor_enum_proc(
+        hmonitor: *mut std::ffi::c_void,
+        _hdc: *mut std::ffi::c_void,
+        _clip: *mut RectI,
+        data: isize,
+    ) -> i32 {
+        if data != 0 {
+            let out = &mut *(data as *mut Vec<DisplayMonitor>);
+            let mut info: MonitorInfoExW = std::mem::zeroed();
+            info.cb_size = std::mem::size_of::<MonitorInfoExW>() as u32;
+            if GetMonitorInfoW(
+                hmonitor,
+                &mut info as *mut MonitorInfoExW as *mut std::ffi::c_void,
+            ) != 0
+            {
+                let n = info
+                    .sz_device
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.sz_device.len());
+                let name = String::from_utf16_lossy(&info.sz_device[..n]);
+                out.push(DisplayMonitor {
+                    name,
+                    rect: (
+                        info.rc_monitor.left,
+                        info.rc_monitor.top,
+                        (info.rc_monitor.right - info.rc_monitor.left).max(1),
+                        (info.rc_monitor.bottom - info.rc_monitor.top).max(1),
+                    ),
+                    work: (
+                        info.rc_work.left,
+                        info.rc_work.top,
+                        (info.rc_work.right - info.rc_work.left).max(1),
+                        (info.rc_work.bottom - info.rc_work.top).max(1),
+                    ),
+                    primary: (info.dw_flags & 1) != 0,
+                });
+            }
+        }
+        1
+    }
+
+    fn enumerate_display_monitors() -> Vec<DisplayMonitor> {
+        let mut out: Vec<DisplayMonitor> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                Some(monitor_enum_proc),
+                &mut out as *mut Vec<DisplayMonitor> as isize,
+            );
+        }
+        out
+    }
+
+    fn display_number(name: &str) -> Option<u32> {
+        let upper = name.to_ascii_uppercase();
+        let idx = upper.rfind("DISPLAY")? + "DISPLAY".len();
+        upper[idx..].trim().parse::<u32>().ok()
+    }
+
+    /// Pick monitor 2 for startup. Never return the primary display when
+    /// any non-primary display exists. Among non-primary displays prefer
+    /// the device explicitly named DISPLAY2, then stable left-to-right
+    /// order (then display number/name) so "monitor 2" means the second
+    /// physical monitor consistently.
+    fn pick_monitor2(monitors: Vec<DisplayMonitor>) -> Option<DisplayMonitor> {
+        if monitors.is_empty() {
+            return None;
+        }
+        let mut secondaries: Vec<DisplayMonitor> = monitors
+            .iter()
+            .filter(|m| !m.primary)
+            .cloned()
+            .collect();
+        if secondaries.is_empty() {
+            // No secondary exists at all: keep the app usable.
+            let primary = monitors.iter().find(|m| m.primary).cloned();
+            return primary.or_else(|| monitors.into_iter().next());
+        }
+        secondaries.sort_by(|a, b| {
+            let a_named2 = display_number(&a.name) == Some(2);
+            let b_named2 = display_number(&b.name) == Some(2);
+            b_named2
+                .cmp(&a_named2)
+                .then(a.rect.0.cmp(&b.rect.0))
+                .then(a.rect.1.cmp(&b.rect.1))
+                .then(display_number(&a.name).unwrap_or(u32::MAX).cmp(&display_number(&b.name).unwrap_or(u32::MAX)))
+                .then(a.name.cmp(&b.name))
+        });
+        Some(secondaries.remove(0))
+    }
+
+    /// Compute the initial normal rect for monitor 2 (physical pixels),
+    /// clamped to its work area. A saved rect that was already on monitor
+    /// 2 keeps its position (clamped); a saved rect from another monitor
+    /// keeps its size but is centered on monitor 2 so the window never
+    /// first opens on the primary display.
+    fn plan_monitor2_placement(
+        saved_rect: Option<[i32; 4]>,
+        saved_maximized: bool,
+        target: &DisplayMonitor,
+        target_scale: f64,
+    ) -> StartupPlacement {
+        let scale = if target_scale.is_finite() && target_scale > 0.25 {
+            target_scale
+        } else {
+            1.0
+        };
+        let (wx, wy, ww, wh) = target.work;
+        let max_w = ww.max(1);
+        let max_h = wh.max(1);
+        let min_w = ((640.0 * scale).round() as i32).clamp(1, max_w);
+        let min_h = ((420.0 * scale).round() as i32).clamp(1, max_h);
+        let default_w = ((1366.0 * scale).round() as i32).clamp(min_w, max_w);
+        let default_h = ((840.0 * scale).round() as i32).clamp(min_h, max_h);
+        let saved = saved_rect.filter(|r| r[2] >= 400 && r[3] >= 300);
+        let on_target = saved
+            .map(|[x, y, w, h]| {
+                let cx = x.saturating_add(w / 2);
+                let cy = y.saturating_add(h / 2);
+                cx >= target.rect.0
+                    && cx < target.rect.0.saturating_add(target.rect.2)
+                    && cy >= target.rect.1
+                    && cy < target.rect.1.saturating_add(target.rect.3)
+            })
+            .unwrap_or(false);
+        let raw_w = saved.map(|r| r[2]).unwrap_or(default_w);
+        let raw_h = saved.map(|r| r[3]).unwrap_or(default_h);
+        let w = raw_w.clamp(min_w, max_w);
+        let h = raw_h.clamp(min_h, max_h);
+        let (x, y) = match saved {
+            Some([sx, sy, _, _]) if on_target => (
+                sx.clamp(wx, wx.saturating_add(max_w - w)),
+                sy.clamp(wy, wy.saturating_add(max_h - h)),
+            ),
+            _ => (
+                wx.saturating_add((max_w - w) / 2),
+                wy.saturating_add((max_h - h) / 2),
+            ),
+        };
+        StartupPlacement {
+            x,
+            y,
+            w: w.max(1) as u32,
+            h: h.max(1) as u32,
+            maximized: saved_maximized,
+        }
     }
 
     /// Raise the UI webview HWND above the page webviews. Page
@@ -2177,6 +2380,23 @@ mod imp {
             92 + if self.bookmark_bar_visible { 30 } else { 0 }
         }
 
+        /// WebView2 zoom factor applied to the UI surface from the Font
+        /// size setting. CSS pixels in the UI document map to
+        /// `zoom * dpi_scale` physical pixels, so every CSS-px geometry
+        /// handshake with the UI (chrome strip height, bounded popup
+        /// slice, edge hit-testing) must account for it. Without this,
+        /// Large/Very large clipped the toolbar and popup slices while
+        /// Small left a transparent gap below the strip.
+        fn ui_zoom(&self) -> f64 {
+            match self.snapshot.profile.font_size.as_str() {
+                "very_small" => 0.8,
+                "small" => 0.9,
+                "large" => 1.15,
+                "very_large" => 1.3,
+                _ => 1.0,
+            }
+        }
+
         /// Give a WebView2 surface its physical pixel rectangle.
         ///
         /// wry hands the *same* number to the WebView2 controller and
@@ -2240,7 +2460,7 @@ mod imp {
         fn surface_layout(&self) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
             let phys_w = self.phys_w.max(1) as i32;
             let phys_h = self.phys_h.max(1) as i32;
-            let chrome_phys = ((self.chrome_height() as f64 * self.scale).round() as i32)
+            let chrome_phys = ((self.chrome_height() as f64 * self.scale * self.ui_zoom()).round() as i32)
                 .min(phys_h)
                 .max(0);
             let page_h = (phys_h - chrome_phys).max(1);
@@ -2485,7 +2705,7 @@ mod imp {
         fn expanded_rect(&self, full: (i32, i32, i32, i32), dsf: f64) -> (i32, i32, i32, i32) {
             let h = self.ui_expand_css_h.get();
             if h > 0.0 {
-                let want = (h * dsf).round() as i32;
+                let want = (h * dsf * self.ui_zoom()).round() as i32;
                 // Never shrink the UI surface below the chrome strip:
                 // a bounded request must only add space below the strip.
                 let strip_h = self.surface_layout().0.3.max(1);
@@ -2652,6 +2872,11 @@ mod imp {
             // Alt-Tab). So every visibility gate below also fires
             // when reality disagrees with the desired state.
             let ui_vis = self.ui.as_ref().map(|u| u.is_visible()).unwrap_or(false);
+            let now_ms = unix_now_ms();
+            let probe_hidden = now_ms.saturating_sub(self.hidden_probe_ms.get()) >= 250;
+            if probe_hidden {
+                self.hidden_probe_ms.set(now_ms);
+            }
             if let Some(ui) = &self.ui {
                 if fs_active {
                     // True fullscreen: hide the Chrome UI strip entirely
@@ -2754,7 +2979,9 @@ mod imp {
                         }
                         continue;
                     }
-                    if tab.applied_visible != Some(false) || wv.is_visible() {
+                    if (tab.applied_visible != Some(false) || probe_hidden)
+                        && (tab.applied_visible != Some(false) || wv.is_visible())
+                    {
                         // Cache only on success: a dropped visibility
                         // change during activation churn must retry,
                         // not strand an invisible background page.
@@ -2762,12 +2989,12 @@ mod imp {
                             tab.applied_visible = Some(false);
                         }
                     }
-                    let desired = if fs_active { full_rect } else { page_rect };
-                    if surface_needs_apply(tab.hwnd, parent, desired, tab.applied_rect, tab.applied_dsf, dsf) {
-                        apply_surface_rect(wv, tab.hwnd, desired, dsf);
-                        tab.applied_rect = Some(desired);
-                        tab.applied_dsf = dsf;
-                    }
+                    // Deliberately do NOT resize hidden background
+                    // surfaces on every window resize tick: resizing N
+                    // hidden WebView2 controllers/child HWNDs at drag
+                    // rate was a major drag-resize stutter. They are
+                    // resized lazily in phase 2 when they become active
+                    // (or when prewarmed), while still hidden.
                 }
             }
             // Phase 2: resize (if needed) and reveal the active page only
@@ -3095,14 +3322,7 @@ mod imp {
         }
 
         fn apply_ui_zoom(&mut self) {
-            let zoom = match self.snapshot.profile.font_size.as_str() {
-                "very_small" => 0.8,
-                "small" => 0.9,
-                "large" => 1.15,
-                "very_large" => 1.3,
-                _ => 1.0,
-            };
-            let total = zoom;
+            let total = self.ui_zoom();
             if (total - self.ui_zoom_applied).abs() < f64::EPSILON {
                 return;
             }
@@ -3142,7 +3362,9 @@ mod imp {
         /// Persist the current tab list into the local overlay state so
         /// the next launch restores the session (Chrome-like).
         fn capture_window_placement(&mut self) {
-            if self.window.is_minimized() {
+            // Never persist the minimized placeholder size or a
+            // fullscreen/borderless rect as the normal window placement.
+            if self.window.is_minimized() || self.window.fullscreen().is_some() {
                 return;
             }
             let maximized = self.window.is_maximized();
@@ -3151,9 +3373,19 @@ mod imp {
                 self.win_dirty = true;
             }
             if !maximized {
-                if let Ok(pos) = self.window.outer_position() {
-                    let size = self.window.inner_size();
-                    let rect = (pos.x, pos.y, size.width as i32, size.height as i32);
+                let mut wr = RectI { left: 0, top: 0, right: 0, bottom: 0 };
+                if unsafe {
+                    GetWindowRect(
+                        self.window_hwnd() as *mut std::ffi::c_void,
+                        &mut wr as *mut RectI as *mut std::ffi::c_void,
+                    ) != 0
+                } {
+                    let rect = (
+                        wr.left,
+                        wr.top,
+                        wr.right - wr.left,
+                        wr.bottom - wr.top,
+                    );
                     if rect.2 >= 400 && rect.3 >= 300 && self.win_rect_phys != Some(rect) {
                         self.win_rect_phys = Some(rect);
                         self.win_dirty = true;
@@ -3381,8 +3613,23 @@ mod imp {
                 // controller visible over a hidden HWND.
                 return;
             }
-            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+            let (_, page_rect, full_rect) = self.surface_layout();
+            let fs_active = self.fullscreen_tab == Some(self.active_id);
+            let desired = if fs_active { full_rect } else { page_rect };
+            let dsf = self.bound_factor().max(0.01);
+            let parent = self.window_hwnd();
+            let ui_hwnd = self.ui_hwnd;
+            let mut prewarmed = false;
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                 if let (Some(wv), Some(h)) = (&t.webview, t.hwnd) {
+                    // Hidden background surfaces may be stale after a
+                    // window resize; size before showing so a prewarmed
+                    // hover doesn't paint at old bounds.
+                    if surface_needs_apply(t.hwnd, parent, desired, t.applied_rect, t.applied_dsf, dsf) {
+                        apply_surface_rect(wv, t.hwnd, desired, dsf);
+                        t.applied_rect = Some(desired);
+                        t.applied_dsf = dsf;
+                    }
                     unsafe {
                         let _ = wv.controller().SetIsVisible(true);
                         // Show the target behind the active page (same
@@ -3402,25 +3649,39 @@ mod imp {
                             );
                         } else if active_is_internal {
                             // The active tab is an internal page painted
-                            // by the full-window UI surface (no page HWND
-                            // to sit behind). Show the target under the
-                            // opaque UI layer and re-raise the UI, so the
-                            // first switch from New Tab/bookmarks/settings
-                            // to a web tab is just as instant.
-                            SetWindowPos(
-                                h as *mut std::ffi::c_void,
-                                std::ptr::null_mut(),
-                                0,
-                                0,
-                                0,
-                                0,
-                                0x0001 | 0x0002 | 0x0010 | 0x0040,
-                            );
-                            raise_ui_child_to_top(self.window_hwnd());
+                            // by the full-window UI surface. Insert the
+                            // target directly *below* the UI child so
+                            // there is never an intermediate z-order
+                            // where it paints over the internal page.
+                            if let Some(ui_h) = ui_hwnd {
+                                SetWindowPos(
+                                    h as *mut std::ffi::c_void,
+                                    ui_h as *mut std::ffi::c_void,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0x0001 | 0x0002 | 0x0010 | 0x0040,
+                                );
+                            } else {
+                                SetWindowPos(
+                                    h as *mut std::ffi::c_void,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0x0001 | 0x0002 | 0x0010 | 0x0040,
+                                );
+                                raise_ui_child_to_top(parent);
+                            }
                         }
                     }
-                    self.prewarm_id = Some(id);
+                    prewarmed = true;
                 }
+            }
+            if prewarmed {
+                self.prewarm_id = Some(id);
             }
         }
 
@@ -5313,6 +5574,14 @@ mod imp {
             }
             match cmd {
                 "ready" => self.push_state(),
+                "resync-state" => {
+                    // UI received a light push it could not merge (a full
+                    // push was dropped while the webview was reloading).
+                    // Force a full snapshot push regardless of dedupe.
+                    *self.last_push_sig.borrow_mut() = String::new();
+                    self.last_sent_snap_ver.set(u64::MAX);
+                    self.push_state();
+                }
                 "debug" => {
                     if let Some(msg) = value["msg"].as_str() {
                         debug_log(&format!("ui: {msg}"));
@@ -6198,8 +6467,11 @@ mod imp {
         }
 
         fn handle_hit_test(&self, value: &Value) {
-            let x = value["x"].as_f64().unwrap_or(0.0);
-            let y = value["y"].as_f64().unwrap_or(0.0);
+            // UI client coordinates are CSS px; with WebView2 zoom they
+            // map to logical window coords at 1 CSS px = zoom logical px.
+            let zoom = self.ui_zoom();
+            let x = value["x"].as_f64().unwrap_or(0.0) * zoom;
+            let y = value["y"].as_f64().unwrap_or(0.0) * zoom;
             let (w, h) = (self.width as f64, self.height as f64);
             let inset = 6.0;
             let left = x < inset;
@@ -6913,15 +7185,94 @@ mod imp {
             });
         }
 
-        let window = WindowBuilder::new()
+        let local = profile_sync::load_local_state();
+
+        // Compute the startup placement before creating the window, so
+        // it is created directly on monitor 2 at the target DPI (no
+        // first-move DPI change / shadow-inset overflow) and remains
+        // hidden until the UI has loaded. Maximized state is deferred to
+        // reveal: calling set_maximized on a hidden tao window invokes
+        // ShowWindow(SW_MAXIMIZE), which would flash a blank window
+        // while WebView2 is still initializing.
+        let target_monitor = pick_monitor2(enumerate_display_monitors());
+        let target_scale = target_monitor
+            .as_ref()
+            .and_then(|target| {
+                event_loop
+                    .available_monitors()
+                    .find(|m| m.name().as_deref() == Some(target.name.as_str()))
+                    .map(|m| m.scale_factor())
+            })
+            .unwrap_or(1.0);
+        let startup_placement = target_monitor.as_ref().map(|target| {
+            let place = plan_monitor2_placement(
+                local.window_rect,
+                local.window_maximized,
+                target,
+                target_scale,
+            );
+            debug_log(&format!(
+                "startup placement monitor={} work={:?} rect=({},{} {}x{}) maximized={}",
+                target.name, target.work, place.x, place.y, place.w, place.h, place.maximized
+            ));
+            place
+        });
+        let mut builder = WindowBuilder::new()
             .with_title("Google Chrome Rust")
             .with_background_color((32, 33, 36, 255))
             .with_visible(false)
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1366.0, 840.0))
-            .with_min_inner_size(LogicalSize::new(640.0, 420.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 420.0));
+        if let Some(place) = startup_placement {
+            builder = builder
+                .with_position(tao::dpi::PhysicalPosition::new(place.x, place.y))
+                .with_inner_size(tao::dpi::PhysicalSize::new(place.w, place.h));
+        }
+        let window = builder
             .build(&event_loop)
             .map_err(|e| format!("failed to create window: {e}"))?;
+
+        let pending_maximized = local.window_maximized;
+        if let Some(place) = startup_placement {
+            // tao adds invisible undecorated shadow insets to the outer
+            // size; correct the outer rect exactly while still hidden.
+            let hwnd = {
+                use tao::platform::windows::WindowExtWindows;
+                window.hwnd()
+            };
+            unsafe {
+                const SWP_NOZORDER: u32 = 0x0004;
+                const SWP_NOACTIVATE: u32 = 0x0010;
+                const SWP_NOOWNERZORDER: u32 = 0x0200;
+                let _ = SetWindowPos(
+                    hwnd as *mut std::ffi::c_void,
+                    std::ptr::null_mut(),
+                    place.x,
+                    place.y,
+                    place.w as i32,
+                    place.h as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        } else if !local.window_maximized {
+            // Fallback when monitor enumeration somehow failed: validate
+            // the saved rect against tao's monitors so it cannot strand
+            // off-screen.
+            if let Some([x, y, w, h]) = local.window_rect {
+                if w >= 400 && h >= 300 {
+                    let on_screen = event_loop.available_monitors().any(|m| {
+                        let p = m.position();
+                        let s = m.size();
+                        x + w > p.x && y + h > p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
+                    });
+                    if on_screen {
+                        window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+                        window.set_inner_size(tao::dpi::PhysicalSize::new(w as u32, h as u32));
+                    }
+                }
+            }
+        }
 
         // Read back the window's actual size: on a scaled display the
         // requested logical size may be clamped to the work area, and
@@ -6936,7 +7287,6 @@ mod imp {
             window.inner_size()
         ));
 
-        let local = profile_sync::load_local_state();
         let profile_dir = profile_sync::find_chrome_user_data()
             .map(|ud| profile_sync::find_profile_dir(&ud));
 
@@ -6949,24 +7299,6 @@ mod imp {
             local.ask_where_download,
         )));
 
-        // Restore last window placement (Chrome reopens where it was
-        // closed). Physical rect, validated against current monitors
-        // so a disconnected display can't strand it off-screen.
-        if local.window_maximized {
-            window.set_maximized(true);
-        } else if let Some([x, y, w, h]) = local.window_rect {
-            if w >= 400 && h >= 300 {
-                let on_screen = event_loop.available_monitors().any(|m| {
-                    let p = m.position();
-                    let s = m.size();
-                    x + w > p.x && y + h > p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
-                });
-                if on_screen {
-                    window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
-                    window.set_inner_size(tao::dpi::PhysicalSize::new(w as u32, h as u32));
-                }
-            }
-        }
         // Placement may have resized/maximized the window; refresh
         // the init sizes so the first layout uses the real geometry.
         let init_phys_w = window.inner_size().width.max(1);
@@ -7005,11 +7337,15 @@ mod imp {
             ui_applied_visible: None,
             ui_applied_dsf: 0.0,
             show_on_ui_loaded: true,
-            win_rect_phys: local.window_rect.map(|r| (r[0], r[1], r[2], r[3])),
+            win_rect_phys: startup_placement
+                .map(|p| (p.x, p.y, p.w as i32, p.h as i32))
+                .or_else(|| local.window_rect.map(|r| (r[0], r[1], r[2], r[3]))),
             win_maximized_cached: local.window_maximized,
             win_dirty: false,
             page_menu_open: false,
             prewarm_id: None,
+            pending_maximized,
+            hidden_probe_ms: std::cell::Cell::new(0),
             internal_backdrop: None,
             internal_backdrop_retired: None,
             swallow_next_page_click: None,
@@ -7768,8 +8104,24 @@ mod imp {
                     app.push_state();
                     if app.show_on_ui_loaded {
                         app.show_on_ui_loaded = false;
-                        app.window.set_visible(true);
-                        app.layout();
+                        if app.pending_maximized {
+                            app.pending_maximized = false;
+                            // First reveal and maximize in one operation
+                            // (tao's set_maximized -> SW_MAXIMIZE shows
+                            // the window on monitor 2, already loaded).
+                            app.window.set_maximized(true);
+                            // Record tao's VISIBLE flag too: SW_MAXIMIZE
+                            // showed the window without going through
+                            // set_visible, and a later set_visible(false)
+                            // would otherwise be a no-op.
+                            app.window.set_visible(true);
+                            if !app.sync_geometry() {
+                                app.layout();
+                            }
+                        } else {
+                            app.window.set_visible(true);
+                            app.layout();
+                        }
                         app.window.set_focus();
                     }
                 }
@@ -8241,16 +8593,19 @@ mod imp {
                     }
                 }
                 Event::UserEvent(UserEvent::ShowMainWindow) => {
-                    if app.window.is_minimized() {
-                        app.window.set_minimized(false);
+                    // A second launch during startup must not reveal the
+                    // window before the UI has loaded; UiLoaded will do it.
+                    if !app.show_on_ui_loaded {
+                        if app.window.is_minimized() {
+                            app.window.set_minimized(false);
+                        }
+                        // Lay surfaces out while still hidden so the first
+                        // visible frame already has the right geometry.
+                        app.layout();
+                        app.window.set_visible(true);
+                        app.window.set_focus();
+                        app.push_state();
                     }
-                    app.show_on_ui_loaded = false;
-                    // Lay surfaces out while still hidden so the first
-                    // visible frame already has the right geometry.
-                    app.layout();
-                    app.window.set_visible(true);
-                    app.window.set_focus();
-                    app.push_state();
                 }
                 Event::UserEvent(UserEvent::MediaToggle) => {
                     app.toggle_media();

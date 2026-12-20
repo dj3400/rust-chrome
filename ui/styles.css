@@ -60,7 +60,8 @@ button {
 button svg, .tab-close svg, .menu-item svg {
   width: 20px; height: 20px; fill: currentColor; flex: none;
 }
-.tab-audio svg, .tab-favicon svg, .omni-row svg, .ts-pin, .set-nav-item svg, .set-nav-ext svg, .set-chev svg {
+.tab-audio svg, .tab-favicon svg, .omni-row svg, .ts-pin, .set-nav-item svg, .set-nav-ext svg, .set-chev svg,
+#tabsearch-head svg, .set-search svg, .list-row > svg, .ts-fav svg {
   fill: currentColor;
 }
 
@@ -110,6 +111,8 @@ svg { pointer-events: none; }
 .tab.pinned {
   flex: none;
   width: 38px;
+  min-width: 38px;
+  max-width: 38px;
   padding: 0;
   justify-content: center;
 }
@@ -319,7 +322,9 @@ svg { pointer-events: none; }
   border-radius: 12px;
   box-shadow: var(--shadow);
   padding: 6px 0;
-  overflow: hidden;
+  max-height: 360px;
+  overflow-x: hidden;
+  overflow-y: auto;
   z-index: 60;
 }
 
@@ -512,6 +517,8 @@ svg { pointer-events: none; }
 .ts-item { display: flex; align-items: center; gap: 8px; padding: 6px 12px; cursor: pointer; }
 .ts-item:hover, .ts-item.selected { background: var(--hover); }
 .ts-item img { width: 16px; height: 16px; flex: none; }
+.ts-item .ts-fav { display: inline-flex; width: 16px; height: 16px; flex: none; color: var(--text-dim); }
+.ts-item .ts-fav svg { width: 16px; height: 16px; }
 .ts-item .ts-pin { width: 14px; height: 14px; color: var(--text-dim); flex: none; }
 .ts-item .ts-title {
   flex: 1;
