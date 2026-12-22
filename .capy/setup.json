@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "scripts": {
+    "initialize": "set -euo pipefail\nPY=python3\n\"$PY\" -c 'import sys' >/dev/null 2>&1 || PY=python\n\"$PY\" - <<'PY'\nimport pathlib, sys\nfor rel in [\"Cargo.toml\", \"Cargo.lock\", \"vendor/wry/Cargo.toml\", \"vendor/tao/Cargo.toml\", \"src/main.rs\", \"ui/index.html\"]:\n    p = pathlib.Path(rel)\n    if not p.is_file() or p.stat().st_size == 0:\n        sys.exit(f\"missing or empty input: {rel}\")\nlock = pathlib.Path(\"Cargo.lock\").read_text(encoding=\"utf-8\")\nfor name in [\"wry\", \"tao\"]:\n    if f'name = \"{name}\"' not in lock:\n        sys.exit(f\"Cargo.lock is missing {name}\")\nprint(\"rust-chrome: vendored wry 0.53.5 / tao 0.34.8 patches present; WebView2 + COM launcher are Windows-only, no Linux build; nothing to fetch\")\nPY",
+    "refresh": "set -euo pipefail\nPY=python3\n\"$PY\" -c 'import sys' >/dev/null 2>&1 || PY=python\n\"$PY\" - <<'PY'\nimport pathlib, sys\nfor rel in [\"Cargo.toml\", \"Cargo.lock\", \"vendor/wry/Cargo.toml\", \"vendor/tao/Cargo.toml\", \"src/main.rs\", \"ui/index.html\"]:\n    p = pathlib.Path(rel)\n    if not p.is_file() or p.stat().st_size == 0:\n        sys.exit(f\"missing or empty input: {rel}\")\nprint(\"rust-chrome: inputs verified\")\nPY"
+  },
+  "timeouts": {
+    "initialize": 60,
+    "refresh": 60
+  },
+  "startup": [],
+  "commands": [
+    {
+      "name": "Verify vendored patches",
+      "command": "test -s vendor/wry/Cargo.toml && test -s vendor/tao/Cargo.toml && test -s Cargo.lock && echo \"vendored wry/tao patches and Cargo.lock present\""
+    }
+  ]
+}
