@@ -2,8 +2,8 @@
   "$schema": "https://api.capy.ai/schemas/setup.v1.json",
   "format_version": 1,
   "scripts": {
-    "initialize": "set -euo pipefail\nfor f in Cargo.toml Cargo.lock src/main.rs ui/index.html vendor/wry/Cargo.toml vendor/tao/Cargo.toml; do\n  test -s \"$f\" || { echo \"missing or empty input: $f\" >&2; exit 1; }\ndone\ncommand -v cargo >/dev/null || { echo \"cargo is not on PATH\" >&2; exit 1; }\ncargo metadata --locked --format-version 1 >/dev/null\ncargo fetch --locked\necho \"rust-chrome: vendored wry 0.53.5 / tao 0.34.8 patches resolve against Cargo.lock; dependency graph fetched (WebView2 + COM launcher are Windows-only, no Linux build)\"",
-    "refresh": "set -euo pipefail\ncommand -v cargo >/dev/null || { echo \"cargo is not on PATH\" >&2; exit 1; }\ncargo metadata --locked --format-version 1 >/dev/null\ncargo fetch --locked"
+    "initialize": "set -euo pipefail\nfor f in Cargo.toml Cargo.lock src/main.rs ui/index.html vendor/wry/Cargo.toml vendor/tao/Cargo.toml; do\n  test -s \"$f\" || { echo \"missing or empty input: $f\" >&2; exit 1; }\ndone\ncommand -v cargo >/dev/null || { echo \"cargo is not on PATH\" >&2; exit 1; }\ncargo metadata --locked --format-version 1 >/dev/null\ncargo fetch --locked\necho \"rust-chrome: vendored wry 0.53.5 / tao 0.34.8 patches resolve against Cargo.lock; dependency graph fetched (WebView2 + COM launcher are Windows-only, no Linux build)\"\n",
+    "refresh": "set -euo pipefail\nfor f in Cargo.toml Cargo.lock src/main.rs ui/index.html vendor/wry/Cargo.toml vendor/tao/Cargo.toml; do\n  test -s \"$f\" || { echo \"missing or empty input: $f\" >&2; exit 1; }\ndone\ncommand -v cargo >/dev/null || { echo \"cargo is not on PATH\" >&2; exit 1; }\ncargo metadata --locked --format-version 1 >/dev/null\ncargo fetch --locked\necho \"rust-chrome: inputs re-verified; dependency graph current\"\n"
   },
   "timeouts": {
     "initialize": 300,
